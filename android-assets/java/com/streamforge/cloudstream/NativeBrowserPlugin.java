@@ -1982,6 +1982,9 @@ public class NativeBrowserPlugin extends Plugin {
                 final long[] lastRealTapAtRef = new long[]{0L};
                 final boolean[] tapInFlightRef = new boolean[]{false};
                 final boolean[] savedGestureLoggedRef = new boolean[]{false};
+                final AtomicBoolean simTapEffectiveLoggedRef = new AtomicBoolean(false);
+                final boolean[] savedTapToastShownRef = new boolean[]{false};
+                final long[] lastSimTapToastAtRef = new long[]{0L};
 
                 final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
@@ -2036,6 +2039,18 @@ public class NativeBrowserPlugin extends Plugin {
                                     double ds = meta.optDouble("durationSec", 0.0);
                                     String info = cl > 0L ? (Math.round(cl / (1024f * 1024f)) + "MB") : (ds > 0 ? Math.round(ds) + "s" : "HLS主清单");
                                     logs.add("已验证大文件/正片流（" + info + "）");
+                                    if (realTapCountRef[0] > 0 && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
+                                        logs.add("模拟点击已生效，已捕获并验证正片流（" + info + "）");
+                                        final String okTip = "模拟点击已生效，已捕获正片（" + info + "）";
+                                        mainHandler.post(new Runnable() {
+                                            @Override
+                                            public void run() {
+                                                if (!activity.isFinishing()) {
+                                                    Toast.makeText(activity.getApplicationContext(), okTip, Toast.LENGTH_SHORT).show();
+                                                }
+                                            }
+                                        });
+                                    }
                                 } else if ("tiny_ad_clip".equals(pStatus)) {
                                     filteredAdClipCountRef[0] += 1;
                                     logs.add("已自动过滤动态广告/小文件短流");
@@ -2296,6 +2311,17 @@ public class NativeBrowserPlugin extends Plugin {
                         } else {
                             String gestureTag = savedGestureHint != null ? "有记忆手势" : "无记忆手势";
                             String adTag = filteredAdClipCountRef[0] > 0 ? (" · 已过滤广告 " + filteredAdClipCountRef[0]) : "";
+                            if (realTapCountRef[0] > 0 && !nonAdOnly.isEmpty() && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
+                                logs.add("模拟点击已生效，已捕获 " + nonAdOnly.size() + " 条播放流");
+                                mainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!activity.isFinishing()) {
+                                            Toast.makeText(activity.getApplicationContext(), "模拟点击已生效，已捕获播放流", Toast.LENGTH_SHORT).show();
+                                        }
+                                    }
+                                });
+                            }
                             logs.add("Android WebView 后台抓流完成：捕获 " + sorted.size() + " 条流 / " + apisArr.length() + " 个动态接口 / " + embedsArr.length() + " 个嵌入（" + gestureTag + " · 点击 " + realTapCountRef[0] + " 次" + adTag + "）");
                         }
                         JSArray logsArr = new JSArray();
@@ -2454,11 +2480,36 @@ public class NativeBrowserPlugin extends Plugin {
                                                         dispatchRealTap(wv, tapX, tapY, settled, tapInFlightRef);
                                                         realTapCountRef[0] += 1;
                                                         lastRealTapAtRef[0] = tapNow;
-                                                        if (tapKind.startsWith("saved_") && !savedGestureLoggedRef[0]) {
-                                                            savedGestureLoggedRef[0] = true;
-                                                            logs.add("已调用本站记忆播放手势（" + tapKind + (tapLabel.isEmpty() ? "" : ": " + tapLabel) + "）");
-                                                        } else if (realTapCountRef[0] == 1) {
-                                                            logs.add("已向后台播放器发送真实触摸手势（" + (tapKind.isEmpty() ? "auto" : tapKind) + " · " + Math.round(tapX * 100f / curW) + "%," + Math.round(tapY * 100f / curH) + "%）");
+                                                        int pctX = Math.round(tapX * 100f / curW);
+                                                        int pctY = Math.round(tapY * 100f / curH);
+                                                        String kindDisplay = tapKind.isEmpty() ? "auto" : tapKind;
+                                                        boolean isSavedTap = tapKind.startsWith("saved_");
+                                                        if (isSavedTap) {
+                                                            if (!savedGestureLoggedRef[0]) {
+                                                                savedGestureLoggedRef[0] = true;
+                                                                logs.add("已调用本站记忆播放手势 #" + realTapCountRef[0] + "（" + kindDisplay + (tapLabel.isEmpty() ? "" : ": " + tapLabel) + " · " + pctX + "%," + pctY + "%）");
+                                                            } else {
+                                                                logs.add("后台记忆手势重试点击 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
+                                                            }
+                                                        } else {
+                                                            logs.add("后台模拟点击 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
+                                                        }
+                                                        boolean shouldToastTap = (isSavedTap && !savedTapToastShownRef[0])
+                                                                || (lastSimTapToastAtRef[0] == 0L);
+                                                        if (shouldToastTap && (tapNow - lastSimTapToastAtRef[0] >= 2800L || (isSavedTap && !savedTapToastShownRef[0]))) {
+                                                            lastSimTapToastAtRef[0] = tapNow;
+                                                            if (isSavedTap) savedTapToastShownRef[0] = true;
+                                                            final String tapTip = isSavedTap
+                                                                    ? ("已调用记忆手势模拟点击（" + pctX + "%," + pctY + "%）")
+                                                                    : ("正在后台模拟点击播放（" + pctX + "%," + pctY + "%）");
+                                                            mainHandler.post(new Runnable() {
+                                                                @Override
+                                                                public void run() {
+                                                                    if (!activity.isFinishing()) {
+                                                                        Toast.makeText(activity.getApplicationContext(), tapTip, Toast.LENGTH_SHORT).show();
+                                                                    }
+                                                                }
+                                                            });
                                                         }
                                                     }
                                                 }

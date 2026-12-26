@@ -34,6 +34,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -134,6 +135,10 @@ public class InAppBrowserActivity extends Activity {
     private volatile long pendingTapAtMs = 0L;
     private volatile String pendingTapPageUrl = "";
     private volatile boolean gestureSavedForCurrentCapture = false;
+    private View tapRippleView;
+    private TextView tapHintChip;
+    private Runnable tapHintHideRunnable;
+    private boolean showedGestureSaveToast = false;
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
@@ -517,6 +522,8 @@ public class InAppBrowserActivity extends Activity {
                 pendingTapAtMs = 0L;
                 pendingTapPageUrl = "";
                 gestureSavedForCurrentCapture = false;
+                showedGestureSaveToast = false;
+                hideTapFeedbackChip();
                 cancelChallengeShieldTimers();
                 updatePopupBlockButton();
             }
@@ -640,6 +647,13 @@ public class InAppBrowserActivity extends Activity {
                         double nx = Math.max(0.02, Math.min(0.98, event.getX() / (double) w));
                         double ny = Math.max(0.02, Math.min(0.98, event.getY() / (double) h));
                         String curUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
+                        showTapRippleAt(event.getX(), event.getY());
+                        showTapFeedbackChip(
+                                "已记录点击位置（" + Math.round(nx * 100) + "%," + Math.round(ny * 100) + "%），捕获正片后生效",
+                                "#0C4A6E",
+                                "#38BDF8",
+                                2800L
+                        );
                         captureTapHintAsync(curUrl, nx, ny, now);
                     }
                 }
@@ -647,8 +661,57 @@ public class InAppBrowserActivity extends Activity {
             }
         });
 
-        root.addView(webView, new LinearLayout.LayoutParams(
+        FrameLayout webContainer = new FrameLayout(this);
+        webContainer.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        tapRippleView = new View(this);
+        tapRippleView.setClickable(false);
+        tapRippleView.setFocusable(false);
+        tapRippleView.setVisibility(View.GONE);
+        GradientDrawable rippleDrawable = new GradientDrawable();
+        rippleDrawable.setShape(GradientDrawable.OVAL);
+        rippleDrawable.setColor(Color.parseColor("#4010B981"));
+        rippleDrawable.setStroke(dp(2), Color.parseColor("#34D399"));
+        tapRippleView.setBackground(rippleDrawable);
+        webContainer.addView(tapRippleView, new FrameLayout.LayoutParams(dp(44), dp(44)));
+
+        tapHintChip = new TextView(this);
+        tapHintChip.setClickable(false);
+        tapHintChip.setFocusable(false);
+        tapHintChip.setVisibility(View.GONE);
+        tapHintChip.setTextSize(12f);
+        tapHintChip.setTextColor(Color.WHITE);
+        tapHintChip.setGravity(Gravity.CENTER);
+        tapHintChip.setPadding(dp(12), dp(6), dp(12), dp(6));
+        tapHintChip.setBackground(roundedBg(Color.parseColor("#E60F172A"), Color.parseColor("#38BDF8"), 16));
+        FrameLayout.LayoutParams chipParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        chipParams.setMargins(dp(14), dp(10), dp(14), 0);
+        webContainer.addView(tapHintChip, chipParams);
+
+        root.addView(webContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        if (verifyOnly || autoCloseOnStream) {
+            JSONObject existingGesture = NativeBrowserPlugin.loadPlayerGestureHint(this, initialUrl);
+            if (existingGesture != null) {
+                showTapFeedbackChip(
+                        "已有记忆手势：" + formatGestureHintLabel(existingGesture) + "（重点击正片可覆盖）",
+                        "#E61E293B",
+                        "#34D399",
+                        3400L
+                );
+            } else {
+                showTapFeedbackChip(
+                        "本站尚未记忆点击位置，请点击正片播放按钮以记录",
+                        "#E60F172A",
+                        "#94A3B8",
+                        3400L
+                );
+            }
+        }
 
         // --- Bottom Source Extraction Bar ---
         View border = new View(this);
@@ -1494,11 +1557,21 @@ public class InAppBrowserActivity extends Activity {
             ));
         }
         if (hasVerifiedReal) {
+            if (!showedGestureSaveToast) {
+                if (gestureSavedForCurrentCapture) showedGestureSaveToast = true;
+                Toast.makeText(
+                        InAppBrowserActivity.this,
+                        gestureSavedForCurrentCapture
+                                ? "已验证正片流并记住播放位置，即将返回播放"
+                                : "已验证正片流，即将自动返回播放",
+                        Toast.LENGTH_SHORT
+                ).show();
+            }
+        } else if (hasFallbackNonAd && gestureSavedForCurrentCapture && !showedGestureSaveToast) {
+            showedGestureSaveToast = true;
             Toast.makeText(
                     InAppBrowserActivity.this,
-                    gestureSavedForCurrentCapture
-                            ? "已验证正片流并记住播放位置，即将返回播放"
-                            : "已验证正片流，即将自动返回播放",
+                    "已记住播放位置并捕获视频流，即将返回播放",
                     Toast.LENGTH_SHORT
             ).show();
         }
@@ -1580,12 +1653,111 @@ public class InAppBrowserActivity extends Activity {
                     pendingTapHint = obj;
                     if (hasFullMediaStreamCaptured() && !gestureSavedForCurrentCapture) {
                         maybePersistLearnedTapHint();
+                    } else if (!gestureSavedForCurrentCapture) {
+                        showTapFeedbackChip(
+                                "已锁定目标：" + formatGestureHintLabel(obj) + "（等待捕获正片）",
+                                "#E61E3A8A",
+                                "#60A5FA",
+                                2800L
+                        );
                     }
                 } catch (Exception ignored) {
                     // keep viewport fallback
                 }
             }
         });
+    }
+
+    private String formatGestureHintLabel(JSONObject hint) {
+        if (hint == null) return "未知位置";
+        String kind = hint.optString("kind", "viewport");
+        int px = (int) Math.round(hint.optDouble("nx", 0.5) * 100.0);
+        int py = (int) Math.round(hint.optDouble("ny", 0.5) * 100.0);
+        if ("iframe".equals(kind)) {
+            String srcHost = hint.optString("srcHost", "").trim();
+            return "内嵌播放器" + (srcHost.isEmpty() ? "" : "(" + srcHost + ")") + " " + px + "%," + py + "%";
+        }
+        if ("selector".equals(kind)) {
+            String sel = hint.optString("selector", "").trim();
+            if (sel.length() > 26) sel = sel.substring(0, 26) + "…";
+            return "按钮" + (sel.isEmpty() ? "" : "(" + sel + ")") + " " + px + "%," + py + "%";
+        }
+        return "坐标 " + px + "%," + py + "%";
+    }
+
+    private void showTapRippleAt(final float x, final float y) {
+        if (tapRippleView == null || isFinishing()) return;
+        final float half = dp(22);
+        tapRippleView.animate().cancel();
+        tapRippleView.setX(x - half);
+        tapRippleView.setY(y - half);
+        tapRippleView.setScaleX(0.45f);
+        tapRippleView.setScaleY(0.45f);
+        tapRippleView.setAlpha(0.95f);
+        tapRippleView.setVisibility(View.VISIBLE);
+        tapRippleView.animate()
+                .scaleX(1.65f)
+                .scaleY(1.65f)
+                .alpha(0f)
+                .setDuration(550L)
+                .withEndAction(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (tapRippleView != null) {
+                            tapRippleView.setVisibility(View.GONE);
+                        }
+                    }
+                })
+                .start();
+    }
+
+    private void showTapFeedbackChip(final String text, final String bgHex, final String borderHex, final long durationMs) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (tapHintChip == null || isFinishing() || autoCloseFinished) return;
+                if (tapHintHideRunnable != null) {
+                    challengeHandler.removeCallbacks(tapHintHideRunnable);
+                    tapHintHideRunnable = null;
+                }
+                tapHintChip.setText(text);
+                tapHintChip.setBackground(roundedBg(Color.parseColor(bgHex), Color.parseColor(borderHex), 16));
+                tapHintChip.animate().cancel();
+                tapHintChip.setAlpha(1f);
+                tapHintChip.setVisibility(View.VISIBLE);
+                tapHintHideRunnable = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (tapHintChip != null) {
+                            tapHintChip.animate()
+                                    .alpha(0f)
+                                    .setDuration(240L)
+                                    .withEndAction(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            if (tapHintChip != null) {
+                                                tapHintChip.setVisibility(View.GONE);
+                                            }
+                                        }
+                                    })
+                                    .start();
+                        }
+                    }
+                };
+                challengeHandler.postDelayed(tapHintHideRunnable, Math.max(800L, durationMs));
+            }
+        });
+    }
+
+    private void hideTapFeedbackChip() {
+        if (tapHintHideRunnable != null) {
+            challengeHandler.removeCallbacks(tapHintHideRunnable);
+            tapHintHideRunnable = null;
+        }
+        if (tapHintChip != null) {
+            tapHintChip.animate().cancel();
+            tapHintChip.setVisibility(View.GONE);
+        }
     }
 
     private void maybePersistLearnedTapHint() {
@@ -1599,6 +1771,21 @@ public class InAppBrowserActivity extends Activity {
         if (!isSameRootDomain(tapUrl, currentUrl)) return;
         NativeBrowserPlugin.savePlayerGestureHint(InAppBrowserActivity.this, tapUrl, hint);
         gestureSavedForCurrentCapture = true;
+        String label = formatGestureHintLabel(hint);
+        showTapFeedbackChip(
+                "已记住手势：" + label + "，下次自动模拟点击",
+                "#E6064E3B",
+                "#34D399",
+                3600L
+        );
+        if (!showedGestureSaveToast && !autoCloseStreamScheduled) {
+            showedGestureSaveToast = true;
+            Toast.makeText(
+                    InAppBrowserActivity.this,
+                    "已记住播放点击位置：" + label,
+                    Toast.LENGTH_SHORT
+            ).show();
+        }
     }
 
     private void finishWithVerifiedSession() {
@@ -1639,6 +1826,7 @@ public class InAppBrowserActivity extends Activity {
             challengeHandler.removeCallbacks(autoCloseStreamRunnable);
             autoCloseStreamRunnable = null;
         }
+        hideTapFeedbackChip();
     }
 
     private String readCookiesForUrl(String url) {
