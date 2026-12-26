@@ -1473,16 +1473,20 @@ public class InAppBrowserActivity extends Activity {
             challengeHandler.removeCallbacks(autoCloseStreamRunnable);
             autoCloseStreamRunnable = null;
         }
-        if (!gestureSavedForCurrentCapture && hasVerifiedReal) {
+        if (!gestureSavedForCurrentCapture && (hasVerifiedReal || hasFallbackNonAd)) {
             maybePersistLearnedTapHint();
         }
         autoCloseStreamScheduled = true;
         autoCloseIsFallbackMode = !hasVerifiedReal;
-        long delayMs = hasVerifiedReal ? 1100L : (hasNonAdHlsOrDashUnknown() ? 2800L : 4500L);
+        long delayMs = hasVerifiedReal
+                ? 750L
+                : (hasNonAdHlsOrDashUnknown() ? 1400L : (filteredAdCount > 0 ? 4500L : 2200L));
         if (verifyDoneBtn != null) {
             verifyDoneBtn.setText(hasVerifiedReal
                     ? "已验证正片 · 即将返回播放..."
-                    : "已捕获流 · 等待确认正片...");
+                    : (filteredAdCount > 0
+                        ? "已捕获流 · 确认正片后返回..."
+                        : "已捕获播放流 · 即将返回..."));
             verifyDoneBtn.setBackground(roundedBg(
                     Color.parseColor(hasVerifiedReal ? "#047857" : "#0F766E"),
                     Color.TRANSPARENT,
@@ -1523,9 +1527,12 @@ public class InAppBrowserActivity extends Activity {
         }
         final String js = "(function(){"
                 + "try{"
-                + "var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||360);"
-                + "var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||640);"
-                + "var cx=" + nx + "*vw,cy=" + ny + "*vh;"
+                + "var vv=window.visualViewport;"
+                + "var vw=Math.max(1,(vv&&vv.width)||window.innerWidth||document.documentElement.clientWidth||360);"
+                + "var vh=Math.max(1,(vv&&vv.height)||window.innerHeight||document.documentElement.clientHeight||640);"
+                + "var ox=(vv&&typeof vv.offsetLeft==='number')?vv.offsetLeft:0;"
+                + "var oy=(vv&&typeof vv.offsetTop==='number')?vv.offsetTop:0;"
+                + "var cx=ox+" + nx + "*vw,cy=oy+" + ny + "*vh;"
                 + "var el=document.elementFromPoint(cx,cy);if(!el)return null;"
                 + "var isBadId=function(id){return !id||id.length>40||/\\d{5,}|^[0-9]|[^a-zA-Z0-9_-]/.test(id);};"
                 + "var cur=el;"

@@ -101,10 +101,10 @@ public class NativeBrowserPlugin extends Plugin {
             "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
             Pattern.CASE_INSENSITIVE
     );
-    static final long REAL_FEATURE_MP4_MIN_BYTES = 4L * 1024L * 1024L;
-    static final long TINY_AD_MP4_MAX_BYTES = 1_572_864L;
-    static final double REAL_FEATURE_HLS_MIN_SEC = 120.0;
-    static final double TINY_AD_HLS_MAX_SEC = 45.0;
+    static final long REAL_FEATURE_MP4_MIN_BYTES = 25L * 1024L * 1024L;
+    static final long TINY_AD_MP4_MAX_BYTES = 5L * 1024L * 1024L;
+    static final double REAL_FEATURE_HLS_MIN_SEC = 180.0;
+    static final double TINY_AD_HLS_MAX_SEC = 60.0;
     private static final Pattern EXTINF_DURATION_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
     private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("/(\\d+)\\s*$");
     private static final int MAX_CAPTURED_STREAMS = 25;
@@ -1679,10 +1679,13 @@ public class NativeBrowserPlugin extends Plugin {
                 + "var boxSel='#start,#a1,[style*=\"play.png\"],[style*=\"play.svg\"],.MacPlayer,.myui-player,.stui-player,.art-video-player,.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,[class*=\"player-wrap\"],[class*=\"video-box\"],[class*=\"video-player\"],[class*=\"player-container\"],[id*=\"player\"],video';"
                 + "function fireClick(el,win){try{var w=win||window;try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();var cx=r.left+Math.max(1,r.width)/2;var cy=r.top+Math.max(1,r.height)/2;['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(ev){try{if(ev.indexOf('pointer')===0&&typeof w.PointerEvent==='function'){el.dispatchEvent(new w.PointerEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}else{el.dispatchEvent(new w.MouseEvent(ev,{bubbles:true,cancelable:true,clientX:cx,clientY:cy,view:w}));}}catch(e){}});try{if(typeof el.click==='function')el.click();}catch(e){}}catch(e){}}"
                 + "function toNormTap(x,y,kind,label){"
-                + "  var vw=Math.max(1,window.innerWidth||document.documentElement.clientWidth||360);"
-                + "  var vh=Math.max(1,window.innerHeight||document.documentElement.clientHeight||640);"
-                + "  var nx=Math.max(0.02,Math.min(0.98,x/vw));"
-                + "  var ny=Math.max(0.02,Math.min(0.98,y/vh));"
+                + "  var vv=window.visualViewport;"
+                + "  var vw=Math.max(1,(vv&&vv.width)||window.innerWidth||document.documentElement.clientWidth||360);"
+                + "  var vh=Math.max(1,(vv&&vv.height)||window.innerHeight||document.documentElement.clientHeight||640);"
+                + "  var ox=(vv&&typeof vv.offsetLeft==='number')?vv.offsetLeft:0;"
+                + "  var oy=(vv&&typeof vv.offsetTop==='number')?vv.offsetTop:0;"
+                + "  var nx=Math.max(0.02,Math.min(0.98,(x-ox)/vw));"
+                + "  var ny=Math.max(0.02,Math.min(0.98,(y-oy)/vh));"
                 + "  return{nx:nx,ny:ny,kind:kind||'auto',label:label||''};"
                 + "}"
                 + "function scanUrlParamsForStream(rawUrl,lbl,baseHref){"
@@ -1945,7 +1948,10 @@ public class NativeBrowserPlugin extends Plugin {
                 + "window.__sfHasSavedGesture=Boolean(window.__sfSavedGesture);"
                 + "var savedTap=resolveSavedGestureTap();"
                 + "window.__sfSavedLocked=Boolean(savedTap&&(savedTap.kind==='saved_iframe'||savedTap.kind==='saved_selector'));"
-                + "if(savedTap)window.__sfTapTarget=savedTap;"
+                + "if(savedTap){"
+                + "  if(window.__sfSavedLocked&&!window.__sfScrollSettled){window.__sfScrollSettled=true;}"
+                + "  else{window.__sfTapTarget=savedTap;}"
+                + "}"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
                 + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
                 + "}catch(e){}"
@@ -1981,6 +1987,15 @@ public class NativeBrowserPlugin extends Plugin {
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
                 final Set<String> capturedEmbeds = Collections.synchronizedSet(new LinkedHashSet<String>());
                 final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
+                if (savedGestureHint != null) {
+                    String gKind = savedGestureHint.optString("kind", "viewport");
+                    String gTarget = savedGestureHint.optString("srcHost", savedGestureHint.optString("selector", "viewport"));
+                    logs.add("已读取本站记忆手势（" + gKind + " · " + gTarget + " · "
+                            + Math.round(savedGestureHint.optDouble("nx", 0.5) * 100) + "%,"
+                            + Math.round(savedGestureHint.optDouble("ny", 0.5) * 100) + "%）");
+                } else {
+                    logs.add("本站尚无记忆播放手势（首次在内置浏览器点击播放正片后自动记住）");
+                }
 
                 class StreamProbeRunner {
                     void schedule(final JSONObject item) {
@@ -2068,10 +2083,10 @@ public class NativeBrowserPlugin extends Plugin {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
                     wv.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
                 }
-                float density = activity.getResources().getDisplayMetrics().density;
-                int wPx = Math.max(360, Math.round(360f * density));
-                int hPx = Math.max(640, Math.round(640f * density));
+                android.util.DisplayMetrics dm = activity.getResources().getDisplayMetrics();
                 ViewGroup root = activity.findViewById(android.R.id.content);
+                int wPx = (root != null && root.getWidth() > 200) ? root.getWidth() : Math.max(360, dm.widthPixels);
+                int hPx = (root != null && root.getHeight() > 300) ? root.getHeight() : Math.max(640, dm.heightPixels);
                 if (root != null) {
                     root.addView(wv, 0, new FrameLayout.LayoutParams(wPx, hPx));
                 }

@@ -44,10 +44,10 @@ export const SILENT_SNIFF_TEMPLATE_DEFAULTS = {
   maxBatchConcurrency: 2,
 } as const;
 
-const TINY_AD_MP4_BYTES = 1_572_864; // 1.5 MB
-const REAL_FEATURE_MP4_BYTES = 4 * 1024 * 1024; // 4 MB
-const TINY_AD_DURATION_SEC = 45;
-const REAL_FEATURE_DURATION_SEC = 120;
+const TINY_AD_MP4_BYTES = 5 * 1024 * 1024; // 5 MB
+const REAL_FEATURE_MP4_BYTES = 25 * 1024 * 1024; // 25 MB
+const TINY_AD_DURATION_SEC = 60;
+const REAL_FEATURE_DURATION_SEC = 180;
 
 function formatCompactBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '';
