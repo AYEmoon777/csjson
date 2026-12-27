@@ -24,6 +24,7 @@ import {
   MinusCircle,
   Play,
   Plus,
+  Pointer,
   RefreshCw,
   RotateCcw,
   Search,
@@ -99,17 +100,24 @@ import {
   parseCurlCommand,
 } from '../lib/fallbackExtract';
 import {
+  clearNativePlayerGesture,
+  extractRegistrableDomain,
+  formatSavedPlayerGestureLabel,
   getEphemeralHostSession,
   getHostSessionStatus,
   isMediaResourceUrl,
   isNativeAutoChallengeAvailable,
   isNativeBrowserAvailable,
+  isNativeGestureControlAvailable,
   isNativePlaybackSniffAvailable,
   launchExternalPlayer,
   listAvailableExternalPlayers,
+  listNativePlayerGestures,
   openNativeBrowser,
   sniffNativePlayback,
   solveNativeChallenge,
+  subscribeSavedPlayerGesturesChanged,
+  type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
 import {
   clearDefaultExternalPlayer,
@@ -120,6 +128,7 @@ import {
 } from '../lib/externalPlayer';
 import { AutoPipelinePanel } from './AutoPipelinePanel';
 import { DebugLogConsole } from './DebugLogConsole';
+import { GestureMemoryPanel } from './GestureMemoryPanel';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
@@ -505,6 +514,93 @@ export function ExtractorWorkbench({
   const [silentSniffChallengeUrl, setSilentSniffChallengeUrl] = useState<string | null>(null);
   const [silentSniffSummary, setSilentSniffSummary] = useState<string | null>(null);
   const silentSniffAbortRef = useRef(false);
+  const [savedGestures, setSavedGestures] = useState<SavedPlayerGesture[]>([]);
+  const [showGestureManager, setShowGestureManager] = useState(false);
+  const [clearingGestureDomain, setClearingGestureDomain] = useState<string | null>(null);
+  const [gestureNotice, setGestureNotice] = useState<string | null>(null);
+  const gestureNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isNativeGestureControlAvailable()) return;
+    let active = true;
+    const refresh = () => {
+      void listNativePlayerGestures().then((items) => {
+        if (active) setSavedGestures(items);
+      });
+    };
+    refresh();
+    const unsub = subscribeSavedPlayerGesturesChanged(refresh);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [selectedSiteId]);
+
+  useEffect(() => {
+    return () => {
+      if (gestureNoticeTimerRef.current !== null) {
+        window.clearTimeout(gestureNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const gestureDomainNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const s of sites) {
+      const d = extractRegistrableDomain(s.mainUrl);
+      if (d && !map[d]) map[d] = s.name;
+    }
+    for (const m of memoryRecords) {
+      const d = extractRegistrableDomain(m.mainUrl);
+      if (d && !map[d]) map[d] = m.name;
+    }
+    return map;
+  }, [sites, memoryRecords]);
+
+  function flashGestureNotice(text: string) {
+    setGestureNotice(text);
+    if (gestureNoticeTimerRef.current !== null) {
+      window.clearTimeout(gestureNoticeTimerRef.current);
+    }
+    gestureNoticeTimerRef.current = window.setTimeout(() => {
+      setGestureNotice(null);
+      gestureNoticeTimerRef.current = null;
+    }, 2800);
+  }
+
+  async function handleClearSiteGesture(domain: string) {
+    setClearingGestureDomain(domain);
+    try {
+      const res = await clearNativePlayerGesture({ domain });
+      const latest = await listNativePlayerGestures();
+      setSavedGestures(latest);
+      if (latest.length === 0) setShowGestureManager(false);
+      flashGestureNotice(
+        res.cleared
+          ? `已清除 ${domain} 的记忆手势，下次点播将重新记录`
+          : `${domain} 暂无已保存的手势`
+      );
+    } finally {
+      setClearingGestureDomain(null);
+    }
+  }
+
+  async function handleClearAllGestures() {
+    setClearingGestureDomain('*');
+    try {
+      const res = await clearNativePlayerGesture({ clearAll: true });
+      setSavedGestures([]);
+      setShowGestureManager(false);
+      flashGestureNotice(
+        res.removedCount > 0
+          ? `已清空全部 ${res.removedCount} 个网站的记忆手势`
+          : '当前无已保存的手势'
+      );
+    } finally {
+      setClearingGestureDomain(null);
+    }
+  }
+
   const [probingRouteUrls, setProbingRouteUrls] = useState<Record<string, boolean>>({});
   const [defaultExternalPlayer, setDefaultExternalPlayer] = useState<ExternalPlayerApp | null>(() =>
     loadDefaultExternalPlayer()
@@ -6819,6 +6915,87 @@ export function ExtractorWorkbench({
                         );
                       })()}
                     </div>
+
+                    {(() => {
+                      const curDomain = extractRegistrableDomain(
+                        selectedSite.playbackVerification?.testedDetailUrl || selectedSite.mainUrl
+                      );
+                      const curGesture = curDomain
+                        ? savedGestures.find((g) => g.domain === curDomain)
+                        : undefined;
+                      if (!curGesture && savedGestures.length === 0 && !gestureNotice) {
+                        return null;
+                      }
+                      return (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2.5 py-1.5 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <Pointer className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                              {curGesture ? (
+                                <span className="text-slate-700 break-all">
+                                  本站记忆手势：
+                                  <span className="font-medium text-slate-900">
+                                    {formatSavedPlayerGestureLabel(curGesture)}
+                                  </span>
+                                </span>
+                              ) : gestureNotice ? (
+                                <span className="text-emerald-700 font-medium">{gestureNotice}</span>
+                              ) : (
+                                <span className="text-slate-600">
+                                  已记忆 {savedGestures.length} 个网站的播放点击手势
+                                </span>
+                              )}
+                              {curGesture && gestureNotice && (
+                                <span className="text-emerald-700 font-medium">· {gestureNotice}</span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              {curGesture && (
+                                <button
+                                  type="button"
+                                  disabled={clearingGestureDomain === curGesture.domain}
+                                  onClick={() => void handleClearSiteGesture(curGesture.domain)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 transition-colors"
+                                >
+                                  <Trash2 className="w-3 h-3" aria-hidden="true" />
+                                  <span>
+                                    {clearingGestureDomain === curGesture.domain
+                                      ? '清除中...'
+                                      : '清除本站手势'}
+                                  </span>
+                                </button>
+                              )}
+                              {savedGestures.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowGestureManager((v) => !v)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 transition-colors"
+                                >
+                                  <span>
+                                    {showGestureManager
+                                      ? '收起各站手势'
+                                      : `管理各站手势 (${savedGestures.length})`}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {showGestureManager && (
+                            <GestureMemoryPanel
+                              gestures={savedGestures}
+                              currentDomain={curDomain}
+                              domainNameMap={gestureDomainNameMap}
+                              clearingDomain={clearingGestureDomain}
+                              onClearDomain={(d) => void handleClearSiteGesture(d)}
+                              onClearAll={() => void handleClearAllGestures()}
+                              onClose={() => setShowGestureManager(false)}
+                            />
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {playbackVerifyError && (
                       <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700">

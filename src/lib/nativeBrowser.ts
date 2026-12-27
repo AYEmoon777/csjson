@@ -70,6 +70,19 @@ export interface HostSessionStatus {
   expired: boolean;
 }
 
+export interface SavedPlayerGesture {
+  domain: string;
+  kind: 'iframe' | 'selector' | 'viewport' | string;
+  nx: number;
+  ny: number;
+  relX?: number;
+  relY?: number;
+  iframeIdx?: number;
+  srcHost?: string;
+  selector?: string;
+  updatedAt: number;
+}
+
 interface NativeBrowserPluginInterface {
   open(options: {
     url: string;
@@ -92,6 +105,19 @@ interface NativeBrowserPluginInterface {
     useProxy?: boolean;
   }) => Promise<NativeChallengeSolveResult | null>;
   clearHostCookies?: (options: { url: string }) => Promise<void>;
+  listPlayerGestures?: () => Promise<{
+    available?: boolean;
+    items?: SavedPlayerGesture[];
+  } | null>;
+  clearPlayerGesture?: (options: {
+    url?: string;
+    domain?: string;
+    clearAll?: boolean;
+  }) => Promise<{
+    cleared?: boolean;
+    removedCount?: number;
+    domain?: string;
+  } | null>;
   fetchPageHtml?: (options: {
     url: string;
     ua?: 'mobile' | 'desktop';
@@ -787,6 +813,131 @@ export function isNativePlaybackSniffAvailable(): boolean {
   return Boolean(plugin && typeof plugin.sniffPlayback === 'function');
 }
 
+export function isNativeGestureControlAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(
+    plugin &&
+      typeof plugin.listPlayerGestures === 'function' &&
+      typeof plugin.clearPlayerGesture === 'function'
+  );
+}
+
+const savedGestureListeners = new Set<() => void>();
+
+export function subscribeSavedPlayerGesturesChanged(listener: () => void): () => void {
+  savedGestureListeners.add(listener);
+  return () => {
+    savedGestureListeners.delete(listener);
+  };
+}
+
+function notifySavedPlayerGesturesChanged(): void {
+  for (const listener of Array.from(savedGestureListeners)) {
+    try {
+      listener();
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+/**
+ * Mirrors NativeBrowserPlugin.extractRegistrableDomainForSniff so TS UI matches
+ * the exact per-site SharedPreferences key stored on Android.
+ */
+export function extractRegistrableDomain(rawUrlOrHost: string): string {
+  const trimmed = (rawUrlOrHost || '').trim().toLowerCase();
+  if (!trimmed) return '';
+  let host = trimmed;
+  try {
+    if (/^https?:\/\//i.test(host)) {
+      host = new URL(host).hostname.toLowerCase();
+    } else {
+      host = host.split('/')[0]?.split(':')[0] || '';
+    }
+  } catch {
+    return '';
+  }
+  if (host.startsWith('www.')) host = host.slice(4);
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return host;
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (
+    parts.length >= 3 &&
+    (lastTwo === 'co.uk' ||
+      lastTwo === 'com.cn' ||
+      lastTwo === 'co.jp' ||
+      lastTwo === 'com.tw' ||
+      lastTwo === 'com.hk')
+  ) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+export function formatSavedPlayerGestureLabel(gesture: SavedPlayerGesture): string {
+  const px = Math.round((Number.isFinite(gesture.nx) ? gesture.nx : 0.5) * 100);
+  const py = Math.round((Number.isFinite(gesture.ny) ? gesture.ny : 0.5) * 100);
+  if (gesture.kind === 'iframe') {
+    const host = (gesture.srcHost || '').trim();
+    return `内嵌播放器${host ? `(${host})` : ''} · ${px}%,${py}%`;
+  }
+  if (gesture.kind === 'selector') {
+    const sel = (gesture.selector || '').trim();
+    const shortSel = sel.length > 24 ? `${sel.slice(0, 24)}…` : sel;
+    return `按钮${shortSel ? `(${shortSel})` : ''} · ${px}%,${py}%`;
+  }
+  return `页面坐标 · ${px}%,${py}%`;
+}
+
+export async function listNativePlayerGestures(): Promise<SavedPlayerGesture[]> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.listPlayerGestures !== 'function') return [];
+  try {
+    const res = await plugin.listPlayerGestures();
+    const raw = Array.isArray(res?.items) ? res.items : [];
+    return raw
+      .filter((item): item is SavedPlayerGesture => Boolean(item && typeof item.domain === 'string' && item.domain))
+      .map((item) => ({
+        domain: item.domain,
+        kind: item.kind || 'viewport',
+        nx: typeof item.nx === 'number' ? item.nx : 0.5,
+        ny: typeof item.ny === 'number' ? item.ny : 0.5,
+        ...(typeof item.relX === 'number' ? { relX: item.relX } : {}),
+        ...(typeof item.relY === 'number' ? { relY: item.relY } : {}),
+        ...(typeof item.iframeIdx === 'number' ? { iframeIdx: item.iframeIdx } : {}),
+        ...(item.srcHost ? { srcHost: item.srcHost } : {}),
+        ...(item.selector ? { selector: item.selector } : {}),
+        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function clearNativePlayerGesture(options: {
+  url?: string;
+  domain?: string;
+  clearAll?: boolean;
+}): Promise<{ cleared: boolean; removedCount: number; domain?: string }> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.clearPlayerGesture !== 'function') {
+    return { cleared: false, removedCount: 0 };
+  }
+  try {
+    const res = await plugin.clearPlayerGesture(options);
+    const out = {
+      cleared: Boolean(res?.cleared),
+      removedCount: typeof res?.removedCount === 'number' ? res.removedCount : 0,
+      ...(res?.domain ? { domain: res.domain } : {}),
+    };
+    notifySavedPlayerGesturesChanged();
+    return out;
+  } catch {
+    return { cleared: false, removedCount: 0 };
+  }
+}
+
 /**
  * Opens the target website inside the real native Android WebView browser
  * (direct phone network, full cookies, JS, Cloudflare challenge support,
@@ -807,16 +958,22 @@ export async function openNativeBrowser(options: {
   if (options.forceFresh) {
     await clearEphemeralHostSession(options.url);
   }
-  const result = await plugin.open({
-    url: options.url,
-    ua: options.ua || 'mobile',
-    ...(options.forceFresh ? { forceFresh: true } : {}),
-    ...(options.autoCloseOnPass ? { autoCloseOnPass: true } : {}),
-    ...(options.autoCaptureHtml ? { autoCaptureHtml: true } : {}),
-    ...(options.verifyOnly ? { verifyOnly: true } : {}),
-    ...(options.autoCloseOnStream ? { autoCloseOnStream: true } : {}),
-    useProxy: options.useProxy !== false,
-  });
+  let result: NativeBrowserResult | null = null;
+  try {
+    result = await plugin.open({
+      url: options.url,
+      ua: options.ua || 'mobile',
+      ...(options.forceFresh ? { forceFresh: true } : {}),
+      ...(options.autoCloseOnPass ? { autoCloseOnPass: true } : {}),
+      ...(options.autoCaptureHtml ? { autoCaptureHtml: true } : {}),
+      ...(options.verifyOnly ? { verifyOnly: true } : {}),
+      ...(options.autoCloseOnStream ? { autoCloseOnStream: true } : {}),
+      useProxy: options.useProxy !== false,
+    });
+  } finally {
+    // User may have recorded or cleared a site gesture inside InAppBrowserActivity
+    notifySavedPlayerGesturesChanged();
+  }
   if (!result || !result.url) return null;
   if (result.cookies || result.userAgent) {
     saveEphemeralHostSession(result.url, result.cookies, result.userAgent);

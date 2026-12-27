@@ -99,6 +99,7 @@ public class InAppBrowserActivity extends Activity {
     private ProgressBar progressBar;
     private TextView uaToggleBtn;
     private TextView popupBlockBtn;
+    private TextView clearGestureBtn;
     private TextView streamBadgeView;
     private Button backBtn;
     private Button forwardBtn;
@@ -380,6 +381,45 @@ public class InAppBrowserActivity extends Activity {
         clearParams.setMargins(dp(6), 0, 0, 0);
         toolRow.addView(clearSiteCookieBtn, clearParams);
 
+        clearGestureBtn = new TextView(this);
+        clearGestureBtn.setTextSize(12f);
+        clearGestureBtn.setPadding(dp(8), dp(4), dp(8), dp(4));
+        clearGestureBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String current = webView != null && webView.getUrl() != null ? webView.getUrl() : initialUrl;
+                boolean hadPending = pendingTapHint != null;
+                pendingTapHint = null;
+                pendingTapAtMs = 0L;
+                pendingTapPageUrl = "";
+                gestureSavedForCurrentCapture = false;
+                showedGestureSaveToast = false;
+                boolean removedSaved = NativeBrowserPlugin.clearPlayerGestureHint(InAppBrowserActivity.this, current);
+                updateClearGestureButton();
+                if (removedSaved || hadPending) {
+                    showTapFeedbackChip(
+                            "已清除本站记忆手势，请重新点击正片播放按钮",
+                            "#E69F1239",
+                            "#FDA4AF",
+                            3000L
+                    );
+                    Toast.makeText(InAppBrowserActivity.this, "已清除本站记忆手势，可重新点击记录", Toast.LENGTH_SHORT).show();
+                } else {
+                    showTapFeedbackChip(
+                            "本站当前无已记住的点击手势",
+                            "#E6334155",
+                            "#94A3B8",
+                            2200L
+                    );
+                }
+            }
+        });
+        LinearLayout.LayoutParams gestureBtnParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gestureBtnParams.setMargins(dp(6), 0, 0, 0);
+        toolRow.addView(clearGestureBtn, gestureBtnParams);
+        updateClearGestureButton();
+
         streamBadgeView = new TextView(this);
         streamBadgeView.setTextSize(11f);
         streamBadgeView.setTextColor(Color.parseColor("#047857"));
@@ -526,6 +566,7 @@ public class InAppBrowserActivity extends Activity {
                 hideTapFeedbackChip();
                 cancelChallengeShieldTimers();
                 updatePopupBlockButton();
+                updateClearGestureButton();
             }
 
             @Override
@@ -540,6 +581,7 @@ public class InAppBrowserActivity extends Activity {
                     urlInput.setText(url);
                 }
                 updateNavButtons();
+                updateClearGestureButton();
                 progressBar.setVisibility(View.GONE);
                 // Always verify page is past Cloudflare/Turnstile before enabling popup & overlay shields
                 scheduleChallengeShieldCheck(view);
@@ -655,6 +697,7 @@ public class InAppBrowserActivity extends Activity {
                                 2800L
                         );
                         captureTapHintAsync(curUrl, nx, ny, now);
+                        updateClearGestureButton();
                     }
                 }
                 return false;
@@ -1625,6 +1668,17 @@ public class InAppBrowserActivity extends Activity {
                 + "  cur=cur.parentElement;"
                 + "}"
                 + "var tag=(el.tagName||'').toLowerCase();"
+                + "if(tag==='input'||tag==='textarea'||tag==='select'||tag==='option')return JSON.stringify({skipNoise:true});"
+                + "var anc=el;var inChromeNav=false;var looksPlayCtrl=false;"
+                + "for(var nd=0;nd<6&&anc;nd++){"
+                + "  var nt=(anc.tagName||'').toLowerCase();"
+                + "  var nc=typeof anc.className==='string'?anc.className:'';"
+                + "  var ni=anc.id||'';"
+                + "  if(/play|video|player|dplayer|artplayer|plyr|vjs|jw/i.test(nc+' '+ni)){looksPlayCtrl=true;}"
+                + "  if(nt==='header'||nt==='nav'||nt==='footer'){inChromeNav=true;}"
+                + "  anc=anc.parentElement;"
+                + "}"
+                + "if(inChromeNav&&!looksPlayCtrl)return JSON.stringify({skipNoise:true});"
                 + "if(tag==='html'||tag==='body')return null;"
                 + "var r=el.getBoundingClientRect();"
                 + "if(r.width<16||r.height<16)return null;"
@@ -1650,6 +1704,19 @@ public class InAppBrowserActivity extends Activity {
                     String jsonStr = parsed instanceof String ? (String) parsed : value;
                     if (jsonStr == null || jsonStr.isEmpty() || "null".equals(jsonStr)) return;
                     JSONObject obj = new JSONObject(jsonStr);
+                    if (obj.optBoolean("skipNoise", false)) {
+                        pendingTapHint = null;
+                        pendingTapAtMs = 0L;
+                        pendingTapPageUrl = "";
+                        updateClearGestureButton();
+                        showTapFeedbackChip(
+                                "已忽略导航/输入框误触，请点击正片播放按钮",
+                                "#E678350F",
+                                "#FBBF24",
+                                2400L
+                        );
+                        return;
+                    }
                     pendingTapHint = obj;
                     if (hasFullMediaStreamCaptured() && !gestureSavedForCurrentCapture) {
                         maybePersistLearnedTapHint();
@@ -1666,6 +1733,28 @@ public class InAppBrowserActivity extends Activity {
                 }
             }
         });
+    }
+
+    private void updateClearGestureButton() {
+        if (clearGestureBtn == null) return;
+        String current = (webView != null && webView.getUrl() != null && !webView.getUrl().isEmpty())
+                ? webView.getUrl()
+                : initialUrl;
+        boolean hasSaved = NativeBrowserPlugin.loadPlayerGestureHint(InAppBrowserActivity.this, current) != null;
+        boolean hasPending = pendingTapHint != null;
+        if (hasSaved) {
+            clearGestureBtn.setText("清手势·已记");
+            clearGestureBtn.setTextColor(Color.parseColor("#BE123C"));
+            clearGestureBtn.setBackground(roundedBg(Color.parseColor("#FFF1F2"), Color.parseColor("#FECDD3"), 6));
+        } else if (hasPending) {
+            clearGestureBtn.setText("清手势·待存");
+            clearGestureBtn.setTextColor(Color.parseColor("#0369A1"));
+            clearGestureBtn.setBackground(roundedBg(Color.parseColor("#F0F9FF"), Color.parseColor("#BAE6FD"), 6));
+        } else {
+            clearGestureBtn.setText("清手势");
+            clearGestureBtn.setTextColor(Color.parseColor("#64748B"));
+            clearGestureBtn.setBackground(roundedBg(Color.parseColor("#F8FAFC"), Color.parseColor("#CBD5E1"), 6));
+        }
     }
 
     private String formatGestureHintLabel(JSONObject hint) {
@@ -1771,6 +1860,7 @@ public class InAppBrowserActivity extends Activity {
         if (!isSameRootDomain(tapUrl, currentUrl)) return;
         NativeBrowserPlugin.savePlayerGestureHint(InAppBrowserActivity.this, tapUrl, hint);
         gestureSavedForCurrentCapture = true;
+        updateClearGestureButton();
         String label = formatGestureHintLabel(hint);
         showTapFeedbackChip(
                 "已记住手势：" + label + "，下次自动模拟点击",

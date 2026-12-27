@@ -653,6 +653,53 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void listPlayerGestures(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("available", true);
+        JSONArray list = listAllPlayerGestureHints(getContext());
+        JSArray arr = new JSArray();
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject item = list.optJSONObject(i);
+            if (item != null) {
+                arr.put(item);
+            }
+        }
+        ret.put("items", arr);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearPlayerGesture(PluginCall call) {
+        boolean clearAll = call.getBoolean("clearAll", false);
+        JSObject ret = new JSObject();
+        if (clearAll) {
+            int removed = clearAllPlayerGestureHints(getContext());
+            ret.put("cleared", removed > 0);
+            ret.put("removedCount", removed);
+            ret.put("domain", "*");
+            call.resolve(ret);
+            return;
+        }
+        String rawTarget = call.getString("domain", "");
+        if (rawTarget == null || rawTarget.trim().isEmpty()) {
+            rawTarget = call.getString("url", "");
+        }
+        String domain = extractRegistrableDomainForSniff(rawTarget);
+        if (domain.isEmpty()) {
+            ret.put("cleared", false);
+            ret.put("removedCount", 0);
+            ret.put("domain", "");
+            call.resolve(ret);
+            return;
+        }
+        boolean removed = clearPlayerGestureHint(getContext(), domain);
+        ret.put("cleared", removed);
+        ret.put("removedCount", removed ? 1 : 0);
+        ret.put("domain", domain);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void listExternalPlayers(PluginCall call) {
         Activity activity = getActivity();
         if (activity == null) {
@@ -1467,6 +1514,11 @@ public class NativeBrowserPlugin extends Plugin {
             if (host.startsWith("http://") || host.startsWith("https://")) {
                 Uri u = Uri.parse(host);
                 host = u.getHost() != null ? u.getHost().toLowerCase(Locale.ROOT) : "";
+            } else {
+                int slash = host.indexOf('/');
+                if (slash >= 0) host = host.substring(0, slash);
+                int colon = host.indexOf(':');
+                if (colon >= 0) host = host.substring(0, colon);
             }
         } catch (Exception ignored) {
             return "";
@@ -1576,6 +1628,76 @@ public class NativeBrowserPlugin extends Plugin {
         } catch (Exception ignored) {
             return null;
         }
+    }
+
+    static boolean clearPlayerGestureHint(Context ctx, String pageUrlOrDomain) {
+        if (ctx == null) return false;
+        String domain = extractRegistrableDomainForSniff(pageUrlOrDomain);
+        if (domain.isEmpty()) return false;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
+            boolean existed = prefs.contains(domain);
+            if (existed) {
+                prefs.edit().remove(domain).apply();
+            }
+            return existed;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static int clearAllPlayerGestureHints(Context ctx) {
+        if (ctx == null) return 0;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
+            Map<String, ?> all = prefs.getAll();
+            int count = all != null ? all.size() : 0;
+            if (count > 0) {
+                prefs.edit().clear().apply();
+            }
+            return count;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    static JSONArray listAllPlayerGestureHints(Context ctx) {
+        JSONArray result = new JSONArray();
+        if (ctx == null) return result;
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
+            Map<String, ?> all = prefs.getAll();
+            if (all == null || all.isEmpty()) return result;
+            List<JSONObject> rows = new ArrayList<>();
+            for (Map.Entry<String, ?> entry : all.entrySet()) {
+                Object val = entry.getValue();
+                if (!(val instanceof String)) continue;
+                try {
+                    JSONObject obj = new JSONObject((String) val);
+                    obj.put("domain", entry.getKey());
+                    rows.add(obj);
+                } catch (Exception ignored) {
+                    // skip corrupted entry
+                }
+            }
+            Collections.sort(rows, new Comparator<JSONObject>() {
+                @Override
+                public int compare(JSONObject a, JSONObject b) {
+                    long ta = a.optLong("updatedAt", 0L);
+                    long tb = b.optLong("updatedAt", 0L);
+                    return tb > ta ? 1 : (tb < ta ? -1 : 0);
+                }
+            });
+            for (JSONObject row : rows) {
+                result.put(row);
+            }
+        } catch (Exception ignored) {
+            // ignore list errors
+        }
+        return result;
     }
 
     private void dispatchRealTap(

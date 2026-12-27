@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Database,
-  Download,
   Play,
+  Pointer,
   RotateCcw,
   Search,
   Trash2,
@@ -12,6 +12,16 @@ import {
 } from 'lucide-react';
 import type { SiteMemoryRecord } from '../types/cloudstream';
 import { searchSiteMemoryRecords } from '../lib/siteMemory';
+import {
+  clearNativePlayerGesture,
+  extractRegistrableDomain,
+  formatSavedPlayerGestureLabel,
+  isNativeGestureControlAvailable,
+  listNativePlayerGestures,
+  subscribeSavedPlayerGesturesChanged,
+  type SavedPlayerGesture,
+} from '../lib/nativeBrowser';
+import { GestureMemoryPanel } from './GestureMemoryPanel';
 import { SiteCheckBadges } from './SiteCheckBadges';
 
 interface SiteMemoryViewProps {
@@ -60,6 +70,72 @@ export function SiteMemoryView({
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'both' | 'playback_only'>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [savedGestures, setSavedGestures] = useState<SavedPlayerGesture[]>([]);
+  const [showGesturePanel, setShowGesturePanel] = useState(false);
+  const [clearingDomain, setClearingDomain] = useState<string | null>(null);
+  const [gestureFeedback, setGestureFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isNativeGestureControlAvailable()) return;
+    let active = true;
+    const refresh = () => {
+      void listNativePlayerGestures().then((items) => {
+        if (active) setSavedGestures(items);
+      });
+    };
+    refresh();
+    const unsub = subscribeSavedPlayerGesturesChanged(refresh);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  const gestureByDomain = useMemo(() => {
+    const map: Record<string, SavedPlayerGesture> = {};
+    for (const g of savedGestures) {
+      map[g.domain] = g;
+    }
+    return map;
+  }, [savedGestures]);
+
+  const domainNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const rec of records) {
+      const d = extractRegistrableDomain(rec.mainUrl);
+      if (d && !map[d]) map[d] = rec.name;
+    }
+    return map;
+  }, [records]);
+
+  async function handleClearGestureDomain(domain: string) {
+    setClearingDomain(domain);
+    try {
+      const res = await clearNativePlayerGesture({ domain });
+      const latest = await listNativePlayerGestures();
+      setSavedGestures(latest);
+      setGestureFeedback(
+        res.cleared ? `已清除 ${domain} 的记忆点击手势` : `${domain} 暂无已保存的手势`
+      );
+      window.setTimeout(() => setGestureFeedback(null), 2600);
+    } finally {
+      setClearingDomain(null);
+    }
+  }
+
+  async function handleClearAllGestures() {
+    setClearingDomain('*');
+    try {
+      const res = await clearNativePlayerGesture({ clearAll: true });
+      setSavedGestures([]);
+      setGestureFeedback(
+        res.removedCount > 0 ? `已清空全部 ${res.removedCount} 个网站的记忆手势` : '暂无可清空的手势'
+      );
+      window.setTimeout(() => setGestureFeedback(null), 2600);
+    } finally {
+      setClearingDomain(null);
+    }
+  }
 
   const dualVerifiedCount = useMemo(
     () => records.filter((r) => Boolean(r.searchVerified || r.searchConfig?.verified) && r.playbackVerified !== false).length,
@@ -78,8 +154,6 @@ export function SiteMemoryView({
     }
     return byQuery;
   }, [records, query, statusFilter]);
-
-  const canBackup = nonEmptyRepoCount > 0 || records.length > 0;
 
   return (
     <section aria-label="历史网站记忆库" className="space-y-3.5">
@@ -100,6 +174,20 @@ export function SiteMemoryView({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {savedGestures.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowGesturePanel((v) => !v)}
+                className={`inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                  showGesturePanel
+                    ? 'border-blue-300 bg-blue-50 text-blue-800'
+                    : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Pointer className="w-3.5 h-3.5 shrink-0 text-blue-600" aria-hidden="true" />
+                <span>手势记忆 ({savedGestures.length})</span>
+              </button>
+            )}
             {unsyncedVerifiedCount > 0 && onSyncVerifiedSites && (
               <button
                 type="button"
@@ -113,6 +201,26 @@ export function SiteMemoryView({
             )}
           </div>
         </div>
+
+        {(showGesturePanel || gestureFeedback) && (
+          <div className="mt-3 space-y-2">
+            {gestureFeedback && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/90 px-3 py-1.5 text-xs font-medium text-emerald-800">
+                {gestureFeedback}
+              </div>
+            )}
+            {showGesturePanel && (
+              <GestureMemoryPanel
+                gestures={savedGestures}
+                domainNameMap={domainNameMap}
+                clearingDomain={clearingDomain}
+                onClearDomain={(d) => void handleClearGestureDomain(d)}
+                onClearAll={() => void handleClearAllGestures()}
+                onClose={() => setShowGesturePanel(false)}
+              />
+            )}
+          </div>
+        )}
 
         <div className="mt-3.5 flex flex-col gap-2.5">
           <div className="relative">
@@ -239,6 +347,8 @@ export function SiteMemoryView({
             const isDualOk =
               Boolean(rec.searchVerified || rec.searchConfig?.verified) &&
               rec.playbackVerified !== false;
+            const recDomain = extractRegistrableDomain(rec.mainUrl);
+            const recGesture = recDomain ? gestureByDomain[recDomain] : undefined;
             return (
               <article
                 key={rec.id}
@@ -339,9 +449,17 @@ export function SiteMemoryView({
                         )}
                       </div>
                     )}
+                    {recGesture && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-blue-100 bg-blue-50/60 px-2.5 py-1.5 text-[11px] text-slate-700">
+                        <Pointer className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                        <span className="min-w-0 break-all">
+                          已记点击手势：{formatSavedPlayerGestureLabel(recGesture)}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0 pt-1 lg:pt-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 pt-1 lg:pt-0">
                     <button
                       type="button"
                       onClick={() => onApplyToWorkspace(rec)}
@@ -359,6 +477,19 @@ export function SiteMemoryView({
                       <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>一键复测</span>
                     </button>
+
+                    {recGesture && (
+                      <button
+                        type="button"
+                        disabled={clearingDomain === recGesture.domain}
+                        onClick={() => void handleClearGestureDomain(recGesture.domain)}
+                        title={`清除 ${recGesture.domain} 的记忆播放点击位置`}
+                        className="inline-flex items-center justify-center gap-1 h-9 sm:h-8 px-2.5 text-xs font-medium rounded-lg border border-rose-200 bg-rose-50/70 text-rose-700 hover:bg-rose-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Pointer className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>{clearingDomain === recGesture.domain ? '清除中...' : '清手势'}</span>
+                      </button>
+                    )}
 
                     {isConfirming ? (
                       <div className="inline-flex items-center gap-1 shrink-0">
