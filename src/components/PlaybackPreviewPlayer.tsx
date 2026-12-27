@@ -807,13 +807,14 @@ export const PlaybackPreviewPlayer = forwardRef<
   }, [clearSpeedBoostTimer, revealControlsBriefly]);
 
   const startSpeedBoost2x = useCallback(() => {
+    const blockedFullscreen = isFullscreen && fullscreenKindRef.current !== 'portrait_fs';
     if (
       isSpeedBoost2xRef.current ||
       pendingModeRef.current ||
       isDraggingRef.current ||
       !ytModeRef.current ||
       isFloating ||
-      isFullscreen
+      blockedFullscreen
     ) {
       return;
     }
@@ -848,7 +849,8 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   // Safety cleanup for long-press 2x speed on blur, backgrounding, mode switch, or unmount
   useEffect(() => {
-    if (!youtubeMode || isFloating || isFullscreen || pendingMode || errorMsg) {
+    const blockedFullscreen = isFullscreen && fullscreenKindRef.current !== 'portrait_fs';
+    if (!youtubeMode || isFloating || blockedFullscreen || pendingMode || errorMsg) {
       stopSpeedBoost2x();
     }
   }, [youtubeMode, isFloating, isFullscreen, pendingMode, errorMsg, stopSpeedBoost2x]);
@@ -4384,7 +4386,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     const startY = e.clientY;
     const startTime = performance.now();
 
-    // 1. FULLSCREEN pull-down exit
+    // 1. FULLSCREEN: portrait_fs supports hold-anywhere x2 speed boost + pull-down exit
     if (isFullscreen) {
       fsExitDragRef.current = {
         pointerId,
@@ -4396,15 +4398,36 @@ export const PlaybackPreviewPlayer = forwardRef<
         dy: 0,
         active: false,
       };
+      clearSpeedBoostTimer();
+      const canArmPortraitBoost =
+        fullscreenKindRef.current === 'portrait_fs' &&
+        !isFloating &&
+        !pendingMode &&
+        !errorMsg &&
+        !useSingleNativeEngine;
+      if (canArmPortraitBoost) {
+        speedBoostTimerRef.current = window.setTimeout(() => {
+          speedBoostTimerRef.current = null;
+          if (fsExitDragRef.current && !fsExitDragRef.current.active && !isDraggingRef.current) {
+            startSpeedBoost2x();
+          }
+        }, 320);
+      }
       attachWindowDrag(
         pointerId,
         (ev) => {
           const fsDrag = fsExitDragRef.current;
           if (!fsDrag) return;
+          // While 2x speed boost is active, keep finger locked on hold without triggering pull-down exit
+          if (isSpeedBoost2xRef.current) return;
           const dx = ev.clientX - fsDrag.startX;
           const dy = ev.clientY - fsDrag.startY;
+          if (Math.hypot(dx, dy) > 10) {
+            clearSpeedBoostTimer();
+          }
           if (!fsDrag.active) {
             if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.9) {
+              clearSpeedBoostTimer();
               fsDrag.active = true;
               isDraggingRef.current = true;
               ytVideoSuppressClickRef.current = true;
@@ -4463,10 +4486,15 @@ export const PlaybackPreviewPlayer = forwardRef<
           }
         },
         () => {
+          clearSpeedBoostTimer();
+          const wasBoosted = isSpeedBoost2xRef.current;
+          if (wasBoosted) {
+            stopSpeedBoost2x();
+          }
           const fsDrag = fsExitDragRef.current;
           fsExitDragRef.current = null;
           isDraggingRef.current = false;
-          if (!fsDrag) return;
+          if (wasBoosted || !fsDrag) return;
           if (!fsDrag.active) {
             if (performance.now() - startTime < 360) {
               handleVideoZoneTap(startX);
@@ -5014,9 +5042,14 @@ export const PlaybackPreviewPlayer = forwardRef<
                   }
                 : undefined
             }
+            onContextMenu={
+              isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                ? (e) => e.preventDefault()
+                : undefined
+            }
             className={
               isFullscreen
-                ? 'relative flex-1 min-h-0 w-full bg-transparent flex items-center justify-center overflow-hidden touch-none'
+                ? 'relative flex-1 min-h-0 w-full bg-transparent flex items-center justify-center overflow-hidden touch-none select-none [-webkit-touch-callout:none]'
                 : youtubeMode
                   ? 'w-full h-full touch-none'
                   : 'w-full'
@@ -5030,13 +5063,17 @@ export const PlaybackPreviewPlayer = forwardRef<
               onTouchEnd={handleVideoTouchEnd}
               onTouchCancel={handleVideoTouchEnd}
               onContextMenu={(e) => {
-                if (youtubeMode && !isFloating && !isFullscreen && !pendingMode) {
+                const inBoostableView =
+                  !isFloating &&
+                  !pendingMode &&
+                  (youtubeMode && (!isFullscreen || fullscreenKindRef.current === 'portrait_fs'));
+                if (inBoostableView) {
                   e.preventDefault();
                 }
               }}
               className={
                 isFullscreen
-                  ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none'
+                  ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]'
                   : youtubeMode
                     ? `relative w-full h-full bg-black overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
@@ -5088,20 +5125,40 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* YouTube-style top-center x2 speed boost indicator (only visible element during long-press) */}
-            {isSpeedBoost2x && !isFullscreen && !isFloating && !pendingMode && !errorMsg && (
-              <div
-                data-testid="yt-speed-boost-pill"
-                className="pointer-events-none absolute top-2.5 inset-x-0 z-40 flex justify-center"
-              >
-                <div className="animate-sf-seek-pop inline-flex items-center gap-1.5 rounded-full bg-black/62 backdrop-blur-[4px] border border-white/15 px-3.5 py-1 text-white shadow-[0_4px_16px_rgba(0,0,0,0.45)]">
-                  <span className="text-[13px] font-bold font-mono tabular-nums tracking-[0.02em] leading-none">
-                    x2
-                  </span>
-                  <FastForward className="h-3.5 w-3.5 text-white animate-sf-speed-nudge shrink-0" />
+            {/* YouTube-style top-center x2 speed boost indicator (only visible element during long-press in docked & portrait_fs) */}
+            {isSpeedBoost2x &&
+              (!isFullscreen || fullscreenKindRef.current === 'portrait_fs') &&
+              !isFloating &&
+              !pendingMode &&
+              !errorMsg && (
+                <div
+                  data-testid="yt-speed-boost-pill"
+                  className={`pointer-events-none absolute inset-x-0 z-40 flex justify-center ${
+                    isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                      ? 'top-[max(0.75rem,env(safe-area-inset-top))]'
+                      : 'top-2.5'
+                  }`}
+                >
+                  <div
+                    className={`animate-sf-seek-pop inline-flex items-center gap-1.5 rounded-full bg-black/62 backdrop-blur-[4px] border border-white/15 text-white shadow-[0_4px_16px_rgba(0,0,0,0.45)] ${
+                      isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                        ? 'px-4 py-1.5'
+                        : 'px-3.5 py-1'
+                    }`}
+                  >
+                    <span
+                      className={`font-bold font-mono tabular-nums tracking-[0.02em] leading-none ${
+                        isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                          ? 'text-[13.5px]'
+                          : 'text-[13px]'
+                      }`}
+                    >
+                      x2
+                    </span>
+                    <FastForward className="h-3.5 w-3.5 text-white animate-sf-speed-nudge shrink-0" />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
             {/* Cinema skeleton (initial manifest/stream parse) & frosted indicator (mid-playback rebuffer) for Web <video> */}
             {!isSpeedBoost2x &&
