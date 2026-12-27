@@ -1,7 +1,9 @@
 package com.streamforge.cloudstream;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.res.AssetManager;
+import android.os.SystemClock;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -36,23 +38,33 @@ public final class SherpaLocalRecognizer {
         void onDownloadStateChanged(boolean downloading, int progress, boolean downloaded, String statusMessage);
     }
 
+    public static final String PRECISION_INT8 = "int8";
+    public static final String PRECISION_FP32 = "fp32";
+
     // Official FunAudioLLM SenseVoiceSmall (2024-07-17) — exact same model as Cloud SenseVoice.
     // NOTE: Do NOT use 2025-09-09 (WSYue-ASR), which was fine-tuned on 21,800h Cantonese and degrades Japanese.
     private static final String MODEL_SUBDIR = "subtitle-models/sensevoice-ja-official-20240717";
     private static final String LEGACY_MODEL_SUBDIR = "subtitle-models/sensevoice";
-    private static final String MODEL_FILE_NAME = "model.int8.onnx";
+    private static final String MODEL_FILE_NAME_INT8 = "model.int8.onnx";
+    private static final String MODEL_FILE_NAME_FP32 = "model.onnx";
     private static final String TOKENS_FILE_NAME = "tokens.txt";
-    private static final long MIN_MODEL_BYTES = 180L * 1024L * 1024L;
+    private static final long MIN_MODEL_BYTES_INT8 = 180L * 1024L * 1024L;
+    private static final long MIN_MODEL_BYTES_FP32 = 750L * 1024L * 1024L;
     private static final long MIN_TOKENS_BYTES = 100L * 1024L;
-    private static final long ESTIMATED_TOTAL_BYTES = 239_549_735L;
+    private static final long ESTIMATED_TOTAL_BYTES_INT8 = 239_549_735L;
+    private static final long ESTIMATED_TOTAL_BYTES_FP32 = 938_000_000L;
 
     private static final String[] TOKENS_URLS = new String[]{
             "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
             "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt"
     };
-    private static final String[] MODEL_URLS = new String[]{
+    private static final String[] MODEL_URLS_INT8 = new String[]{
             "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
             "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx"
+    };
+    private static final String[] MODEL_URLS_FP32 = new String[]{
+            "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.onnx",
+            "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.onnx"
     };
 
     private static final Pattern SENSEVOICE_TAG_PATTERN = Pattern.compile("<\\|[^|>]*\\|>");
@@ -68,12 +80,25 @@ public final class SherpaLocalRecognizer {
     private static final AtomicBoolean sCancelRequested = new AtomicBoolean(false);
     private static volatile int sDownloadProgress = 0;
     private static volatile String sDownloadStatus = "";
+    private static volatile String sDownloadingPrecision = PRECISION_INT8;
     private static volatile Thread sDownloadThread = null;
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
     private static volatile Boolean sLibraryAvailableCache = null;
+    private static volatile String sLastActiveProvider = "";
+    private static volatile int sLastActiveThreads = 0;
+    private static volatile int sLastInferMs = 0;
+    private static volatile float sLastAvgRtf = 0f;
 
     private final Object nativeLock = new Object();
     private Object recognizerObj = null;
+    private String initializedPrecision = PRECISION_INT8;
+    private String activeProvider = "cpu";
+    private int activeThreads = 2;
+    private float[] scratchSamples = null;
+    private volatile int lastInferMs = 0;
+    private volatile int lastAudioDurMs = 0;
+    private volatile float lastRtf = 0f;
+    private volatile float avgRtf = 0f;
     private Method createStreamMethod = null;
     private Method decodeMethod = null;
     private Method getResultMethod = null;
@@ -82,6 +107,11 @@ public final class SherpaLocalRecognizer {
     private Method releaseStreamMethod = null;
     private Method getTextMethod = null;
     private volatile String lastInitError = "";
+
+    public static String normalizePrecision(String raw) {
+        if (PRECISION_FP32.equalsIgnoreCase(raw)) return PRECISION_FP32;
+        return PRECISION_INT8;
+    }
 
     public static void addDownloadListener(DownloadListener listener) {
         if (listener != null && !sListeners.contains(listener)) {
@@ -128,11 +158,24 @@ public final class SherpaLocalRecognizer {
     }
 
     public static File getModelFile(Context context) {
-        return new File(getModelDir(context), MODEL_FILE_NAME);
+        return getModelFile(context, PRECISION_INT8);
+    }
+
+    public static File getModelFile(Context context, String precision) {
+        String p = normalizePrecision(precision);
+        return new File(getModelDir(context), PRECISION_FP32.equals(p) ? MODEL_FILE_NAME_FP32 : MODEL_FILE_NAME_INT8);
     }
 
     public static File getTokensFile(Context context) {
         return new File(getModelDir(context), TOKENS_FILE_NAME);
+    }
+
+    private static long minBytesForPrecision(String precision) {
+        return PRECISION_FP32.equals(normalizePrecision(precision)) ? MIN_MODEL_BYTES_FP32 : MIN_MODEL_BYTES_INT8;
+    }
+
+    private static long estimatedBytesForPrecision(String precision) {
+        return PRECISION_FP32.equals(normalizePrecision(precision)) ? ESTIMATED_TOTAL_BYTES_FP32 : ESTIMATED_TOTAL_BYTES_INT8;
     }
 
     private static void cleanupLegacyCantoneseModelIfPresent(Context context) {
@@ -155,22 +198,42 @@ public final class SherpaLocalRecognizer {
     }
 
     public static boolean isModelDownloaded(Context context) {
+        return isModelDownloaded(context, PRECISION_INT8) || isModelDownloaded(context, PRECISION_FP32);
+    }
+
+    public static boolean isModelDownloaded(Context context, String precision) {
         if (context == null) return false;
         cleanupLegacyCantoneseModelIfPresent(context);
-        File model = getModelFile(context);
+        File model = getModelFile(context, precision);
         File tokens = getTokensFile(context);
-        return model.isFile() && model.length() >= MIN_MODEL_BYTES
+        return model.isFile() && model.length() >= minBytesForPrecision(precision)
                 && tokens.isFile() && tokens.length() >= MIN_TOKENS_BYTES;
     }
 
     public static long getDownloadedSizeBytes(Context context) {
         if (context == null) return 0L;
         long total = 0L;
-        File model = getModelFile(context);
+        File int8 = getModelFile(context, PRECISION_INT8);
+        File fp32 = getModelFile(context, PRECISION_FP32);
+        File tokens = getTokensFile(context);
+        if (int8.isFile()) total += int8.length();
+        if (fp32.isFile()) total += fp32.length();
+        if (tokens.isFile()) total += tokens.length();
+        return total;
+    }
+
+    public static long getDownloadedSizeBytes(Context context, String precision) {
+        if (context == null) return 0L;
+        long total = 0L;
+        File model = getModelFile(context, precision);
         File tokens = getTokensFile(context);
         if (model.isFile()) total += model.length();
         if (tokens.isFile()) total += tokens.length();
         return total;
+    }
+
+    public static String getDownloadingPrecision() {
+        return sDownloadingPrecision;
     }
 
     public static boolean isDownloading() {
@@ -195,12 +258,35 @@ public final class SherpaLocalRecognizer {
     }
 
     public static boolean deleteModel(Context context) {
+        return deleteModel(context, null);
+    }
+
+    public static boolean deleteModel(Context context, String precisionOrNullForAll) {
         if (context == null) return false;
         cancelDownload(context);
         sLegacyCleaned.set(false);
         cleanupLegacyCantoneseModelIfPresent(context);
         File dir = getModelDir(context);
         boolean ok = true;
+        if (precisionOrNullForAll != null && !precisionOrNullForAll.trim().isEmpty()) {
+            String p = normalizePrecision(precisionOrNullForAll);
+            File target = getModelFile(context, p);
+            if (target.isFile() && !target.delete()) {
+                ok = false;
+            }
+            // Keep tokens.txt if the other precision weight is still installed
+            String other = PRECISION_FP32.equals(p) ? PRECISION_INT8 : PRECISION_FP32;
+            if (!isModelDownloaded(context, other)) {
+                File tokens = getTokensFile(context);
+                if (tokens.isFile()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tokens.delete();
+                }
+            }
+            sDownloadProgress = 0;
+            notifyDownloadListeners(context, "已清理 SenseVoice " + (PRECISION_FP32.equals(p) ? "FP32" : "INT8") + " 模型");
+            return ok;
+        }
         if (dir.isDirectory()) {
             File[] files = dir.listFiles();
             if (files != null) {
@@ -217,16 +303,24 @@ public final class SherpaLocalRecognizer {
     }
 
     public static boolean startModelDownload(final Context context) {
+        return startModelDownload(context, PRECISION_INT8);
+    }
+
+    public static boolean startModelDownload(final Context context, final String rawPrecision) {
         if (context == null) return false;
+        final String precision = normalizePrecision(rawPrecision);
+        final boolean isFp32 = PRECISION_FP32.equals(precision);
+        final String label = isFp32 ? "FP32 (~894MB)" : "INT8 (~228MB)";
         final Context appCtx = context.getApplicationContext();
-        if (isModelDownloaded(appCtx)) {
+        if (isModelDownloaded(appCtx, precision)) {
             sDownloadProgress = 100;
-            notifyDownloadListeners(appCtx, "离线日语模型已就绪");
+            notifyDownloadListeners(appCtx, "离线日语模型 " + label + " 已就绪");
             return true;
         }
         if (!sDownloading.compareAndSet(false, true)) {
             return true;
         }
+        sDownloadingPrecision = precision;
         sCancelRequested.set(false);
         sDownloadProgress = 0;
         notifyDownloadListeners(appCtx, "正在连接模型镜像源...");
@@ -242,16 +336,19 @@ public final class SherpaLocalRecognizer {
                     File tokensFile = getTokensFile(appCtx);
                     if (!tokensFile.isFile() || tokensFile.length() < MIN_TOKENS_BYTES) {
                         notifyDownloadListeners(appCtx, "正在下载词表 (tokens.txt)...");
-                        downloadWithMirrors(TOKENS_URLS, tokensFile, MIN_TOKENS_BYTES, 0, 2, appCtx);
+                        downloadWithMirrors(TOKENS_URLS, tokensFile, MIN_TOKENS_BYTES, 320_000L, 0, 2, label, appCtx);
                     }
                     if (sCancelRequested.get()) {
                         notifyDownloadListeners(appCtx, "已取消下载");
                         return;
                     }
-                    File modelFile = getModelFile(appCtx);
-                    if (!modelFile.isFile() || modelFile.length() < MIN_MODEL_BYTES) {
-                        notifyDownloadListeners(appCtx, "正在下载原版离线日语模型 (~228MB)...");
-                        downloadWithMirrors(MODEL_URLS, modelFile, MIN_MODEL_BYTES, 2, 98, appCtx);
+                    File modelFile = getModelFile(appCtx, precision);
+                    long minBytes = minBytesForPrecision(precision);
+                    long estBytes = estimatedBytesForPrecision(precision);
+                    String[] urls = isFp32 ? MODEL_URLS_FP32 : MODEL_URLS_INT8;
+                    if (!modelFile.isFile() || modelFile.length() < minBytes) {
+                        notifyDownloadListeners(appCtx, "正在下载 SenseVoice " + label + "...");
+                        downloadWithMirrors(urls, modelFile, minBytes, estBytes, 2, 98, label, appCtx);
                     }
                     if (sCancelRequested.get()) {
                         notifyDownloadListeners(appCtx, "已取消下载");
@@ -259,7 +356,7 @@ public final class SherpaLocalRecognizer {
                     }
                     sDownloadProgress = 100;
                     sDownloading.set(false);
-                    notifyDownloadListeners(appCtx, "原版离线日语模型已就绪，正在启动本地识别...");
+                    notifyDownloadListeners(appCtx, "SenseVoice " + label + " 已就绪，正在启动本地识别...");
                 } catch (Exception e) {
                     sDownloading.set(false);
                     String msg = sCancelRequested.get()
@@ -283,8 +380,10 @@ public final class SherpaLocalRecognizer {
             String[] urls,
             File destFile,
             long minValidBytes,
+            long estimatedBytes,
             int basePercent,
             int spanPercent,
+            String label,
             Context appCtx
     ) throws IOException {
         IOException lastErr = null;
@@ -298,7 +397,7 @@ public final class SherpaLocalRecognizer {
                 notifyDownloadListeners(appCtx, "正在切换备用镜像源下载...");
             }
             try {
-                downloadSingleFile(urlStr, tmpFile, minValidBytes, basePercent, spanPercent, appCtx);
+                downloadSingleFile(urlStr, tmpFile, minValidBytes, estimatedBytes, basePercent, spanPercent, label, appCtx);
                 if (destFile.exists() && !destFile.delete()) {
                     throw new IOException("无法覆盖旧模型文件");
                 }
@@ -323,8 +422,10 @@ public final class SherpaLocalRecognizer {
             String initialUrl,
             File tmpFile,
             long minValidBytes,
+            long estimatedBytes,
             int basePercent,
             int spanPercent,
+            String label,
             Context appCtx
     ) throws IOException {
         long existingBytes = tmpFile.isFile() ? tmpFile.length() : 0L;
@@ -353,7 +454,7 @@ public final class SherpaLocalRecognizer {
             } else if (contentLen > 0L) {
                 totalBytes = contentLen;
             } else {
-                totalBytes = minValidBytes >= MIN_MODEL_BYTES ? ESTIMATED_TOTAL_BYTES : 320_000L;
+                totalBytes = estimatedBytes;
             }
 
             long downloaded = resuming ? existingBytes : 0L;
@@ -376,12 +477,12 @@ public final class SherpaLocalRecognizer {
                         lastReportMs = now;
                         lastReportedPct = pct;
                         sDownloadProgress = Math.max(0, Math.min(99, pct));
-                        if (minValidBytes >= MIN_MODEL_BYTES) {
+                        if (minValidBytes >= MIN_MODEL_BYTES_INT8) {
                             double doneMb = downloaded / (1024.0 * 1024.0);
                             double totMb = totalBytes / (1024.0 * 1024.0);
                             notifyDownloadListeners(
                                     appCtx,
-                                    String.format(Locale.US, "下载离线日语模型 %d%% (%.1f/%.0f MB)", sDownloadProgress, doneMb, totMb)
+                                    String.format(Locale.US, "下载 %s %d%% (%.1f/%.0f MB)", label, sDownloadProgress, doneMb, totMb)
                             );
                         }
                     }
@@ -452,6 +553,64 @@ public final class SherpaLocalRecognizer {
         return conn.getContentLength();
     }
 
+    public static String getLastActiveProvider() {
+        return sLastActiveProvider != null ? sLastActiveProvider : "";
+    }
+
+    public static int getLastActiveThreads() {
+        return sLastActiveThreads;
+    }
+
+    public static int getLastInferMsStatic() {
+        return sLastInferMs;
+    }
+
+    public static float getLastAvgRtfStatic() {
+        return sLastAvgRtf;
+    }
+
+    public static long getDeviceTotalRamMb(Context context) {
+        if (context == null) return 0L;
+        try {
+            ActivityManager am = (ActivityManager) context.getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return 0L;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            return Math.max(0L, mi.totalMem / (1024L * 1024L));
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    public static boolean isLowRamForFp32(Context context) {
+        if (context == null) return false;
+        try {
+            ActivityManager am = (ActivityManager) context.getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            long totalMb = mi.totalMem / (1024L * 1024L);
+            long availMb = mi.availMem / (1024L * 1024L);
+            return mi.lowMemory || (totalMb > 0L && totalMb < 5500L) || (availMb > 0L && availMb < 1400L);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static int computeOptimalThreads(String precision, int cpuCores) {
+        int cores = Math.max(2, cpuCores);
+        boolean isFp32 = PRECISION_FP32.equals(normalizePrecision(precision));
+        // On Android big.LITTLE SoCs, exceeding 4 threads spills onto LITTLE cores and adds barrier spin overhead.
+        if (isFp32) {
+            if (cores >= 8) return 4;
+            if (cores >= 6) return 3;
+            return 2;
+        }
+        if (cores >= 8) return 3;
+        if (cores >= 6) return 3;
+        return 2;
+    }
+
     public String getLastInitError() {
         return lastInitError != null ? lastInitError : "";
     }
@@ -462,60 +621,182 @@ public final class SherpaLocalRecognizer {
         }
     }
 
-    public boolean initIfReady(Context context) {
+    public String getInitializedPrecision() {
         synchronized (nativeLock) {
-            if (recognizerObj != null) return true;
+            return initializedPrecision;
+        }
+    }
+
+    public String getActiveProvider() {
+        synchronized (nativeLock) {
+            return activeProvider;
+        }
+    }
+
+    public int getActiveThreads() {
+        synchronized (nativeLock) {
+            return activeThreads;
+        }
+    }
+
+    public int getLastInferMs() {
+        return lastInferMs;
+    }
+
+    public int getLastAudioDurMs() {
+        return lastAudioDurMs;
+    }
+
+    public float getLastRtf() {
+        return lastRtf;
+    }
+
+    public float getAvgRtf() {
+        return avgRtf;
+    }
+
+    public boolean initIfReady(Context context) {
+        return initIfReady(context, PRECISION_INT8);
+    }
+
+    public boolean initIfReady(Context context, String requestedPrecision) {
+        String desired = normalizePrecision(requestedPrecision);
+        // If requested precision isn't downloaded yet but the other precision is, use what's available
+        String effective = isModelDownloaded(context, desired)
+                ? desired
+                : (isModelDownloaded(context, PRECISION_INT8) ? PRECISION_INT8 : (isModelDownloaded(context, PRECISION_FP32) ? PRECISION_FP32 : desired));
+        synchronized (nativeLock) {
+            if (recognizerObj != null && effective.equals(initializedPrecision)) return true;
+            if (recognizerObj != null) {
+                release();
+            }
             lastInitError = "";
             if (!isLibraryAvailable()) {
                 lastInitError = "当前安装包未包含 Sherpa-ONNX 离线库";
                 return false;
             }
-            if (!isModelDownloaded(context)) {
+            if (!isModelDownloaded(context, effective)) {
                 lastInitError = "尚未下载离线日语模型";
                 return false;
             }
             try {
-                File modelFile = getModelFile(context);
+                File modelFile = getModelFile(context, effective);
                 File tokensFile = getTokensFile(context);
+                boolean isFp32 = PRECISION_FP32.equals(effective);
+                int threads = computeOptimalThreads(effective, Runtime.getRuntime().availableProcessors());
 
-                Class<?> svCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig");
-                Object svCfg = svCls.getDeclaredConstructor().newInstance();
-                svCls.getMethod("setModel", String.class).invoke(svCfg, modelFile.getAbsolutePath());
-                svCls.getMethod("setLanguage", String.class).invoke(svCfg, "ja");
-                // Disable ITN so SenseVoice neither injects punctuation nor converts spoken numbers to Chinese numerals
-                svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, false);
+                // For FP32 (894MB) try XNNPACK first for faster ARM NEON FP32 kernels, falling back cleanly to CPU.
+                // For INT8 (228MB) prefer CPU directly so ONNX Runtime uses optimized quantized MLAS kernels.
+                String[] providerCandidates = isFp32
+                        ? new String[]{"xnnpack", "cpu"}
+                        : new String[]{"cpu"};
 
-                Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineModelConfig");
-                Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
-                modelCls.getMethod("setSenseVoice", svCls).invoke(modelCfg, svCfg);
-                modelCls.getMethod("setTokens", String.class).invoke(modelCfg, tokensFile.getAbsolutePath());
-                int cores = Runtime.getRuntime().availableProcessors();
-                int threads = Math.max(2, Math.min(3, cores / 2));
-                modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
-                modelCls.getMethod("setProvider", String.class).invoke(modelCfg, "cpu");
-                modelCls.getMethod("setDebug", boolean.class).invoke(modelCfg, false);
+                Throwable lastProviderErr = null;
+                for (String candidate : providerCandidates) {
+                    Object createdRec = null;
+                    Method cStream = null;
+                    Method dec = null;
+                    Method gRes = null;
+                    Method rRec = null;
+                    Method aWave = null;
+                    Method rStream = null;
+                    Method gText = null;
+                    try {
+                        Class<?> svCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig");
+                        Object svCfg = svCls.getDeclaredConstructor().newInstance();
+                        svCls.getMethod("setModel", String.class).invoke(svCfg, modelFile.getAbsolutePath());
+                        svCls.getMethod("setLanguage", String.class).invoke(svCfg, "ja");
+                        // Disable ITN so SenseVoice neither injects punctuation nor converts spoken numbers to Chinese numerals
+                        svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, false);
 
-                Class<?> recCfgCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizerConfig");
-                Object recCfg = recCfgCls.getDeclaredConstructor().newInstance();
-                recCfgCls.getMethod("setModelConfig", modelCls).invoke(recCfg, modelCfg);
-                recCfgCls.getMethod("setDecodingMethod", String.class).invoke(recCfg, "greedy_search");
+                        Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineModelConfig");
+                        Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
+                        modelCls.getMethod("setSenseVoice", svCls).invoke(modelCfg, svCfg);
+                        modelCls.getMethod("setTokens", String.class).invoke(modelCfg, tokensFile.getAbsolutePath());
+                        modelCls.getMethod("setNumThreads", int.class).invoke(modelCfg, threads);
+                        modelCls.getMethod("setProvider", String.class).invoke(modelCfg, candidate);
+                        modelCls.getMethod("setDebug", boolean.class).invoke(modelCfg, false);
 
-                Class<?> recCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer");
-                Constructor<?> ctor = recCls.getConstructor(AssetManager.class, recCfgCls);
-                Object rec = ctor.newInstance(null, recCfg);
+                        Class<?> recCfgCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizerConfig");
+                        Object recCfg = recCfgCls.getDeclaredConstructor().newInstance();
+                        recCfgCls.getMethod("setModelConfig", modelCls).invoke(recCfg, modelCfg);
+                        recCfgCls.getMethod("setDecodingMethod", String.class).invoke(recCfg, "greedy_search");
 
-                Class<?> streamCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineStream");
-                Class<?> resultCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizerResult");
+                        Class<?> recCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer");
+                        Constructor<?> ctor = recCls.getConstructor(AssetManager.class, recCfgCls);
+                        createdRec = ctor.newInstance(null, recCfg);
 
-                createStreamMethod = recCls.getMethod("createStream");
-                decodeMethod = recCls.getMethod("decode", streamCls);
-                getResultMethod = recCls.getMethod("getResult", streamCls);
-                releaseRecognizerMethod = recCls.getMethod("release");
-                acceptWaveformMethod = streamCls.getMethod("acceptWaveform", float[].class, int.class);
-                releaseStreamMethod = streamCls.getMethod("release");
-                getTextMethod = resultCls.getMethod("getText");
-                recognizerObj = rec;
-                return true;
+                        Class<?> streamCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineStream");
+                        Class<?> resultCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizerResult");
+
+                        cStream = recCls.getMethod("createStream");
+                        dec = recCls.getMethod("decode", streamCls);
+                        gRes = recCls.getMethod("getResult", streamCls);
+                        rRec = recCls.getMethod("release");
+                        aWave = streamCls.getMethod("acceptWaveform", float[].class, int.class);
+                        rStream = streamCls.getMethod("release");
+                        gText = resultCls.getMethod("getText");
+
+                        // Pre-warm ONNX Runtime arena & kernels on a tiny 0.35s silent buffer so the first line never stalls.
+                        Object warmStream = null;
+                        try {
+                            warmStream = cStream.invoke(createdRec);
+                            if (warmStream != null) {
+                                float[] warmPcm = new float[5600];
+                                aWave.invoke(warmStream, warmPcm, 16000);
+                                dec.invoke(createdRec, warmStream);
+                            }
+                        } catch (Throwable warmErr) {
+                            if ("xnnpack".equals(candidate)) {
+                                throw warmErr;
+                            }
+                        } finally {
+                            if (warmStream != null) {
+                                try {
+                                    rStream.invoke(warmStream);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        }
+
+                        recognizerObj = createdRec;
+                        createStreamMethod = cStream;
+                        decodeMethod = dec;
+                        getResultMethod = gRes;
+                        releaseRecognizerMethod = rRec;
+                        acceptWaveformMethod = aWave;
+                        releaseStreamMethod = rStream;
+                        getTextMethod = gText;
+                        initializedPrecision = effective;
+                        activeProvider = candidate;
+                        activeThreads = threads;
+                        avgRtf = 0f;
+                        lastRtf = 0f;
+                        lastInferMs = 0;
+                        sLastActiveProvider = candidate;
+                        sLastActiveThreads = threads;
+                        sLastAvgRtf = 0f;
+                        sLastInferMs = 0;
+                        return true;
+                    } catch (Throwable pt) {
+                        lastProviderErr = pt;
+                        if (createdRec != null && rRec != null) {
+                            try {
+                                rRec.invoke(createdRec);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                }
+
+                Throwable cause = (lastProviderErr != null && lastProviderErr.getCause() != null)
+                        ? lastProviderErr.getCause()
+                        : lastProviderErr;
+                lastInitError = cause != null && cause.getMessage() != null
+                        ? cause.getMessage()
+                        : (cause != null ? cause.getClass().getSimpleName() : "初始化失败");
+                release();
+                return false;
             } catch (Throwable t) {
                 Throwable cause = t.getCause() != null ? t.getCause() : t;
                 lastInitError = cause.getMessage() != null ? cause.getMessage() : cause.getClass().getSimpleName();
@@ -529,53 +810,98 @@ public final class SherpaLocalRecognizer {
         if (pcm16Le == null || pcm16Le.length < 3200) return "";
         int sampleCount = pcm16Le.length / 2;
 
-        // Prepend 100ms & append 200ms silence so SenseVoice LFR-7 stacking never clips boundary morae
-        final int padHead = 1600;
-        final int padTail = 3200;
-        float[] samples = new float[padHead + sampleCount + padTail];
-
-        // Pass 1: decode PCM16LE and compute DC offset mean
-        double meanSum = 0.0;
-        for (int i = 0; i < sampleCount; i++) {
-            int lo = pcm16Le[i * 2] & 0xFF;
-            int hi = pcm16Le[i * 2 + 1];
-            short s = (short) ((hi << 8) | lo);
-            float v = s / 32768.0f;
-            samples[padHead + i] = v;
-            meanSum += v;
-        }
-        float dcOffset = (float) (meanSum / Math.max(1, sampleCount));
-
-        // Pass 2: remove DC offset and measure peak amplitude
-        float peak = 0f;
-        for (int i = 0; i < sampleCount; i++) {
-            float v = samples[padHead + i] - dcOffset;
-            samples[padHead + i] = v;
-            float a = Math.abs(v);
-            if (a > peak) peak = a;
-        }
-
-        // Pass 3: gentle AGC for quiet speech (lift toward 0.72 peak, cap at 3.2x to avoid boosting noise floor)
-        if (peak > 0.015f && peak < 0.65f) {
-            float gain = Math.min(3.2f, 0.72f / peak);
-            for (int i = 0; i < sampleCount; i++) {
-                float v = samples[padHead + i] * gain;
-                if (v > 0.99f) v = 0.99f;
-                else if (v < -0.99f) v = -0.99f;
-                samples[padHead + i] = v;
-            }
-        }
+        // Prepend 80ms & append 160ms silence so SenseVoice LFR-7 stacking never clips boundary morae
+        final int padHead = 1280;
+        final int padTail = 2560;
+        final int totalLen = padHead + sampleCount + padTail;
+        final int audioDurMs = Math.max(100, (sampleCount * 1000) / 16000);
 
         synchronized (nativeLock) {
             if (recognizerObj == null || createStreamMethod == null) return "";
+
+            float[] buf = scratchSamples;
+            if (buf == null || buf.length < totalLen) {
+                buf = new float[Math.max(totalLen, 16000 * 5)];
+                scratchSamples = buf;
+            }
+            for (int i = 0; i < padHead; i++) buf[i] = 0f;
+            for (int i = padHead + sampleCount; i < totalLen; i++) buf[i] = 0f;
+
+            // Single-pass decode + mean (DC) + peak detection (cache-friendly, zero extra allocation)
+            double meanSum = 0.0;
+            float maxAbs = 0f;
+            int outIdx = padHead;
+            for (int i = 0; i < sampleCount; i++) {
+                int bi = i << 1;
+                short s = (short) ((pcm16Le[bi + 1] << 8) | (pcm16Le[bi] & 0xFF));
+                float v = s * (1.0f / 32768.0f);
+                buf[outIdx++] = v;
+                meanSum += v;
+                float a = v < 0f ? -v : v;
+                if (a > maxAbs) maxAbs = a;
+            }
+
+            float dcOffset = (float) (meanSum / Math.max(1, sampleCount));
+            boolean removeDc = dcOffset > 0.004f || dcOffset < -0.004f;
+            float estPeak = maxAbs + (removeDc ? Math.abs(dcOffset) : 0f);
+            boolean applyAgc = estPeak > 0.015f && estPeak < 0.65f;
+
+            if (removeDc || applyAgc) {
+                float gain = 1.0f;
+                if (applyAgc) {
+                    // Quick exact peak when DC is removed, else reuse measured maxAbs
+                    float peak = maxAbs;
+                    if (removeDc) {
+                        peak = 0f;
+                        for (int i = padHead; i < padHead + sampleCount; i++) {
+                            float v = buf[i] - dcOffset;
+                            buf[i] = v;
+                            float a = v < 0f ? -v : v;
+                            if (a > peak) peak = a;
+                        }
+                        removeDc = false;
+                    }
+                    if (peak > 0.015f && peak < 0.65f) {
+                        gain = Math.min(3.2f, 0.72f / peak);
+                    }
+                }
+                if (removeDc || gain != 1.0f) {
+                    for (int i = padHead; i < padHead + sampleCount; i++) {
+                        float v = (removeDc ? (buf[i] - dcOffset) : buf[i]) * gain;
+                        if (v > 0.99f) v = 0.99f;
+                        else if (v < -0.99f) v = -0.99f;
+                        buf[i] = v;
+                    }
+                }
+            }
+
+            // Note: pass exact-length slice only if scratch buffer is substantially larger (>15% slack)
+            float[] waveform = buf;
+            if (buf.length > totalLen + 1600) {
+                waveform = new float[totalLen];
+                System.arraycopy(buf, 0, waveform, 0, totalLen);
+            }
+
             Object stream = null;
+            long t0 = SystemClock.elapsedRealtime();
             try {
                 stream = createStreamMethod.invoke(recognizerObj);
                 if (stream == null) return "";
-                acceptWaveformMethod.invoke(stream, samples, 16000);
+                acceptWaveformMethod.invoke(stream, waveform, 16000);
                 decodeMethod.invoke(recognizerObj, stream);
                 Object result = getResultMethod.invoke(recognizerObj, stream);
                 String raw = result != null ? (String) getTextMethod.invoke(result) : "";
+
+                int inferMs = (int) Math.max(1L, SystemClock.elapsedRealtime() - t0);
+                float rtf = (float) inferMs / (float) audioDurMs;
+                lastInferMs = inferMs;
+                lastAudioDurMs = audioDurMs;
+                lastRtf = rtf;
+                float nextAvg = avgRtf > 0f ? (avgRtf * 0.65f + rtf * 0.35f) : rtf;
+                avgRtf = nextAvg;
+                sLastInferMs = inferMs;
+                sLastAvgRtf = nextAvg;
+
                 return cleanSenseVoiceText(raw);
             } catch (Throwable ignored) {
                 return "";
@@ -602,6 +928,7 @@ public final class SherpaLocalRecognizer {
             acceptWaveformMethod = null;
             releaseStreamMethod = null;
             getTextMethod = null;
+            scratchSamples = null;
             if (rec != null && rel != null) {
                 try {
                     rel.invoke(rec);

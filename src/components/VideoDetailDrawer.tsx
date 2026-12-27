@@ -300,8 +300,14 @@ export function VideoDetailDrawer({
 
       const sheet = sheetRef.current;
       if (sheet) {
-        sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
-        sheet.style.opacity = sheetOpacity.toFixed(3);
+        if (clampedY < 0.25 && sheetOpacity >= 0.999) {
+          // Clear transform at rest to avoid Chromium sub-pixel tearing & layer overlap
+          sheet.style.transform = 'none';
+          sheet.style.opacity = '1';
+        } else {
+          sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0)`;
+          sheet.style.opacity = sheetOpacity.toFixed(3);
+        }
       }
       const backdrop = backdropRef.current;
       if (backdrop) {
@@ -408,21 +414,33 @@ export function VideoDetailDrawer({
     closingRef.current = false;
 
     const nextTop = computeAnchorTop();
-    anchorTopPxRef.current = nextTop;
-    setAnchorTopPx(nextTop);
+    if (nextTop !== anchorTopPxRef.current) {
+      anchorTopPxRef.current = nextTop;
+      setAnchorTopPx(nextTop);
+    }
 
-    const startY = getNearTopStartY();
-    applyVisual(startY, 0, 0.986, 0);
+    const startY = Math.min(84, getNearTopStartY());
+    applyVisual(startY, 0.08, 1, 0);
     const raf = window.requestAnimationFrame(() => {
       animateTo(0, {
-        durationMs: 420,
+        durationMs: 300,
         targetOpacity: 1,
         targetScale: 1,
         targetBackdropOpacity: 1,
         gentleEnter: true,
       });
     });
-    return () => window.cancelAnimationFrame(raf);
+    // Safety guard: guarantee drawer is always fully visible even if WebView throttles rAF
+    const safetyTimer = window.setTimeout(() => {
+      stopAnim();
+      applyVisual(0, 1, 1, 1);
+      if (sheetRef.current) sheetRef.current.style.willChange = 'auto';
+      if (backdropRef.current) backdropRef.current.style.willChange = 'auto';
+    }, 460);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(safetyTimer);
+    };
   }, [open, mounted, stopAnim, computeAnchorTop, getNearTopStartY, applyVisual, animateTo]);
 
   // Animate out softly when parent sets open -> false
@@ -444,17 +462,43 @@ export function VideoDetailDrawer({
     });
   }, [open, mounted, getRegionHeight, animateTo]);
 
-  // Escape key close
+  // Lock underlying history sheet scrolling & close on Escape while standalone drawer is open
   useEffect(() => {
     if (!open) return;
+    const isDocked = Boolean(getAnchorTopPxRef.current);
+    const prevBodyOverflow = document.body.style.overflow;
+    const lockedScrollEls: Array<{ el: HTMLElement; overflowY: string; pointerEvents: string }> = [];
+    if (!isDocked) {
+      document.body.style.overflow = 'hidden';
+      const historyScrollAreas = document.querySelectorAll<HTMLElement>('[data-history-scroll-area="true"]');
+      historyScrollAreas.forEach((el) => {
+        lockedScrollEls.push({
+          el,
+          overflowY: el.style.overflowY,
+          pointerEvents: el.style.pointerEvents,
+        });
+        el.style.overflowY = 'hidden';
+        el.style.pointerEvents = 'none';
+      });
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      if (!isDocked) {
+        document.body.style.overflow = prevBodyOverflow;
+        for (const rec of lockedScrollEls) {
+          rec.el.style.overflowY = rec.overflowY;
+          rec.el.style.pointerEvents = rec.pointerEvents;
+        }
+      }
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }, [open]);
 
   // Keep aligned on viewport resize
@@ -826,14 +870,16 @@ export function VideoDetailDrawer({
       aria-label={`${displayTitle} 视频详情`}
       data-testid="yt-video-detail-drawer-root"
       data-docked-detail-drawer-root={isDockedAnchor ? 'true' : undefined}
-      style={{ top: `${anchorTopPx}px`, transformOrigin: 'top center', willChange: isDockedAnchor ? 'transform, opacity' : undefined }}
-      className={`fixed left-0 right-0 bottom-0 ${isDockedAnchor ? 'z-[38]' : 'z-[70]'} overflow-hidden flex justify-center`}
+      style={{ top: `${anchorTopPx}px`, transformOrigin: 'top center' }}
+      className={`fixed left-0 right-0 bottom-0 isolate ${isDockedAnchor ? 'z-[38]' : 'z-[90]'} ${
+        open ? 'pointer-events-auto' : 'pointer-events-none'
+      } overflow-hidden flex justify-center`}
     >
       {/* Soft dim backdrop */}
       <div
         ref={backdropRef}
         onClick={() => onCloseRef.current()}
-        className="absolute inset-0 bg-slate-950/38"
+        className="absolute inset-0 bg-slate-950/46"
         style={{ opacity: 0 }}
       />
 
@@ -842,10 +888,10 @@ export function VideoDetailDrawer({
         ref={sheetRef}
         data-testid="yt-video-detail-drawer"
         onPointerDown={handleDrawerPointerDown}
-        className={`relative h-full w-full ${
+        className={`relative z-10 h-full w-full ${
           isDockedAnchor ? '' : 'max-w-2xl'
-        } bg-white rounded-t-2xl border-t border-slate-200/75 shadow-[0_-10px_34px_rgba(15,23,42,0.18)] flex flex-col overflow-hidden select-none origin-top`}
-        style={{ transform: 'translate3d(0, 96px, 0) scale(0.986)', opacity: 0 }}
+        } bg-white rounded-t-2xl border-t border-slate-200/80 shadow-[0_-10px_36px_rgba(15,23,42,0.22)] flex flex-col overflow-hidden select-none [contain:layout_paint]`}
+        style={{ transform: 'translate3d(0, 72px, 0)', opacity: 0 }}
       >
         {/* Top grab handle & header */}
         <div className="shrink-0 px-4 sm:px-6 pt-2.5 pb-2.5 border-b border-slate-100 touch-none cursor-grab active:cursor-grabbing">

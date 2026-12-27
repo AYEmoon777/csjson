@@ -12,16 +12,24 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Icon;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -61,8 +69,10 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.SeekParameters;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory;
@@ -127,6 +137,9 @@ public class FloatingPipService extends Service {
     public static final String ACTION_SET_MODE = "com.streamforge.cloudstream.action.SET_MODE";
     public static final String ACTION_STOP = "com.streamforge.cloudstream.action.STOP_PIP";
     public static final String ACTION_SET_MUTED = "com.streamforge.cloudstream.action.SET_MUTED";
+    public static final String ACTION_TOGGLE_PLAY = "com.streamforge.cloudstream.action.TOGGLE_PLAY";
+    public static final String ACTION_TOGGLE_MUTE = "com.streamforge.cloudstream.action.TOGGLE_MUTE";
+    public static final String ACTION_RETURN_APP = "com.streamforge.cloudstream.action.RETURN_APP";
 
     public static final String MODE_DOCKED = "docked";
     public static final String MODE_OVERLAY = "overlay";
@@ -144,6 +157,9 @@ public class FloatingPipService extends Service {
     public static final String EXTRA_WIDTH_DP = "extra_width_dp";
     public static final String EXTRA_WARMUP = "extra_warmup";
     public static final String EXTRA_MODE = "extra_mode";
+    public static final String EXTRA_ALLOW_DOCK_MODE = "extra_allow_dock_mode";
+    public static final String EXTRA_LAUNCH_SEQ = "extra_launch_seq";
+    public static final String EXTRA_SKIP_SEEK = "extra_skip_seek";
     public static final String EXTRA_DOCK_X = "extra_dock_x";
     public static final String EXTRA_DOCK_Y = "extra_dock_y";
     public static final String EXTRA_DOCK_W = "extra_dock_w";
@@ -159,6 +175,7 @@ public class FloatingPipService extends Service {
     private static final int MIN_WIDTH_DP = 164;
     private static final int SAFE_MARGIN_DP = 10;
     private static final long HUD_AUTO_HIDE_MS = 2800L;
+    private static final long WARMUP_WATCHDOG_MS = 22000L;
     private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
     private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
     private static final Pattern RANGE_BYTES_PATTERN = Pattern.compile("bytes\\s*=\\s*(\\d+)-(\\d*)", Pattern.CASE_INSENSITIVE);
@@ -166,6 +183,15 @@ public class FloatingPipService extends Service {
     private static volatile FloatingPipService sInstance = null;
     private static volatile boolean sRunning = false;
     private static volatile boolean sReady = false;
+    private static volatile boolean sFirstFrameRendered = false;
+    private static volatile boolean sWarmingUp = false;
+    private static volatile boolean sAllowDockMode = false;
+    private static volatile long sLaunchSeq = 0L;
+    private static volatile long sPendingRevealSeq = 0L;
+    private static volatile boolean sPendingRevealHasMuted = false;
+    private static volatile boolean sPendingRevealMuted = false;
+    private static volatile int sPendingRevealPosMs = -1;
+    private static volatile boolean sPendingRevealSkipSeek = false;
     private static volatile boolean sRevealed = true;
     private static volatile boolean sMuted = false;
     private static volatile boolean sPlaying = false;
@@ -184,6 +210,9 @@ public class FloatingPipService extends Service {
     private static volatile String sSubtitleActiveEngine = LiveSubtitleEngine.ENGINE_NONE;
     private static volatile String sSubtitleCloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE;
     private static volatile String sSubtitleCloudEndpoint = "";
+    private static volatile String sSubtitleLocalModel = LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE;
+    private static volatile String sSubtitleSenseVoicePrecision = SherpaLocalRecognizer.PRECISION_INT8;
+    private static volatile String sSubtitleTinyAsrDecodeMode = TinyAsrLocalRecognizer.DECODE_ACCURATE;
     private static volatile String sSubtitleJa = "";
     private static volatile String sSubtitleZh = "";
     private static volatile String sSubtitleStatus = "";
@@ -196,12 +225,43 @@ public class FloatingPipService extends Service {
     private static volatile int sSubtitleMeasuredLatencyMs = 0;
     private static volatile float sSubtitleKaraokeProgress = 0f;
 
+    public static synchronized long prepareForLaunchStatic(String url, boolean warmup, boolean allowDock) {
+        long nextSeq = ++sLaunchSeq;
+        boolean sameLive = sRunning && sCurrentUrl != null && sCurrentUrl.equals(url) && sLastError.isEmpty();
+        sAllowDockMode = allowDock;
+        sPendingRevealSeq = 0L;
+        if (!sameLive) {
+            sReady = false;
+            sFirstFrameRendered = false;
+            sLastError = "";
+        }
+        sWarmingUp = warmup;
+        sRevealed = !warmup;
+        return nextSeq;
+    }
+
     public static boolean isRunning() {
         return sRunning;
     }
 
     public static boolean isReady() {
         return sReady;
+    }
+
+    public static boolean isFirstFrameRendered() {
+        return sFirstFrameRendered;
+    }
+
+    public static boolean isWarmingUpState() {
+        return sWarmingUp;
+    }
+
+    public static boolean isAllowDockMode() {
+        return sAllowDockMode;
+    }
+
+    public static long getLaunchSeq() {
+        return sLaunchSeq;
     }
 
     public static boolean isRevealed() {
@@ -292,6 +352,18 @@ public class FloatingPipService extends Service {
         return sSubtitleCloudEndpoint != null ? sSubtitleCloudEndpoint : "";
     }
 
+    public static String getSubtitleLocalModel() {
+        return sSubtitleLocalModel != null ? sSubtitleLocalModel : LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE;
+    }
+
+    public static String getSubtitleSenseVoicePrecision() {
+        return sSubtitleSenseVoicePrecision != null ? sSubtitleSenseVoicePrecision : SherpaLocalRecognizer.PRECISION_INT8;
+    }
+
+    public static String getSubtitleTinyAsrDecodeMode() {
+        return sSubtitleTinyAsrDecodeMode != null ? sSubtitleTinyAsrDecodeMode : TinyAsrLocalRecognizer.DECODE_ACCURATE;
+    }
+
     public static long getSubtitleSeq() {
         return sSubtitleSeq;
     }
@@ -350,6 +422,34 @@ public class FloatingPipService extends Service {
             final boolean syncEnabled,
             final boolean karaokeEnabled
     ) {
+        return setSubtitleConfigStatic(
+                enabled,
+                mode,
+                fontSize,
+                enginePref,
+                cloudProvider,
+                cloudEndpoint,
+                syncEnabled,
+                karaokeEnabled,
+                sSubtitleLocalModel,
+                sSubtitleSenseVoicePrecision,
+                sSubtitleTinyAsrDecodeMode
+        );
+    }
+
+    public static boolean setSubtitleConfigStatic(
+            final boolean enabled,
+            final String mode,
+            final String fontSize,
+            final String enginePref,
+            final String cloudProvider,
+            final String cloudEndpoint,
+            final boolean syncEnabled,
+            final boolean karaokeEnabled,
+            final String localModel,
+            final String senseVoicePrecision,
+            final String tinyAsrDecodeMode
+    ) {
         sSubtitleEnabled = enabled;
         if ("zh".equals(mode) || "ja".equals(mode) || "bilingual".equals(mode)) {
             sSubtitleMode = mode;
@@ -365,6 +465,15 @@ public class FloatingPipService extends Service {
         }
         if (cloudEndpoint != null) {
             sSubtitleCloudEndpoint = cloudEndpoint.trim();
+        }
+        if (localModel != null && !localModel.isEmpty()) {
+            sSubtitleLocalModel = LiveSubtitleEngine.normalizeLocalModel(localModel);
+        }
+        if (senseVoicePrecision != null && !senseVoicePrecision.isEmpty()) {
+            sSubtitleSenseVoicePrecision = SherpaLocalRecognizer.normalizePrecision(senseVoicePrecision);
+        }
+        if (tinyAsrDecodeMode != null && !tinyAsrDecodeMode.isEmpty()) {
+            sSubtitleTinyAsrDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(tinyAsrDecodeMode);
         }
         sSubtitleSyncEnabled = syncEnabled;
         sSubtitleKaraokeEnabled = karaokeEnabled;
@@ -447,12 +556,30 @@ public class FloatingPipService extends Service {
             final boolean mutedVal,
             final int positionMs
     ) {
+        return revealFromWarmupStatic(hasMuted, mutedVal, positionMs, false, 0L);
+    }
+
+    public static boolean revealFromWarmupStatic(
+            final boolean hasMuted,
+            final boolean mutedVal,
+            final int positionMs,
+            final boolean skipSeek,
+            final long launchSeq
+    ) {
+        if (launchSeq > 0L && launchSeq != sLaunchSeq) {
+            return true;
+        }
+        sPendingRevealSeq = sLaunchSeq;
+        sPendingRevealHasMuted = hasMuted;
+        sPendingRevealMuted = mutedVal;
+        sPendingRevealPosMs = positionMs;
+        sPendingRevealSkipSeek = skipSeek;
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return false;
         inst.mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                inst.revealFromWarmupInternal(hasMuted, mutedVal, positionMs);
+                inst.revealFromWarmupInternal(hasMuted, mutedVal, positionMs, skipSeek, launchSeq);
             }
         });
         return true;
@@ -540,6 +667,7 @@ public class FloatingPipService extends Service {
             if (!sRunning) return;
             syncPlayerTelemetry();
             updateProgressBar();
+            maybeRefreshNotificationPeriodic();
             mainHandler.postDelayed(this, 350L);
         }
     };
@@ -547,6 +675,24 @@ public class FloatingPipService extends Service {
         @Override
         public void run() {
             setHudVisible(false, true);
+        }
+    };
+    private final Runnable warmupWatchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isWarmingUp && sRunning) {
+                isWarmingUp = false;
+                sWarmingUp = false;
+                dismissAndStop();
+            }
+        }
+    };
+    private final Runnable dismissFallbackRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isDismissing && sRunning) {
+                stopSelfClean();
+            }
         }
     };
 
@@ -689,12 +835,22 @@ public class FloatingPipService extends Service {
     private volatile boolean isMuted = false;
     private volatile boolean isWarmingUp = false;
     private boolean isDockedMode = false;
+    private boolean allowDockMode = false;
+    private long activeLaunchSeq = 0L;
     private boolean isAppVisible = true;
     private boolean isHudVisible = true;
     private boolean isDismissing = false;
     private long pendingSeekMs = 0L;
     private float aspectRatio = 16f / 9f;
     private int currentWidthPx = 0;
+
+    // Rich MediaSession + Notification player state (zero audio focus interference)
+    private MediaSession mediaSession;
+    private Bitmap cachedArtworkBitmap;
+    private String cachedArtworkKey = "";
+    private long lastNotificationUpdateAtMs = 0L;
+    private String lastNotificationFingerprint = "";
+    private boolean foregroundStarted = false;
 
     // Last docked (inline / in-app PiP) rect in physical screen pixels
     private int dockX = 0;
@@ -774,6 +930,31 @@ public class FloatingPipService extends Service {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_TOGGLE_PLAY.equals(intent.getAction())) {
+            if (sRunning && exoPlayer != null) {
+                togglePlayPause();
+                refreshNotificationNow();
+            }
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_TOGGLE_MUTE.equals(intent.getAction())) {
+            if (sRunning) {
+                setMutedInternal(!isMuted);
+                refreshNotificationNow();
+            }
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_RETURN_APP.equals(intent.getAction())) {
+            if (sRunning) {
+                handleReturnToAppAction();
+            } else {
+                launchMainActivity();
+            }
+            return START_NOT_STICKY;
+        }
+
         if (ACTION_SET_MUTED.equals(intent.getAction())) {
             boolean muted = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
             setMutedInternal(muted);
@@ -784,7 +965,9 @@ public class FloatingPipService extends Service {
             boolean hasMuted = intent.hasExtra(EXTRA_MUTED);
             boolean mutedVal = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
             int syncMs = intent.getIntExtra(EXTRA_START_MS, -1);
-            revealFromWarmupInternal(hasMuted, mutedVal, syncMs);
+            boolean skipSeek = intent.getBooleanExtra(EXTRA_SKIP_SEEK, false);
+            long launchSeq = intent.getLongExtra(EXTRA_LAUNCH_SEQ, 0L);
+            revealFromWarmupInternal(hasMuted, mutedVal, syncMs, skipSeek, launchSeq);
             return START_NOT_STICKY;
         }
 
@@ -817,6 +1000,15 @@ public class FloatingPipService extends Service {
             return START_NOT_STICKY;
         }
 
+        long intentLaunchSeq = intent.getLongExtra(EXTRA_LAUNCH_SEQ, 0L);
+        if (intentLaunchSeq > 0L && intentLaunchSeq < sLaunchSeq) {
+            return START_NOT_STICKY;
+        }
+
+        // Cancel any pending dismiss/watchdog timer from a prior close so a rapid restart is never killed!
+        mainHandler.removeCallbacks(dismissFallbackRunnable);
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
+
         String nextUrl = url.trim();
         String st = intent.getStringExtra(EXTRA_STREAM_TYPE);
         String nextStreamType = (st != null) ? st.trim().toLowerCase(Locale.US) : "";
@@ -827,10 +1019,27 @@ public class FloatingPipService extends Service {
         int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
         String requestedMode = intent.getStringExtra(EXTRA_MODE);
         boolean startDocked = MODE_DOCKED.equals(requestedMode);
+        boolean nextAllowDock = intent.getBooleanExtra(EXTRA_ALLOW_DOCK_MODE, startDocked);
+        if (startDocked) {
+            nextAllowDock = true;
+        }
         boolean startWarmup = intent.getBooleanExtra(EXTRA_WARMUP, false) && !startDocked;
         boolean nextUseProxy = intent.getBooleanExtra(EXTRA_USE_PROXY, true);
         ProxyRouter.init(this);
         ProxyRouter.ensureWebViewPolicyForUrl(this, nextUrl, nextUseProxy);
+
+        // If revealFromWarmupStatic arrived BEFORE this async startForegroundService intent ran,
+        // honor the reveal immediately instead of getting stuck in invisible FLAG_NOT_TOUCHABLE warmup!
+        long effectiveSeq = intentLaunchSeq > 0L ? intentLaunchSeq : sLaunchSeq;
+        if (startWarmup && effectiveSeq > 0L && sPendingRevealSeq == effectiveSeq) {
+            startWarmup = false;
+            if (sPendingRevealHasMuted) {
+                nextMuted = sPendingRevealMuted;
+            }
+            if (sPendingRevealPosMs >= 0 && !sPendingRevealSkipSeek) {
+                startMs = sPendingRevealPosMs;
+            }
+        }
 
         if (intent.hasExtra(EXTRA_DOCK_W) && intent.getIntExtra(EXTRA_DOCK_W, 0) > 0) {
             dockX = intent.getIntExtra(EXTRA_DOCK_X, 0);
@@ -853,7 +1062,11 @@ public class FloatingPipService extends Service {
         currentTitle = nextTitle;
         isMuted = nextMuted;
         sMuted = nextMuted;
+        allowDockMode = nextAllowDock;
+        sAllowDockMode = nextAllowDock;
+        activeLaunchSeq = effectiveSeq;
         isWarmingUp = startWarmup;
+        sWarmingUp = startWarmup;
         isDismissing = false;
         isAppVisible = true;
 
@@ -878,14 +1091,18 @@ public class FloatingPipService extends Service {
         if (cookie != null && !cookie.trim().isEmpty()) headers.put("Cookie", cookie.trim());
         currentHeaders = headers;
 
+        ensureMediaSession();
         promoteToForeground();
         ensureProxyStarted();
 
         if (rootView == null) {
-            isDockedMode = startDocked;
+            isDockedMode = startDocked && allowDockMode;
             sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
             buildOverlayView(requestedWidthDp);
         } else {
+            rootView.animate().cancel();
+            rootView.setScaleX(1f);
+            rootView.setScaleY(1f);
             if (titleView != null) titleView.setText(currentTitle);
             if (errorView != null) errorView.setVisibility(View.GONE);
             if (!sameStreamAlive && loadingSpinner != null && !isDockedMode && !isWarmingUp) {
@@ -899,6 +1116,9 @@ public class FloatingPipService extends Service {
 
         sRunning = true;
         sRevealed = !isWarmingUp;
+        if (isWarmingUp) {
+            mainHandler.postDelayed(warmupWatchdogRunnable, WARMUP_WATCHDOG_MS);
+        }
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.postDelayed(positionSyncRunnable, 300L);
 
@@ -906,7 +1126,8 @@ public class FloatingPipService extends Service {
             if (isWarmingUp) {
                 applyVolume();
                 applyVisualChromeForCurrentMode(false);
-                if (startMs > 0L && exoPlayer != null && Math.abs(exoPlayer.getCurrentPosition() - startMs) > 1800L) {
+                if (startMs > 0L && exoPlayer != null && Math.abs(exoPlayer.getCurrentPosition() - startMs) > 2200L) {
+                    sFirstFrameRendered = false;
                     exoPlayer.seekTo(startMs);
                 }
                 if (exoPlayer != null && !exoPlayer.isPlaying()) {
@@ -914,13 +1135,14 @@ public class FloatingPipService extends Service {
                 }
             } else {
                 applyVolume();
-                switchToMode(startDocked ? MODE_DOCKED : MODE_OVERLAY, requestedWidthDp, true);
+                switchToMode((startDocked && allowDockMode) ? MODE_DOCKED : MODE_OVERLAY, requestedWidthDp, true);
             }
         } else {
             pendingSeekMs = startMs;
             sLastPositionMs = startMs;
             sDurationMs = 0L;
             sReady = false;
+            sFirstFrameRendered = false;
             sPlaying = false;
             sLastError = "";
             sUsingWebViewRelay = false;
@@ -935,7 +1157,7 @@ public class FloatingPipService extends Service {
             proxyIdToUrl.clear();
             proxyUrlToId.clear();
 
-            isDockedMode = startDocked;
+            isDockedMode = startDocked && allowDockMode;
             sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
             applyVisualChromeForCurrentMode(isDockedMode);
             if (isDockedMode) {
@@ -943,13 +1165,42 @@ public class FloatingPipService extends Service {
             }
             startExoPlayback();
         }
+        refreshNotificationNow();
         return START_NOT_STICKY;
+    }
+
+    private void launchMainActivity() {
+        try {
+            Intent launch = new Intent(FloatingPipService.this, MainActivity.class);
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(launch);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handleReturnToAppAction() {
+        syncPlayerTelemetry();
+        launchMainActivity();
+        // ONLY dock seamlessly back when the host page actually runs the single-engine docked architecture!
+        // In youtubeMode / dual-player mode (allowDockMode == false), docking would leave an untouchable
+        // TYPE_APPLICATION_OVERLAY locked over the top-docked WebView player; dismiss cleanly instead so
+        // the inline WebView player resumes seamlessly at sLastPositionMs!
+        if (allowDockMode && dockW > 0 && dockH > 0) {
+            switchToMode(MODE_DOCKED, 0, true);
+        } else {
+            dismissAndStop();
+        }
     }
 
     // --- Single-engine seamless Docked <-> Overlay switching (0ms reload!) ---
 
-    private void revealFromWarmupInternal(boolean hasMuted, boolean mutedVal, int positionMs) {
+    private void revealFromWarmupInternal(boolean hasMuted, boolean mutedVal, int positionMs, boolean skipSeek, long launchSeq) {
+        if (launchSeq > 0L && activeLaunchSeq > 0L && launchSeq != activeLaunchSeq) {
+            return;
+        }
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
         isWarmingUp = false;
+        sWarmingUp = false;
         if (hasMuted) {
             isMuted = mutedVal;
             sMuted = mutedVal;
@@ -957,11 +1208,11 @@ public class FloatingPipService extends Service {
             updateRatioLabel();
         }
         applyVolume();
-        if (positionMs >= 0 && exoPlayer != null) {
+        if (!skipSeek && positionMs >= 0 && exoPlayer != null) {
             try {
                 long cur = exoPlayer.getCurrentPosition();
-                // Skip seek if warmup already landed close to live playback (prevents rebuffer pause!)
-                if (Math.abs(cur - positionMs) > 1800L) {
+                // Use generous 3.5s tolerance so large MP4s (e.g. 7GB+) NEVER suffer a surprise post-reveal Range re-seek pause!
+                if (Math.abs(cur - positionMs) > 3500L) {
                     exoPlayer.seekTo(positionMs);
                 }
                 if (!exoPlayer.isPlaying()) {
@@ -969,22 +1220,38 @@ public class FloatingPipService extends Service {
                 }
             } catch (Exception ignored) {
             }
+        } else if (exoPlayer != null) {
+            try {
+                if (!exoPlayer.isPlaying()) {
+                    exoPlayer.setPlayWhenReady(true);
+                }
+            } catch (Exception ignored) {
+            }
         }
         switchToMode(MODE_OVERLAY, 0, true);
+        refreshNotificationNow();
     }
 
     private void switchToMode(String targetMode, int requestedOverlayWidthDp, boolean animate) {
         if (rootView == null || wmParams == null || windowManager == null) return;
         cancelMorphAnimator();
         cancelSizeAnimator();
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
 
         boolean toDocked = MODE_DOCKED.equals(targetMode);
+        if (toDocked && !allowDockMode) {
+            // Hard guard: never trap dual-player / youtubeMode in an untouchable top-docked overlay!
+            syncPlayerTelemetry();
+            dismissAndStop();
+            return;
+        }
         if (toDocked && (dockW <= 0 || dockH <= 0)) {
             return;
         }
 
         boolean wasWarmingUp = isWarmingUp;
         isWarmingUp = false;
+        sWarmingUp = false;
         boolean wasDocked = isDockedMode;
         if (!wasDocked && toDocked) {
             // Remember where user placed the floating overlay window
@@ -1020,8 +1287,9 @@ public class FloatingPipService extends Service {
             final int endW = Math.max(1, dockW);
             final int endH = Math.max(1, dockH);
 
-            if (!animate || !wasDocked && !isAppVisible || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
+            if (!animate || (!wasDocked && !isAppVisible) || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
                 applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+                refreshNotificationNow();
                 return;
             }
             if (rootView.getAlpha() < 0.99f) {
@@ -1036,23 +1304,27 @@ public class FloatingPipService extends Service {
                     }
                 }
             });
+            refreshNotificationNow();
         } else {
             // Popping out to Screen-Top Floating Overlay — ZERO reload, ZERO seek, ZERO audio gap!
             DisplayMetrics dm = getResources().getDisplayMetrics();
             int screenW = dm.widthPixels;
             int screenH = dm.heightPixels;
+            int minSafeY = getStatusBarHeightPx() + dp(4);
             int desiredW = hasSavedOverlayRect && savedOverlayWidthPx >= dp(MIN_WIDTH_DP)
                     ? savedOverlayWidthPx
                     : (requestedOverlayWidthDp > 0 ? dp(requestedOverlayWidthDp) : dp(250));
             final int endW = Math.max(dp(MIN_WIDTH_DP), Math.min(getMaxAllowedWidthPx(), desiredW));
             final int endH = Math.max(dp(92), Math.round(endW / aspectRatio));
             int margin = dp(SAFE_MARGIN_DP);
+            int maxSafeX = Math.max(margin, screenW - endW - margin);
+            int maxSafeY = Math.max(minSafeY, screenH - endH - margin);
             final int endX = hasSavedOverlayRect
-                    ? Math.max(margin, Math.min(screenW - endW - margin, savedOverlayX))
+                    ? Math.max(margin, Math.min(maxSafeX, savedOverlayX))
                     : Math.max(margin, screenW - endW - dp(12));
             final int endY = hasSavedOverlayRect
-                    ? Math.max(dp(36), Math.min(screenH - endH - margin, savedOverlayY))
-                    : Math.max(dp(56), screenH - endH - dp(104));
+                    ? Math.max(minSafeY, Math.min(maxSafeY, savedOverlayY))
+                    : Math.max(minSafeY, screenH - endH - dp(104));
 
             currentWidthPx = endW;
             applyVisualChromeForCurrentMode(false);
@@ -1073,6 +1345,7 @@ public class FloatingPipService extends Service {
                 safeUpdateLayout();
                 updateRatioLabel();
                 setHudVisible(true, true);
+                refreshNotificationNow();
                 return;
             }
             morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 200L, new Runnable() {
@@ -1080,11 +1353,17 @@ public class FloatingPipService extends Service {
                 public void run() {
                     if (!isDockedMode) {
                         currentWidthPx = endW;
+                        wmParams.x = endX;
+                        wmParams.y = endY;
+                        wmParams.width = endW;
+                        wmParams.height = endH;
+                        safeUpdateLayout();
                         updateRatioLabel();
                         setHudVisible(true, true);
                     }
                 }
             });
+            refreshNotificationNow();
         }
     }
 
@@ -1112,9 +1391,18 @@ public class FloatingPipService extends Service {
             }
         });
         morphAnimator.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled = false;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled = true;
+            }
+
             @Override
             public void onAnimationEnd(Animator animation) {
-                if (onDone != null) onDone.run();
+                if (!cancelled && onDone != null) {
+                    onDone.run();
+                }
             }
         });
         morphAnimator.start();
@@ -1220,7 +1508,7 @@ public class FloatingPipService extends Service {
         dockRadiusDp = Math.max(0, radiusDp);
         dockVisible = visible;
 
-        if (!isDockedMode || rootView == null || wmParams == null) return;
+        if (!isDockedMode || !allowDockMode || rootView == null || wmParams == null) return;
         if (morphAnimator != null && morphAnimator.isRunning()) return;
 
         boolean showNow = visible && isAppVisible && width > 4 && height > 4;
@@ -1258,7 +1546,25 @@ public class FloatingPipService extends Service {
 
     private void handleAppVisibilityChanged(boolean visible) {
         isAppVisible = visible;
-        if (!isDockedMode || rootView == null || wmParams == null) return;
+        if (rootView == null || wmParams == null) return;
+        if (!isDockedMode) {
+            // Re-entering app while in desktop floating mode MUST keep overlay 100% interactive & visible!
+            if (visible && !isWarmingUp && !isDismissing) {
+                wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+                rootView.setVisibility(View.VISIBLE);
+                if (rootView.getAlpha() < 0.98f) {
+                    rootView.animate().cancel();
+                    rootView.setAlpha(1f);
+                }
+                clampAndUpdatePosition(wmParams.x, wmParams.y);
+            }
+            return;
+        }
+        if (!allowDockMode) {
+            // Defensive self-heal: never allow a stray docked window when single-engine dock is inactive
+            dismissAndStop();
+            return;
+        }
         if (!visible) {
             // Hide docked window when app is backgrounded; overlay mode keeps floating above all apps!
             rootView.setAlpha(0f);
@@ -1295,6 +1601,7 @@ public class FloatingPipService extends Service {
             long elapsed = now - lastSeekDispatchAtMs;
             if (elapsed >= 90L) {
                 lastSeekDispatchAtMs = now;
+                if (isWarmingUp) sFirstFrameRendered = false;
                 exoPlayer.seekTo(targetMs);
                 onMainPlayerSeeked(targetMs);
                 updateProgressBar();
@@ -1305,6 +1612,7 @@ public class FloatingPipService extends Service {
                         pendingSeekRunnable = null;
                         if (exoPlayer != null) {
                             lastSeekDispatchAtMs = System.currentTimeMillis();
+                            if (isWarmingUp) sFirstFrameRendered = false;
                             exoPlayer.seekTo(targetMs);
                             onMainPlayerSeeked(targetMs);
                             sLastPositionMs = targetMs;
@@ -1317,14 +1625,16 @@ public class FloatingPipService extends Service {
         }
         syncPlayerTelemetry();
         updatePlayPauseButton();
+        refreshNotificationNow();
     }
 
     private void dismissAndStop() {
         if (isDismissing) return;
         isDismissing = true;
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
         cancelMorphAnimator();
         cancelSizeAnimator();
-        if (rootView == null || isDockedMode || !isAppVisible && rootView.getAlpha() < 0.1f) {
+        if (rootView == null || isDockedMode || (!isAppVisible && rootView.getAlpha() < 0.1f)) {
             stopSelfClean();
             return;
         }
@@ -1337,18 +1647,23 @@ public class FloatingPipService extends Service {
                 .setDuration(150L)
                 .setInterpolator(new AccelerateInterpolator())
                 .setListener(new AnimatorListenerAdapter() {
+                    private boolean cancelled = false;
+
+                    @Override
+                    public void onAnimationCancel(Animator animation) {
+                        cancelled = true;
+                    }
+
                     @Override
                     public void onAnimationEnd(Animator animation) {
-                        stopSelfClean();
+                        if (!cancelled && isDismissing) {
+                            stopSelfClean();
+                        }
                     }
                 })
                 .start();
-        mainHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (sRunning) stopSelfClean();
-            }
-        }, 260L);
+        mainHandler.removeCallbacks(dismissFallbackRunnable);
+        mainHandler.postDelayed(dismissFallbackRunnable, 260L);
     }
 
     private void setMutedInternal(boolean muted) {
@@ -1357,6 +1672,7 @@ public class FloatingPipService extends Service {
         applyVolume();
         updateMuteButton();
         updateRatioLabel();
+        refreshNotificationNow();
     }
 
     private void syncPlayerTelemetry() {
@@ -1551,7 +1867,12 @@ public class FloatingPipService extends Service {
 
     private void handleProxyClient(Socket socket) {
         try {
-            socket.setSoTimeout(20000);
+            socket.setSoTimeout(35000);
+            try {
+                socket.setTcpNoDelay(true);
+                socket.setSendBufferSize(256 * 1024);
+            } catch (Exception ignored) {
+            }
             BufferedInputStream sockIn = new BufferedInputStream(socket.getInputStream(), 16384);
             String requestLine = readAsciiLine(sockIn);
             if (requestLine == null || requestLine.isEmpty()) {
@@ -1576,7 +1897,7 @@ public class FloatingPipService extends Service {
                 }
             }
 
-            OutputStream out = new BufferedOutputStream(socket.getOutputStream());
+            OutputStream out = new BufferedOutputStream(socket.getOutputStream(), 65536);
             String expectedPrefix = "/" + proxyToken + "/";
             if (!rawPath.startsWith(expectedPrefix)) {
                 writeSimpleError(out, 403, "Forbidden");
@@ -1683,13 +2004,17 @@ public class FloatingPipService extends Service {
             boolean isPlaylistReq = lowerName.endsWith(".m3u8");
             boolean isKeyReq = lowerName.endsWith(".bin");
             boolean isTsReq = lowerName.endsWith(".ts");
+            boolean isProgressiveVideo = lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm");
             // Never forward Range probes for playlists/keys, and strip tiny 1-byte Range probes on .ts
             // so disguised segments (font/woff, image/png, BMP-TS, etc.) always get cleanly sniffed/unwrapped.
             String effectiveRange = (isPlaylistReq || isKeyReq || (isTsReq && isTinyProbeRange(rangeHeader)))
                     ? null
                     : rangeHeader;
             boolean isHeadReq = "HEAD".equals(method);
-            String cacheKey = !isHeadReq ? (id + "|" + (effectiveRange != null ? effectiveRange : "")) : null;
+            // Never cache/tee-capture progressive MP4/MKV/WebM streams (avoids 3.5MB RAM churn on every Range seek of multi-GB files!)
+            String cacheKey = (!isHeadReq && !isProgressiveVideo)
+                    ? (id + "|" + (effectiveRange != null ? effectiveRange : ""))
+                    : null;
             if (cacheKey != null) {
                 byte[] cached = getProxyCachedResponse(cacheKey);
                 if (cached != null) {
@@ -1698,7 +2023,7 @@ public class FloatingPipService extends Service {
                     return;
                 }
             }
-            if (cacheKey != null && (isPlaylistReq || isKeyReq || isTsReq || effectiveRange != null)) {
+            if (cacheKey != null && (isPlaylistReq || isKeyReq || isTsReq)) {
                 TeeCaptureOutputStream tee = new TeeCaptureOutputStream(out, PROXY_CACHE_MAX_ENTRY_BYTES);
                 forwardUpstream(targetUrl, fileName, effectiveRange, false, tee);
                 byte[] captured = tee.getCapturedOrNull();
@@ -2014,9 +2339,16 @@ public class FloatingPipService extends Service {
                 return;
             }
 
-            BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
+            boolean isProgressiveRange = (effectiveRange != null && !effectiveRange.trim().isEmpty())
+                    && (lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm"));
+            int streamBufSize = (lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm"))
+                    ? 65536
+                    : 16384;
+            BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), streamBufSize);
             byte[] peek = new byte[16384];
-            int peekLen = readUpTo(in, peek);
+            // On progressive MP4 Range seeks (e.g. 7.44GB PikPak moov/keyframe seeks), emit headers after the
+            // very first TCP packet instead of blocking until 16KB fills up -> cuts seek latency dramatically!
+            int peekLen = isProgressiveRange ? in.read(peek) : readUpTo(in, peek);
 
             if (peekLen <= 0) {
                 lastProxyError = "上游返回空内容";
@@ -2108,7 +2440,8 @@ public class FloatingPipService extends Service {
                 if (firstLen > 0) {
                     writeHttpChunk(out, peek, stripOffset, firstLen);
                 }
-                byte[] buf = new byte[16384];
+                out.flush();
+                byte[] buf = new byte[streamBufSize];
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     if (n > 0) {
@@ -2121,7 +2454,10 @@ public class FloatingPipService extends Service {
                 if (firstLen > 0) {
                     out.write(peek, stripOffset, firstLen);
                 }
-                byte[] buf = new byte[16384];
+                if (isProgressiveRange) {
+                    out.flush();
+                }
+                byte[] buf = new byte[streamBufSize];
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     out.write(buf, 0, n);
@@ -2244,8 +2580,8 @@ public class FloatingPipService extends Service {
 
                 conn = ProxyRouter.openConnection(url, currentUseProxy);
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(15000);
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(30000);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
@@ -2613,7 +2949,7 @@ public class FloatingPipService extends Service {
         }
     }
 
-    // --- Foreground service notification ---
+    // --- Redesigned MediaStyle Foreground Notification + MediaSession (Zero AudioFocus!) ---
 
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2624,50 +2960,376 @@ public class FloatingPipService extends Service {
                         "屏幕最上层悬浮试播",
                         NotificationManager.IMPORTANCE_LOW
                 );
-                ch.setDescription("保持悬浮小窗在桌面及其他应用上方播放（独立音频不抢占焦点）");
+                ch.setDescription("通知栏媒体控制与悬浮小窗播放状态（独立音频不抢占焦点）");
                 ch.setSound(null, null);
                 ch.enableVibration(false);
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
         }
     }
 
+    private void ensureMediaSession() {
+        if (mediaSession != null) return;
+        try {
+            mediaSession = new MediaSession(this, "StreamForgeFloatingPip");
+            mediaSession.setCallback(new MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    handlePlaybackControl("play", -1L);
+                }
+
+                @Override
+                public void onPause() {
+                    handlePlaybackControl("pause", -1L);
+                }
+
+                @Override
+                public void onSeekTo(long pos) {
+                    handlePlaybackControl("seek", Math.max(0L, pos));
+                }
+
+                @Override
+                public void onStop() {
+                    syncPlayerTelemetry();
+                    dismissAndStop();
+                }
+            }, mainHandler);
+            mediaSession.setActive(true);
+        } catch (Exception ignored) {
+            mediaSession = null;
+        }
+    }
+
+    private void releaseMediaSession() {
+        if (mediaSession != null) {
+            try {
+                mediaSession.setActive(false);
+                mediaSession.release();
+            } catch (Exception ignored) {
+            }
+            mediaSession = null;
+        }
+        if (cachedArtworkBitmap != null) {
+            try {
+                cachedArtworkBitmap.recycle();
+            } catch (Exception ignored) {
+            }
+            cachedArtworkBitmap = null;
+            cachedArtworkKey = "";
+        }
+        foregroundStarted = false;
+    }
+
+    private String formatClockMs(long ms) {
+        if (ms <= 0L) return "00:00";
+        long totalSec = ms / 1000L;
+        long h = totalSec / 3600L;
+        long m = (totalSec % 3600L) / 60L;
+        long s = totalSec % 60L;
+        if (h > 0L) {
+            return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        }
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    private String buildQualityFormatBadge() {
+        String res = "";
+        int shortEdge = Math.min(sVideoWidth, sVideoHeight);
+        int longEdge = Math.max(sVideoWidth, sVideoHeight);
+        if (longEdge >= 3800 || shortEdge >= 2000) res = "4K";
+        else if (longEdge >= 2500 || shortEdge >= 1400) res = "2K";
+        else if (shortEdge >= 1000 || longEdge >= 1900) res = "1080P";
+        else if (shortEdge >= 700 || longEdge >= 1200) res = "720P";
+        else if (shortEdge >= 450) res = "480P";
+        String fmt = lastPlayIsHls ? "HLS" : "MP4";
+        return res.isEmpty() ? fmt : (res + " " + fmt);
+    }
+
+    private Bitmap getOrCreateNotificationArtwork(String modeBadge, String qualityBadge, boolean playing, boolean muted) {
+        String key = modeBadge + "|" + qualityBadge + "|" + (playing ? "1" : "0") + "|" + (muted ? "1" : "0");
+        if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled() && key.equals(cachedArtworkKey)) {
+            return cachedArtworkBitmap;
+        }
+        try {
+            int size = 256;
+            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+
+            // Deep midnight-slate to ocean-indigo sleek gradient background
+            Paint bgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            bgPaint.setShader(new LinearGradient(
+                    0f, 0f, size, size,
+                    new int[]{Color.parseColor("#0F172A"), Color.parseColor("#1E293B"), Color.parseColor("#0C4A6E")},
+                    new float[]{0f, 0.55f, 1f},
+                    Shader.TileMode.CLAMP
+            ));
+            c.drawRoundRect(new RectF(0f, 0f, size, size), 36f, 36f, bgPaint);
+
+            // Subtle cyan ambient glow ring
+            Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            ringPaint.setStyle(Paint.Style.STROKE);
+            ringPaint.setStrokeWidth(4f);
+            ringPaint.setColor(playing ? Color.parseColor("#5538BDF8") : Color.parseColor("#4094A3B8"));
+            c.drawCircle(size * 0.5f, size * 0.45f, size * 0.27f, ringPaint);
+
+            // Center frosted glass play/pause disc
+            Paint discPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            discPaint.setColor(Color.parseColor("#2BFFFFFF"));
+            c.drawCircle(size * 0.5f, size * 0.45f, size * 0.22f, discPaint);
+
+            OverlayIconDrawable centerIcon = new OverlayIconDrawable(
+                    playing ? OverlayIconDrawable.PLAY : OverlayIconDrawable.PAUSE,
+                    Color.WHITE
+            );
+            int iconPad = Math.round(size * 0.30f);
+            int iconTop = Math.round(size * 0.25f);
+            int iconSize = Math.round(size * 0.40f);
+            centerIcon.setBounds(iconPad, iconTop, iconPad + iconSize, iconTop + iconSize);
+            centerIcon.draw(c);
+
+            // Bottom sleek quality + mode pill
+            Paint pillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pillPaint.setColor(muted ? Color.parseColor("#D978350F") : Color.parseColor("#CC020617"));
+            RectF pillRect = new RectF(22f, size - 62f, size - 22f, size - 20f);
+            c.drawRoundRect(pillRect, 14f, 14f, pillPaint);
+
+            Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            borderPaint.setStyle(Paint.Style.STROKE);
+            borderPaint.setStrokeWidth(2f);
+            borderPaint.setColor(muted ? Color.parseColor("#88FBBF24") : Color.parseColor("#5538BDF8"));
+            c.drawRoundRect(pillRect, 14f, 14f, borderPaint);
+
+            Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            textPaint.setColor(Color.WHITE);
+            textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            textPaint.setTextSize(22f);
+            textPaint.setTextAlign(Paint.Align.CENTER);
+            String badgeText = muted ? (qualityBadge + " · 静音") : (modeBadge + " · " + qualityBadge);
+            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            float ty = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f;
+            c.drawText(badgeText, size * 0.5f, ty, textPaint);
+
+            if (cachedArtworkBitmap != null && !cachedArtworkBitmap.isRecycled()) {
+                cachedArtworkBitmap.recycle();
+            }
+            cachedArtworkBitmap = bmp;
+            cachedArtworkKey = key;
+            return bmp;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Bitmap renderActionIconBitmap(int iconType) {
+        int px = 54;
+        Bitmap bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bmp);
+        OverlayIconDrawable d = new OverlayIconDrawable(iconType, Color.WHITE);
+        d.setBounds(0, 0, px, px);
+        d.draw(c);
+        return bmp;
+    }
+
+    private Notification.Action buildNotificationAction(int iconType, int legacyResId, String label, PendingIntent pi) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                Icon icon = Icon.createWithBitmap(renderActionIconBitmap(iconType));
+                return new Notification.Action.Builder(icon, label, pi).build();
+            } catch (Exception ignored) {
+            }
+        }
+        return new Notification.Action.Builder(legacyResId, label, pi).build();
+    }
+
+    private Notification buildPlayerNotification() {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent openPending = PendingIntent.getActivity(this, 0, openIntent, piFlags);
+
+        Intent playPauseIntent = new Intent(this, FloatingPipService.class);
+        playPauseIntent.setAction(ACTION_TOGGLE_PLAY);
+        PendingIntent playPausePending = PendingIntent.getService(this, 10, playPauseIntent, piFlags);
+
+        Intent muteIntent = new Intent(this, FloatingPipService.class);
+        muteIntent.setAction(ACTION_TOGGLE_MUTE);
+        PendingIntent mutePending = PendingIntent.getService(this, 11, muteIntent, piFlags);
+
+        Intent returnIntent = new Intent(this, FloatingPipService.class);
+        returnIntent.setAction(ACTION_RETURN_APP);
+        PendingIntent returnPending = PendingIntent.getService(this, 12, returnIntent, piFlags);
+
+        Intent stopIntent = new Intent(this, FloatingPipService.class);
+        stopIntent.setAction(ACTION_STOP);
+        PendingIntent stopPending = PendingIntent.getService(this, 13, stopIntent, piFlags);
+
+        boolean playing = exoPlayer != null && exoPlayer.isPlaying();
+        boolean buffering = !sReady && sLastError.isEmpty();
+        String modeShort = isDockedMode ? "应用内" : "桌面悬浮";
+        String qualityBadge = buildQualityFormatBadge();
+        String timeStr = sDurationMs > 0L
+                ? (formatClockMs(sLastPositionMs) + " / " + formatClockMs(sDurationMs))
+                : (sLastPositionMs > 0L ? formatClockMs(sLastPositionMs) : "准备中");
+
+        StringBuilder statusLine = new StringBuilder();
+        statusLine.append(modeShort);
+        if (!sLastError.isEmpty()) {
+            statusLine.append(" · 播放受阻");
+        } else if (buffering) {
+            statusLine.append(" · 缓冲中");
+        } else if (!playing) {
+            statusLine.append(" · 已暂停");
+        }
+        statusLine.append(" · ").append(qualityBadge);
+        if (isMuted) {
+            statusLine.append(" · 静音");
+        }
+        if (sSubtitleEnabled) {
+            statusLine.append(" · 字幕");
+        }
+        statusLine.append(" · ").append(timeStr);
+
+        String displayTitle = (currentTitle != null && !currentTitle.trim().isEmpty())
+                ? currentTitle.trim()
+                : "云流源工坊试播";
+        String subtitleText = statusLine.toString();
+
+        Bitmap artwork = getOrCreateNotificationArtwork(modeShort, qualityBadge, playing, isMuted);
+
+        // Sync MediaSession metadata & playback state so Android 11+ Media Controls shows live scrubber & rich card
+        if (mediaSession != null) {
+            try {
+                MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                        .putString(MediaMetadata.METADATA_KEY_TITLE, displayTitle)
+                        .putString(MediaMetadata.METADATA_KEY_ARTIST, subtitleText)
+                        .putString(MediaMetadata.METADATA_KEY_ALBUM, "云流源工坊 · 独立音频");
+                if (sDurationMs > 0L) {
+                    meta.putLong(MediaMetadata.METADATA_KEY_DURATION, sDurationMs);
+                }
+                if (artwork != null) {
+                    meta.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork);
+                }
+                mediaSession.setMetadata(meta.build());
+
+                int pbState = !sLastError.isEmpty()
+                        ? PlaybackState.STATE_ERROR
+                        : buffering
+                                ? PlaybackState.STATE_BUFFERING
+                                : (playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED);
+                long actions = PlaybackState.ACTION_PLAY
+                        | PlaybackState.ACTION_PAUSE
+                        | PlaybackState.ACTION_PLAY_PAUSE
+                        | PlaybackState.ACTION_STOP
+                        | (sDurationMs > 0L ? PlaybackState.ACTION_SEEK_TO : 0L);
+                PlaybackState.Builder pb = new PlaybackState.Builder()
+                        .setActions(actions)
+                        .setState(pbState, Math.max(0L, sLastPositionMs), playing ? 1.0f : 0.0f);
+                mediaSession.setPlaybackState(pb.build());
+            } catch (Exception ignored) {
+            }
+        }
+
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this);
+
+        builder.setSmallIcon(playing ? android.R.drawable.ic_media_play : android.R.drawable.ic_media_pause)
+                .setContentTitle(displayTitle)
+                .setContentText(subtitleText)
+                .setSubText("云流源工坊 · 独立音频")
+                .setContentIntent(openPending)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setColor(Color.parseColor("#0EA5E9"));
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setColorized(true);
+        }
+        if (artwork != null) {
+            builder.setLargeIcon(artwork);
+        }
+
+        // 4 crisp interactive media actions: [Play/Pause] [Mute] [Return App] [Close]
+        builder.addAction(buildNotificationAction(
+                playing ? OverlayIconDrawable.PAUSE : OverlayIconDrawable.PLAY,
+                playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
+                playing ? "暂停" : "播放",
+                playPausePending
+        ));
+        builder.addAction(buildNotificationAction(
+                isMuted ? OverlayIconDrawable.VOLUME_OFF : OverlayIconDrawable.VOLUME_ON,
+                android.R.drawable.ic_lock_silent_mode_off,
+                isMuted ? "取消静音" : "静音",
+                mutePending
+        ));
+        builder.addAction(buildNotificationAction(
+                OverlayIconDrawable.RETURN_APP,
+                android.R.drawable.ic_menu_revert,
+                "返回应用",
+                returnPending
+        ));
+        builder.addAction(buildNotificationAction(
+                OverlayIconDrawable.CLOSE,
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "关闭",
+                stopPending
+        ));
+
+        Notification.MediaStyle mediaStyle = new Notification.MediaStyle()
+                .setShowActionsInCompactView(0, 1, 3);
+        if (mediaSession != null) {
+            mediaStyle.setMediaSession(mediaSession.getSessionToken());
+        }
+        builder.setStyle(mediaStyle);
+
+        return builder.build();
+    }
+
     private void promoteToForeground() {
         try {
-            Intent openIntent = new Intent(this, MainActivity.class);
-            openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                piFlags |= PendingIntent.FLAG_IMMUTABLE;
-            }
-            PendingIntent openPending = PendingIntent.getActivity(this, 0, openIntent, piFlags);
-
-            Intent stopIntent = new Intent(this, FloatingPipService.class);
-            stopIntent.setAction(ACTION_STOP);
-            PendingIntent stopPending = PendingIntent.getService(this, 1, stopIntent, piFlags);
-
-            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? new Notification.Builder(this, CHANNEL_ID)
-                    : new Notification.Builder(this);
-
-            builder.setSmallIcon(android.R.drawable.ic_media_play)
-                    .setContentTitle("悬浮播放：" + currentTitle)
-                    .setContentText("独立音频播放中 · 无缝切换不重载")
-                    .setContentIntent(openPending)
-                    .setOngoing(true)
-                    .addAction(new Notification.Action.Builder(
-                            android.R.drawable.ic_menu_close_clear_cancel,
-                            "关闭悬浮",
-                            stopPending
-                    ).build());
-
-            Notification notification = builder.build();
+            Notification notification = buildPlayerNotification();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            foregroundStarted = true;
+            lastNotificationUpdateAtMs = System.currentTimeMillis();
         } catch (Exception ignored) {
+        }
+    }
+
+    private void refreshNotificationNow() {
+        if (!sRunning || !foregroundStarted) return;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(NOTIFICATION_ID, buildPlayerNotification());
+                lastNotificationUpdateAtMs = System.currentTimeMillis();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void maybeRefreshNotificationPeriodic() {
+        if (!sRunning || !foregroundStarted) return;
+        long now = System.currentTimeMillis();
+        long posSec = sLastPositionMs / 1000L;
+        long durSec = sDurationMs / 1000L;
+        String fp = (sPlaying ? "1" : "0") + "|" + (isMuted ? "1" : "0") + "|" + (isDockedMode ? "D" : "O")
+                + "|" + (sSubtitleEnabled ? "S" : "N") + "|" + sVideoWidth + "x" + sVideoHeight
+                + "|" + (posSec / 2L) + "/" + durSec;
+        if (!fp.equals(lastNotificationFingerprint) && (now - lastNotificationUpdateAtMs) >= 1800L) {
+            lastNotificationFingerprint = fp;
+            refreshNotificationNow();
         }
     }
 
@@ -2901,19 +3563,7 @@ public class FloatingPipService extends Service {
         ImageView returnBtn = makeCircleIconBtn(OverlayIconDrawable.RETURN_APP, Color.WHITE, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                syncPlayerTelemetry();
-                try {
-                    Intent launch = new Intent(FloatingPipService.this, MainActivity.class);
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                    startActivity(launch);
-                } catch (Exception ignored) {
-                }
-                // Dock seamlessly back without stopping playback!
-                if (dockW > 0 && dockH > 0) {
-                    switchToMode(MODE_DOCKED, 0, true);
-                } else {
-                    dismissAndStop();
-                }
+                handleReturnToAppAction();
             }
         });
         topBar.addView(returnBtn, makeIconBtnParams(4));
@@ -3130,8 +3780,36 @@ public class FloatingPipService extends Service {
         }
     }
 
+    private int getStatusBarHeightPx() {
+        try {
+            int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (resId > 0) {
+                int px = getResources().getDimensionPixelSize(resId);
+                if (px > 0 && px < dp(96)) return px;
+            }
+        } catch (Exception ignored) {
+        }
+        return dp(28);
+    }
+
+    private int getNavBarSafeBottomPx() {
+        try {
+            int resId = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (resId > 0) {
+                int px = getResources().getDimensionPixelSize(resId);
+                if (px > 0 && px < dp(96)) return Math.min(px, dp(48));
+            }
+        } catch (Exception ignored) {
+        }
+        return dp(16);
+    }
+
     private void safeUpdateLayout() {
         if (windowManager == null || rootView == null || wmParams == null) return;
+        // Safety invariant: a revealed desktop floating overlay MUST NEVER stay untouchable!
+        if (!isDockedMode && !isWarmingUp) {
+            wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        }
         try {
             windowManager.updateViewLayout(rootView, wmParams);
         } catch (Exception ignored) {
@@ -3303,8 +3981,11 @@ public class FloatingPipService extends Service {
 
     private int getMaxAllowedWidthPx() {
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int maxByW = Math.max(dp(MIN_WIDTH_DP), dm.widthPixels - dp(SAFE_MARGIN_DP * 2));
-        int availH = Math.max(dp(100), dm.heightPixels - dp(SAFE_MARGIN_DP * 2 + 80));
+        // Keep safe horizontal inset (16dp total) so a max-enlarged overlay never traps system edge gestures or collides with docked slot
+        int maxByW = Math.max(dp(MIN_WIDTH_DP), dm.widthPixels - dp(16));
+        int topSafe = getStatusBarHeightPx() + dp(12);
+        int bottomSafe = getNavBarSafeBottomPx() + dp(24);
+        int availH = Math.max(dp(100), dm.heightPixels - topSafe - bottomSafe);
         int maxByH = Math.max(dp(MIN_WIDTH_DP), Math.round(availH * aspectRatio));
         return Math.min(maxByW, maxByH);
     }
@@ -3327,12 +4008,13 @@ public class FloatingPipService extends Service {
     private void clampAndUpdatePosition(int x, int y) {
         if (wmParams == null || windowManager == null || rootView == null) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        int margin = dp(SAFE_MARGIN_DP);
-        int maxX = Math.max(margin, dm.widthPixels - currentWidthPx - margin);
-        int maxY = Math.max(margin, dm.heightPixels - wmParams.height - margin);
+        int marginX = Math.min(dp(SAFE_MARGIN_DP), Math.max(dp(4), (dm.widthPixels - currentWidthPx) / 2));
+        int minY = getStatusBarHeightPx() + dp(4);
+        int maxX = Math.max(marginX, dm.widthPixels - currentWidthPx - marginX);
+        int maxY = Math.max(minY, dm.heightPixels - wmParams.height - dp(SAFE_MARGIN_DP));
 
-        wmParams.x = Math.max(margin, Math.min(maxX, x));
-        wmParams.y = Math.max(margin, Math.min(maxY, y));
+        wmParams.x = Math.max(marginX, Math.min(maxX, x));
+        wmParams.y = Math.max(minY, Math.min(maxY, y));
         safeUpdateLayout();
     }
 
@@ -3389,12 +4071,32 @@ public class FloatingPipService extends Service {
                 }
             };
 
+            // Fast-start LoadControl: prevents 5-second (15-25MB) post-seek rebuffer stalls on multi-GB direct MP4s!
+            DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                            8000,   // minBufferMs
+                            24000,  // maxBufferMs
+                            1000,   // bufferForPlaybackMs
+                            1500    // bufferForPlaybackAfterRebufferMs
+                    )
+                    .build();
+
             // handleAudioFocus = false -> 100% independent audio focus!
             final ExoPlayer player = new ExoPlayer.Builder(this, renderersFactory)
+                    .setLoadControl(loadControl)
                     .setAudioAttributes(audioAttrs, false)
                     .build();
+            // On direct multi-GB MP4s, snap seeks to closest keyframe so warmup/handoff & scrubbing are instant
+            player.setSeekParameters(isHls ? SeekParameters.DEFAULT : SeekParameters.CLOSEST_SYNC);
             if (subtitleEngine != null) {
-                subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
+                subtitleEngine.setEngineConfig(
+                        sSubtitleEnginePref,
+                        sSubtitleCloudProvider,
+                        sSubtitleCloudEndpoint,
+                        sSubtitleLocalModel,
+                        sSubtitleSenseVoicePrecision,
+                        sSubtitleTinyAsrDecodeMode
+                );
                 subtitleEngine.setEnabled(sSubtitleEnabled);
                 if (sSubtitleEnabled) {
                     startSubtitleKaraokeLoop();
@@ -3407,11 +4109,13 @@ public class FloatingPipService extends Service {
                 @Override
                 public void onRenderedFirstFrame() {
                     sReady = true;
+                    sFirstFrameRendered = true;
                     hasPlayedSuccessfully = true;
                     if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                     syncPlayerTelemetry();
                     updatePlayPauseButton();
                     updateProgressBar();
+                    refreshNotificationNow();
                     if (sSubtitleEnabled) {
                         syncShadowLookAheadState(false);
                     }
@@ -3424,9 +4128,10 @@ public class FloatingPipService extends Service {
                         sVideoHeight = videoSize.height;
                         float raw = (float) videoSize.width / (float) videoSize.height;
                         aspectRatio = Math.max(0.45f, Math.min(2.8f, raw));
-                        if (!isDockedMode && !isWarmingUp) {
+                        if (!isDockedMode && !isWarmingUp && (morphAnimator == null || !morphAnimator.isRunning())) {
                             applyOverlayWidth(currentWidthPx, wmParams.x, wmParams.y);
                         }
+                        refreshNotificationNow();
                     }
                 }
 
@@ -3445,6 +4150,7 @@ public class FloatingPipService extends Service {
                         syncPlayerTelemetry();
                         updateProgressBar();
                         updatePlayPauseButton();
+                        refreshNotificationNow();
                         if (sSubtitleEnabled) {
                             syncShadowLookAheadState(false);
                         }
@@ -3455,6 +4161,7 @@ public class FloatingPipService extends Service {
                     } else if (playbackState == Player.STATE_ENDED) {
                         sPlaying = false;
                         updatePlayPauseButton();
+                        refreshNotificationNow();
                         if (!isDockedMode && !isWarmingUp) setHudVisible(true, true);
                     }
                 }
@@ -3463,6 +4170,7 @@ public class FloatingPipService extends Service {
                 public void onIsPlayingChanged(boolean isPlaying) {
                     sPlaying = isPlaying;
                     updatePlayPauseButton();
+                    refreshNotificationNow();
                     if (!isDockedMode) {
                         if (isPlaying) {
                             scheduleHudAutoHide();
@@ -3553,6 +4261,7 @@ public class FloatingPipService extends Service {
                                 errorView.setText("无法播放：" + detail + "\n点右上角返回应用观看");
                                 errorView.setVisibility(View.VISIBLE);
                             }
+                            refreshNotificationNow();
                         }
                     });
                 }
@@ -3560,8 +4269,8 @@ public class FloatingPipService extends Service {
 
             DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                     .setAllowCrossProtocolRedirects(true)
-                    .setConnectTimeoutMs(10000)
-                    .setReadTimeoutMs(18000);
+                    .setConnectTimeoutMs(12000)
+                    .setReadTimeoutMs(30000);
 
             DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(4);
 
@@ -3723,7 +4432,14 @@ public class FloatingPipService extends Service {
                 });
             }
         });
-        subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
+        subtitleEngine.setEngineConfig(
+                sSubtitleEnginePref,
+                sSubtitleCloudProvider,
+                sSubtitleCloudEndpoint,
+                sSubtitleLocalModel,
+                sSubtitleSenseVoicePrecision,
+                sSubtitleTinyAsrDecodeMode
+        );
     }
 
     private void applySubtitleConfig(
@@ -3748,7 +4464,14 @@ public class FloatingPipService extends Service {
         sSubtitleKaraokeEnabled = karaokeEnabled;
         ensureSubtitleEngine();
         if (subtitleEngine != null) {
-            subtitleEngine.setEngineConfig(sSubtitleEnginePref, sSubtitleCloudProvider, sSubtitleCloudEndpoint);
+            subtitleEngine.setEngineConfig(
+                    sSubtitleEnginePref,
+                    sSubtitleCloudProvider,
+                    sSubtitleCloudEndpoint,
+                    sSubtitleLocalModel,
+                    sSubtitleSenseVoicePrecision,
+                    sSubtitleTinyAsrDecodeMode
+            );
             subtitleEngine.setEnabled(enabled);
         }
         if (enabled) {
@@ -3766,6 +4489,7 @@ public class FloatingPipService extends Service {
         lastRenderedActive = -1;
         updateSubtitleTypography();
         renderNativeSubtitleOverlay();
+        refreshNotificationNow();
     }
 
     private void startSubtitleKaraokeLoop() {
@@ -4348,14 +5072,18 @@ public class FloatingPipService extends Service {
 
     private void stopSelfClean() {
         isWarmingUp = false;
+        sWarmingUp = false;
         sRunning = false;
         sReady = false;
+        sFirstFrameRendered = false;
         sRevealed = false;
         sPlaying = false;
         sUsingWebViewRelay = false;
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
+        mainHandler.removeCallbacks(dismissFallbackRunnable);
         if (pendingSeekRunnable != null) {
             mainHandler.removeCallbacks(pendingSeekRunnable);
             pendingSeekRunnable = null;
@@ -4364,6 +5092,7 @@ public class FloatingPipService extends Service {
         cancelMorphAnimator();
         releaseSubtitleEngine();
         releaseExoPlayer();
+        releaseMediaSession();
         stopProxy();
         removeOverlayView();
         try {
@@ -4376,18 +5105,23 @@ public class FloatingPipService extends Service {
     @Override
     public void onDestroy() {
         isWarmingUp = false;
+        sWarmingUp = false;
         sInstance = null;
         sRunning = false;
         sReady = false;
+        sFirstFrameRendered = false;
         sRevealed = false;
         sPlaying = false;
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);
+        mainHandler.removeCallbacks(warmupWatchdogRunnable);
+        mainHandler.removeCallbacks(dismissFallbackRunnable);
         cancelSizeAnimator();
         cancelMorphAnimator();
         releaseSubtitleEngine();
         releaseExoPlayer();
+        releaseMediaSession();
         stopProxy();
         removeOverlayView();
         super.onDestroy();

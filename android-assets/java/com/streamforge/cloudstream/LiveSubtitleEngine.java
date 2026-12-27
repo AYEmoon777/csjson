@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -81,6 +82,9 @@ public class LiveSubtitleEngine {
     public static final String ENGINE_SYSTEM_LOCAL = "system_local";
     public static final String ENGINE_SHERPA_LOCAL = "sherpa_local";
     public static final String ENGINE_CLOUD = "cloud";
+
+    public static final String LOCAL_MODEL_SENSEVOICE = "sensevoice";
+    public static final String LOCAL_MODEL_TINYASR = "tinyasr";
 
     public interface Listener {
         void onSubtitleUpdate(
@@ -195,15 +199,21 @@ public class LiveSubtitleEngine {
     private static final long PARTIAL_TRANSLATE_INTERVAL_MS = 520L;
     private static final int TRANSLATE_CACHE_SIZE = 160;
 
-    // VAD speech segmenter thresholds for Sherpa-ONNX & Cloud modes
-    // Tuned for low-latency long dialogues: split early at natural breath dips after 1.25s, hard cap 2.2s
+    // Adaptive VAD speech segmenter thresholds for Sherpa-ONNX & Cloud modes
+    // Fast INT8 keeps crisp low-latency chunks; heavy FP32 (894MB) or high RTF widens chunks 2x-3x
+    // to slash RAM weight sweeps and improve SenseVoice sentence context accuracy.
     private static final int PRE_ROLL_BYTES = (BYTES_PER_SEC * 200) / 1000; // 200ms pre-roll
-    private static final int MIN_SPEECH_BYTES = (BYTES_PER_SEC * 720) / 1000; // 0.72s minimum
-    private static final int SOFT_SPLIT_BYTES = (BYTES_PER_SEC * 1250) / 1000; // 1.25s soft-split gate
-    private static final int MAX_SPEECH_BYTES = (BYTES_PER_SEC * 22) / 10; // 2.2s max chunk (was 3.6s)
-    private static final long PAUSE_FLUSH_MS = 310L; // crisp sentence end flush (was 460ms)
+    private static final int MIN_SPEECH_BYTES = (BYTES_PER_SEC * 800) / 1000; // 0.80s minimum
+    private static final int SOFT_SPLIT_BYTES = (BYTES_PER_SEC * 1350) / 1000; // 1.35s soft-split gate
+    private static final int MAX_SPEECH_BYTES = (BYTES_PER_SEC * 24) / 10; // 2.4s max chunk (INT8/cloud)
+    private static final long PAUSE_FLUSH_MS = 310L; // crisp sentence end flush
     private static final long SOFT_DIP_FLUSH_MS = 110L; // natural mid-sentence breath dip split
     private static final double SOFT_DIP_RMS = CHUNK_SPEECH_RMS * 1.28;
+
+    private static final int HEAVY_MIN_SPEECH_BYTES = (BYTES_PER_SEC * 1300) / 1000; // 1.30s min
+    private static final int HEAVY_SOFT_SPLIT_BYTES = (BYTES_PER_SEC * 2600) / 1000; // 2.60s soft split
+    private static final int HEAVY_MAX_SPEECH_BYTES = (BYTES_PER_SEC * 44) / 10; // 4.4s max chunk (FP32 / high RTF)
+    private static final long HEAVY_PAUSE_FLUSH_MS = 360L;
 
     // 3-tier free public Gradio cloud ASR cascade (zero API key, zero backend needed)
     private static final String[] FREE_CLOUD_HOSTS = new String[]{
@@ -239,6 +249,7 @@ public class LiveSubtitleEngine {
     private final AtomicInteger translateSeq = new AtomicInteger(0);
     private final AtomicInteger chunkGen = new AtomicInteger(0);
     private final SherpaLocalRecognizer sherpaRecognizer = new SherpaLocalRecognizer();
+    private final TinyAsrLocalRecognizer tinyAsrRecognizer = new TinyAsrLocalRecognizer();
     private final long[] freeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
 
     private final Map<String, String> translationCache = Collections.synchronizedMap(
@@ -253,6 +264,8 @@ public class LiveSubtitleEngine {
     private volatile boolean enabled = false;
     private volatile boolean released = false;
     private volatile boolean lookAheadActive = false;
+    private volatile boolean heavyLocalMode = false;
+    private volatile long latestMainPlayPosMs = -1L;
     private volatile int measuredLatencyMs = 0;
     private volatile int targetLeadMs = 4800;
     private volatile long directCueStartWallMs = 0L;
@@ -261,6 +274,9 @@ public class LiveSubtitleEngine {
     private volatile String enginePreference = PREF_AUTO;
     private volatile String cloudProvider = CLOUD_PROVIDER_FREE;
     private volatile String cloudEndpoint = "";
+    private volatile String localModel = LOCAL_MODEL_SENSEVOICE;
+    private volatile String senseVoicePrecision = SherpaLocalRecognizer.PRECISION_INT8;
+    private volatile String tinyAsrDecodeMode = TinyAsrLocalRecognizer.DECODE_ACCURATE;
     private volatile String activeEngineId = ENGINE_NONE;
     private volatile boolean onDeviceFallbackUsed = false;
     private volatile int consecutiveChineseSysResults = 0;
@@ -318,10 +334,45 @@ public class LiveSubtitleEngine {
         }
     };
 
+    private final TinyAsrLocalRecognizer.DownloadListener tinyModelDownloadListener = new TinyAsrLocalRecognizer.DownloadListener() {
+        @Override
+        public void onDownloadStateChanged(
+                final boolean downloading,
+                final int progress,
+                final boolean downloaded,
+                final String statusMessage
+        ) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (released || !enabled) return;
+                    if (!LOCAL_MODEL_TINYASR.equals(localModel)) return;
+                    if (downloading) {
+                        if (ENGINE_SHERPA_LOCAL.equals(activeEngineId) || ENGINE_NONE.equals(activeEngineId)) {
+                            currentStatus = (statusMessage != null && !statusMessage.isEmpty())
+                                    ? statusMessage
+                                    : ("下载 TinyASR 模型 " + progress + "%");
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                    } else if (downloaded) {
+                        if (PREF_LOCAL.equals(enginePreference) || PREF_AUTO.equals(enginePreference)) {
+                            startRecognitionSession();
+                        }
+                    } else if (statusMessage != null && !statusMessage.isEmpty()
+                            && (ENGINE_SHERPA_LOCAL.equals(activeEngineId) || ENGINE_NONE.equals(activeEngineId))) {
+                        currentStatus = statusMessage;
+                        dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                    }
+                }
+            });
+        }
+    };
+
     public LiveSubtitleEngine(Context context, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.listener = listener;
         SherpaLocalRecognizer.addDownloadListener(modelDownloadListener);
+        TinyAsrLocalRecognizer.addDownloadListener(tinyModelDownloadListener);
     }
 
     public TapAudioProcessor getAudioProcessor() {
@@ -428,21 +479,47 @@ public class LiveSubtitleEngine {
         return CLOUD_PROVIDER_FREE;
     }
 
+    public static String normalizeLocalModel(String raw) {
+        if (LOCAL_MODEL_TINYASR.equalsIgnoreCase(raw)) return LOCAL_MODEL_TINYASR;
+        return LOCAL_MODEL_SENSEVOICE;
+    }
+
     public void setEngineConfig(final String pref, final String provider, final String endpoint) {
+        setEngineConfig(pref, provider, endpoint, localModel, senseVoicePrecision, tinyAsrDecodeMode);
+    }
+
+    public void setEngineConfig(
+            final String pref,
+            final String provider,
+            final String endpoint,
+            final String nextLocalModelRaw,
+            final String nextSvPrecisionRaw,
+            final String nextTinyDecodeModeRaw
+    ) {
         if (released) return;
         final String nextPref = normalizeEnginePreference(pref);
         final String nextProvider = normalizeCloudProvider(provider);
         final String nextEndpoint = sanitizeEndpoint(endpoint);
+        final String nextLocalModel = normalizeLocalModel(nextLocalModelRaw);
+        final String nextSvPrecision = SherpaLocalRecognizer.normalizePrecision(nextSvPrecisionRaw);
+        final String nextTinyDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(nextTinyDecodeModeRaw);
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 if (released) return;
                 boolean changed = !nextPref.equals(enginePreference)
                         || !nextProvider.equals(cloudProvider)
-                        || !nextEndpoint.equals(cloudEndpoint);
+                        || !nextEndpoint.equals(cloudEndpoint)
+                        || !nextLocalModel.equals(localModel)
+                        || !nextSvPrecision.equals(senseVoicePrecision)
+                        || !nextTinyDecodeMode.equals(tinyAsrDecodeMode);
                 enginePreference = nextPref;
                 cloudProvider = nextProvider;
                 cloudEndpoint = nextEndpoint;
+                localModel = nextLocalModel;
+                senseVoicePrecision = nextSvPrecision;
+                tinyAsrDecodeMode = nextTinyDecodeMode;
+                tinyAsrRecognizer.setDecodeMode(nextTinyDecodeMode);
                 if (changed) {
                     Arrays.fill(freeTierCooldownUntilMs, 0L);
                 }
@@ -528,6 +605,7 @@ public class LiveSubtitleEngine {
         lookAheadAudioProcessor.setCaptureEnabled(false);
         clearCueQueue();
         SherpaLocalRecognizer.removeDownloadListener(modelDownloadListener);
+        TinyAsrLocalRecognizer.removeDownloadListener(tinyModelDownloadListener);
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -535,6 +613,7 @@ public class LiveSubtitleEngine {
             }
         });
         sherpaRecognizer.release();
+        tinyAsrRecognizer.release();
         ExecutorService exec = translateExecutor;
         translateExecutor = null;
         if (exec != null) {
@@ -570,10 +649,20 @@ public class LiveSubtitleEngine {
      * - Android 13+ (API 33+): supports hardware/NPU SpeechRecognizer pipe + Sherpa-ONNX + Cloud
      * - Android 11/12 (API < 33): uses Sherpa-ONNX if already downloaded, otherwise Free Cloud ASR immediately
      */
-    private String resolveTargetEngine() {
-        boolean isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+    private boolean isAnyLocalModelReady() {
         boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
         boolean sherpaModelReady = sherpaLibReady && SherpaLocalRecognizer.isModelDownloaded(appContext);
+        boolean tinyLibReady = TinyAsrLocalRecognizer.isLibraryAvailable();
+        boolean tinyModelReady = tinyLibReady && TinyAsrLocalRecognizer.isModelDownloaded(appContext);
+        if (LOCAL_MODEL_TINYASR.equals(localModel)) {
+            return tinyModelReady || sherpaModelReady;
+        }
+        return sherpaModelReady;
+    }
+
+    private String resolveTargetEngine() {
+        boolean isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
+        boolean localModelReady = isAnyLocalModelReady();
         boolean cloudReady = isCloudReady();
         boolean sysOnDeviceReady = isApi33Plus && !onDeviceFallbackUsed
                 && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
@@ -584,21 +673,21 @@ public class LiveSubtitleEngine {
         }
 
         if (PREF_LOCAL.equals(enginePreference)) {
-            if (sherpaModelReady) return ENGINE_SHERPA_LOCAL;
+            if (localModelReady) return ENGINE_SHERPA_LOCAL;
             if (sysOnDeviceReady) return ENGINE_SYSTEM_LOCAL;
             return ENGINE_SHERPA_LOCAL;
         }
 
         // PREF_AUTO: automatic OS-version-aware engine selection
         if (isApi33Plus) {
-            if (sherpaModelReady) return ENGINE_SHERPA_LOCAL;
+            if (localModelReady) return ENGINE_SHERPA_LOCAL;
             if (sysOnDeviceReady) return ENGINE_SYSTEM_LOCAL;
             if (cloudReady) return ENGINE_CLOUD;
             if (sysAnyReady) return ENGINE_SYSTEM_LOCAL;
             return ENGINE_SHERPA_LOCAL;
         } else {
             // Android 11 / 12 (API 30-32): never rely on API 33 EXTRA_AUDIO_SOURCE!
-            if (sherpaModelReady) return ENGINE_SHERPA_LOCAL;
+            if (localModelReady) return ENGINE_SHERPA_LOCAL;
             if (cloudReady) return ENGINE_CLOUD;
             return ENGINE_SHERPA_LOCAL;
         }
@@ -624,31 +713,77 @@ public class LiveSubtitleEngine {
 
     private void startSherpaLocalSession() {
         activeEngineId = ENGINE_SHERPA_LOCAL;
-        boolean autoMode = PREF_AUTO.equals(enginePreference);
-        currentEngineLabel = autoMode ? ("本地离线 · " + osPrefix()) : "本地原版 SenseVoice";
+        final boolean wantsTiny = LOCAL_MODEL_TINYASR.equals(localModel);
+        final String requestedPrecision = SherpaLocalRecognizer.normalizePrecision(senseVoicePrecision);
+        final String requestedDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(tinyAsrDecodeMode);
 
-        if (!SherpaLocalRecognizer.isLibraryAvailable()) {
-            currentStatus = "当前安装包未内置本地离线识别库，请更新 APK 或切换「云端」引擎";
-            dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
-            return;
-        }
+        final boolean tinyLibReady = TinyAsrLocalRecognizer.isLibraryAvailable();
+        final boolean tinyModelReady = TinyAsrLocalRecognizer.isModelDownloaded(appContext);
+        final boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
+        final boolean sherpaAnyReady = sherpaLibReady && SherpaLocalRecognizer.isModelDownloaded(appContext);
 
-        if (!SherpaLocalRecognizer.isModelDownloaded(appContext)) {
-            if (SherpaLocalRecognizer.isDownloading()) {
-                int pct = SherpaLocalRecognizer.getDownloadProgress();
-                String dlMsg = SherpaLocalRecognizer.getDownloadStatus();
-                currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载原版离线日语模型中 " + pct + "%");
+        final boolean useTiny = wantsTiny && tinyLibReady && tinyModelReady;
+        if (wantsTiny && !useTiny && !sherpaAnyReady) {
+            currentEngineLabel = "TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode);
+            if (!tinyLibReady) {
+                currentStatus = "当前安装包未打包 TinyASR 原生库 (libtinyasr_jni.so)，可预下载模型或切换 SenseVoice / 云端";
+            } else if (TinyAsrLocalRecognizer.isDownloading()) {
+                int pct = TinyAsrLocalRecognizer.getDownloadProgress();
+                String dlMsg = TinyAsrLocalRecognizer.getDownloadStatus();
+                currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载 TinyASR 模型中 " + pct + "%");
             } else {
-                currentStatus = "本地离线需下载原版日语模型 (~228MB，与云端同源)，点下方「下载离线模型」即可";
+                currentStatus = "尚未下载 TinyASR 日语模型 (~39MB INT4)，请点击下方「下载模型」";
             }
             dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
             return;
         }
 
+        if (!useTiny) {
+            if (!sherpaLibReady) {
+                currentEngineLabel = "本地原版 SenseVoice";
+                currentStatus = "当前安装包未内置本地离线识别库，请更新 APK 或切换「云端」引擎";
+                dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
+                return;
+            }
+            if (!sherpaAnyReady) {
+                boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision);
+                currentEngineLabel = isFp32 ? "本地 SenseVoice FP32" : "本地 SenseVoice INT8";
+                if (SherpaLocalRecognizer.isDownloading()) {
+                    int pct = SherpaLocalRecognizer.getDownloadProgress();
+                    String dlMsg = SherpaLocalRecognizer.getDownloadStatus();
+                    currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载原版离线日语模型中 " + pct + "%");
+                } else {
+                    currentStatus = isFp32
+                            ? "本地离线需下载 SenseVoice FP32 (~894MB) 或 INT8 (~228MB)，点下方即可下载"
+                            : "本地离线需下载原版日语模型 (~228MB，与云端同源)，点下方「下载离线模型」即可";
+                }
+                dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
+                return;
+            }
+        }
+
+        final boolean fellBackFromTiny = wantsTiny && !useTiny;
+        if (useTiny) {
+            currentEngineLabel = "TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode);
+        } else {
+            boolean willUseFp32 = SherpaLocalRecognizer.isModelDownloaded(appContext, requestedPrecision)
+                    ? SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
+                    : SherpaLocalRecognizer.isModelDownloaded(appContext, SherpaLocalRecognizer.PRECISION_FP32);
+            currentEngineLabel = willUseFp32 ? "本地 SenseVoice FP32" : "本地 SenseVoice INT8";
+        }
+
         final long gen = ++sessionGeneration;
         chunkGen.incrementAndGet();
         speechChunkQueue.clear();
-        currentStatus = sherpaRecognizer.isInitialized() ? "本地离线监听日语中..." : "正在加载离线日语模型...";
+        if (useTiny) {
+            currentStatus = tinyAsrRecognizer.isInitialized() ? "TinyASR 离线监听日语中..." : "正在加载 TinyASR 日语模型...";
+        } else if (fellBackFromTiny) {
+            currentStatus = !tinyLibReady
+                    ? "未打包 TinyASR 原生库，已自动切换 SenseVoice..."
+                    : "未下载 TinyASR 模型，已自动切换 SenseVoice...";
+        } else {
+            currentStatus = sherpaRecognizer.isInitialized() ? "本地离线监听日语中..." : "正在加载离线日语模型...";
+        }
         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
 
         startVadCollectorThread(gen);
@@ -656,25 +791,77 @@ public class LiveSubtitleEngine {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                if (!sherpaRecognizer.initIfReady(appContext)) {
-                    if (gen == sessionGeneration && enabled && !released) {
-                        String err = sherpaRecognizer.getLastInitError();
-                        currentStatus = "本地离线模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
-                        dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
-                    }
-                    return;
+                // Slightly favorable priority keeps ONNX threads on big performance cores on Android big.LITTLE SoCs
+                // without competing with UI rendering (main) or ExoPlayer audio output (URGENT_AUDIO).
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                } catch (Throwable ignored) {
                 }
-                if (gen == sessionGeneration && enabled && !released) {
-                    currentStatus = "本地离线监听中";
-                    dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+
+                if (useTiny) {
+                    heavyLocalMode = false;
+                    if (!tinyAsrRecognizer.initIfReady(appContext, requestedDecodeMode)) {
+                        if (gen == sessionGeneration && enabled && !released) {
+                            String err = tinyAsrRecognizer.getLastInitError();
+                            currentStatus = "TinyASR 模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                        }
+                        return;
+                    }
+                    if (gen == sessionGeneration && enabled && !released) {
+                        currentStatus = "TinyASR 离线监听中（" + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode) + "）";
+                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                    }
+                } else {
+                    boolean requestedFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
+                            && SherpaLocalRecognizer.isModelDownloaded(appContext, SherpaLocalRecognizer.PRECISION_FP32);
+                    heavyLocalMode = requestedFp32;
+                    if (!sherpaRecognizer.initIfReady(appContext, requestedPrecision)) {
+                        if (gen == sessionGeneration && enabled && !released) {
+                            String err = sherpaRecognizer.getLastInitError();
+                            currentStatus = "本地离线模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                        }
+                        return;
+                    }
+                    String activePrec = sherpaRecognizer.getInitializedPrecision();
+                    final boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(activePrec);
+                    heavyLocalMode = isFp32;
+                    String provTag = sherpaRecognizer.getActiveProvider().toUpperCase(Locale.US)
+                            + "×" + sherpaRecognizer.getActiveThreads();
+                    boolean lowRamWarn = isFp32 && SherpaLocalRecognizer.isLowRamForFp32(appContext);
+                    currentEngineLabel = isFp32 ? "本地 SenseVoice FP32" : "本地 SenseVoice INT8";
+                    if (gen == sessionGeneration && enabled && !released) {
+                        if (fellBackFromTiny) {
+                            currentStatus = "TinyASR 未启用，正使用 SenseVoice " + (isFp32 ? "FP32" : "INT8") + " · " + provTag;
+                        } else if (lowRamWarn) {
+                            currentStatus = "FP32 已启动 (" + provTag + ")，当前可用内存偏紧，若卡顿建议切 INT8";
+                        } else {
+                            currentStatus = "本地离线监听中（" + (isFp32 ? "FP32" : "INT8") + " · " + provTag + "）";
+                        }
+                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                    }
                 }
 
                 while (enabled && !released && gen == sessionGeneration) {
                     SpeechChunk chunk = takeNextSpeechChunk(gen);
                     if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
+                    // Drop chunks that already drifted far behind the playhead so inference never snowballs
+                    long livePos = latestMainPlayPosMs;
+                    if (lookAheadActive && livePos >= 0L && chunk.endMediaMs >= 0L && chunk.endMediaMs < livePos - 450L) {
+                        continue;
+                    }
                     int activeChunkGen = chunkGen.get();
                     long reqStartMs = System.currentTimeMillis();
-                    String ja = sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
+                    String ja = useTiny
+                            ? tinyAsrRecognizer.transcribe16kPcm16(chunk.pcm)
+                            : sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
+                    if (!useTiny) {
+                        float rtf = sherpaRecognizer.getAvgRtf();
+                        boolean isFp32Now = SherpaLocalRecognizer.PRECISION_FP32.equals(sherpaRecognizer.getInitializedPrecision());
+                        // Dynamically switch to wider chunk batching when RTF > 0.55 so heavy scenes stay silky smooth
+                        heavyLocalMode = isFp32Now || rtf > 0.55f;
+                    }
                     if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
                         continue;
                     }
@@ -683,9 +870,9 @@ public class LiveSubtitleEngine {
                     }
                 }
             }
-        }, "sf-subtitle-sherpa-worker");
+        }, useTiny ? "sf-subtitle-tinyasr-worker" : "sf-subtitle-sherpa-worker");
         worker.setDaemon(true);
-        worker.setPriority(Thread.NORM_PRIORITY - 1);
+        worker.setPriority(Thread.NORM_PRIORITY);
         chunkWorkerThread = worker;
         worker.start();
     }
@@ -890,13 +1077,46 @@ public class LiveSubtitleEngine {
         }
     }
 
+    private static boolean isLikelySpeechChunk(ArrayList<Double> rmsList, double dynamicThreshold) {
+        if (rmsList == null || rmsList.size() < 4) return false;
+        int n = rmsList.size();
+        int activeCount = 0;
+        double sum = 0.0;
+        double sumSq = 0.0;
+        double maxRms = 0.0;
+        double gate = Math.max(CHUNK_SPEECH_RMS * 0.92, dynamicThreshold);
+        for (int i = 0; i < n; i++) {
+            double r = Math.max(0.0, rmsList.get(i));
+            sum += r;
+            sumSq += r * r;
+            if (r > maxRms) maxRms = r;
+            if (r >= gate) activeCount++;
+        }
+        double mean = sum / n;
+        if (mean < gate * 0.45 && maxRms < gate * 1.45) {
+            return false;
+        }
+        // Require at least 24% active frames above dynamic speech threshold
+        if (activeCount * 4 < n) {
+            return false;
+        }
+        // Reject perfectly flat steady-state background hum / drone (very low syllabic modulation)
+        double variance = Math.max(0.0, (sumSq / n) - (mean * mean));
+        double cv = Math.sqrt(variance) / Math.max(1.0, mean);
+        if (mean > 220.0 && cv < 0.08 && n >= 16) {
+            return false;
+        }
+        return true;
+    }
+
     private void startVadCollectorThread(final long gen) {
         Thread collector = new Thread(new Runnable() {
             @Override
             public void run() {
                 ByteArrayOutputStream preRoll = new ByteArrayOutputStream(PRE_ROLL_BYTES + 4096);
-                ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(MAX_SPEECH_BYTES + 4096);
-                ArrayList<Double> speechRmsList = new ArrayList<>(128);
+                ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(HEAVY_MAX_SPEECH_BYTES + 4096);
+                ArrayList<Double> speechRmsList = new ArrayList<>(192);
+                double noiseFloorEma = 95.0;
                 long lastVoiceAt = 0L;
                 long speechStartAt = 0L;
                 long softDipStartAt = 0L;
@@ -917,6 +1137,13 @@ public class LiveSubtitleEngine {
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
                     }
+                    boolean heavy = heavyLocalMode;
+                    int minSpeechBytes = heavy ? HEAVY_MIN_SPEECH_BYTES : MIN_SPEECH_BYTES;
+                    int softSplitBytes = heavy ? HEAVY_SOFT_SPLIT_BYTES : SOFT_SPLIT_BYTES;
+                    int maxSpeechBytes = heavy ? HEAVY_MAX_SPEECH_BYTES : MAX_SPEECH_BYTES;
+                    long pauseFlushMs = heavy ? HEAVY_PAUSE_FLUSH_MS : PAUSE_FLUSH_MS;
+                    long maxWallMs = heavy ? 4650L : 2550L;
+
                     PcmFrame frame;
                     try {
                         frame = pcmQueue.poll(60, TimeUnit.MILLISECONDS);
@@ -924,9 +1151,15 @@ public class LiveSubtitleEngine {
                         break;
                     }
                     long now = System.currentTimeMillis();
+                    double dynamicVoiceThresh = Math.max(CHUNK_SPEECH_RMS, Math.min(480.0, noiseFloorEma * 1.95));
                     if (frame != null && frame.pcm != null && frame.pcm.length > 0) {
                         long frameDurMs = Math.max(1L, ((long) frame.pcm.length * 1000L) / BYTES_PER_SEC);
-                        boolean isVoice = frame.rms >= CHUNK_SPEECH_RMS;
+                        boolean isVoice = frame.rms >= dynamicVoiceThresh;
+                        if (!isVoice && frame.rms > 10.0) {
+                            // Slowly track ambient noise / BGM floor so constant music doesn't spam ASR
+                            double alpha = frame.rms < noiseFloorEma ? 0.08 : 0.015;
+                            noiseFloorEma = noiseFloorEma * (1.0 - alpha) + frame.rms * alpha;
+                        }
                         if (isVoice) {
                             if (speechBuf.size() == 0) {
                                 byte[] pre = preRoll.toByteArray();
@@ -954,14 +1187,14 @@ public class LiveSubtitleEngine {
                                 speechEndMediaMs = frame.mediaPosMs + frameDurMs;
                             }
                             lastVoiceAt = now;
-                            if (frame.rms < SOFT_DIP_RMS) {
+                            if (frame.rms < Math.max(SOFT_DIP_RMS, dynamicVoiceThresh * 1.18)) {
                                 if (softDipStartAt == 0L) softDipStartAt = now;
                             } else {
                                 softDipStartAt = 0L;
                             }
                         } else if (speechBuf.size() > 0) {
                             if (softDipStartAt == 0L) softDipStartAt = now;
-                            if (now - lastVoiceAt < PAUSE_FLUSH_MS) {
+                            if (now - lastVoiceAt < pauseFlushMs) {
                                 speechBuf.write(frame.pcm, 0, frame.pcm.length);
                                 speechRmsList.add(frame.rms);
                                 if (frame.mediaPosMs >= 0L) {
@@ -979,27 +1212,30 @@ public class LiveSubtitleEngine {
                     }
 
                     int buffered = speechBuf.size();
-                    boolean enoughAndPaused = buffered >= MIN_SPEECH_BYTES
+                    boolean enoughAndPaused = buffered >= minSpeechBytes
                             && lastVoiceAt > 0L
-                            && (now - lastVoiceAt >= PAUSE_FLUSH_MS);
-                    boolean softBreathSplit = buffered >= SOFT_SPLIT_BYTES
+                            && (now - lastVoiceAt >= pauseFlushMs);
+                    boolean softBreathSplit = buffered >= softSplitBytes
                             && softDipStartAt > 0L
                             && (now - softDipStartAt >= SOFT_DIP_FLUSH_MS);
-                    boolean reachedMax = buffered >= MAX_SPEECH_BYTES
-                            || (speechStartAt > 0L && buffered >= MIN_SPEECH_BYTES && (now - speechStartAt >= 2350L));
+                    boolean reachedMax = buffered >= maxSpeechBytes
+                            || (speechStartAt > 0L && buffered >= minSpeechBytes && (now - speechStartAt >= maxWallMs));
                     boolean staleTail = buffered > 0
-                            && buffered < MIN_SPEECH_BYTES
+                            && buffered < minSpeechBytes
                             && lastVoiceAt > 0L
                             && (now - lastVoiceAt >= 1000L);
 
                     if (enoughAndPaused || softBreathSplit || reachedMax) {
-                        byte[] readyChunk = speechBuf.toByteArray();
-                        long durMs = Math.max(500L, ((long) readyChunk.length * 1000L) / BYTES_PER_SEC);
-                        long chunkStart = speechStartMediaMs;
-                        long chunkEnd = (chunkStart >= 0L)
-                                ? (speechEndMediaMs > chunkStart + 350L ? speechEndMediaMs : (chunkStart + durMs))
-                                : -1L;
-                        float[] curve = buildNormalizedEnergyCurve(speechRmsList, 32);
+                        if (isLikelySpeechChunk(speechRmsList, dynamicVoiceThresh)) {
+                            byte[] readyChunk = speechBuf.toByteArray();
+                            long durMs = Math.max(500L, ((long) readyChunk.length * 1000L) / BYTES_PER_SEC);
+                            long chunkStart = speechStartMediaMs;
+                            long chunkEnd = (chunkStart >= 0L)
+                                    ? (speechEndMediaMs > chunkStart + 350L ? speechEndMediaMs : (chunkStart + durMs))
+                                    : -1L;
+                            float[] curve = buildNormalizedEnergyCurve(speechRmsList, 32);
+                            publishSpeechChunk(new SpeechChunk(readyChunk, chunkStart, chunkEnd, curve));
+                        }
                         speechBuf.reset();
                         speechRmsList.clear();
                         lastVoiceAt = 0L;
@@ -1007,9 +1243,8 @@ public class LiveSubtitleEngine {
                         softDipStartAt = 0L;
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
-                        publishSpeechChunk(new SpeechChunk(readyChunk, chunkStart, chunkEnd, curve));
                     } else if (staleTail) {
-                        // Discard very short noise spikes (<0.72s) so we never burn CPU/API on clicks or sighs
+                        // Discard very short noise spikes so we never burn CPU/API on clicks or sighs
                         speechBuf.reset();
                         speechRmsList.clear();
                         lastVoiceAt = 0L;
@@ -1031,6 +1266,9 @@ public class LiveSubtitleEngine {
         if (chunk == null || chunk.pcm == null || chunk.pcm.length < MIN_SPEECH_BYTES) return;
         if (!lookAheadActive) {
             speechChunkQueue.clear();
+        } else if (ENGINE_SHERPA_LOCAL.equals(activeEngineId) && speechChunkQueue.size() >= 3) {
+            // Keep local queue compact so stale chunks never pile up during heavy FP32 scenes
+            speechChunkQueue.poll();
         }
         if (!speechChunkQueue.offer(chunk)) {
             speechChunkQueue.poll();
@@ -1042,7 +1280,12 @@ public class LiveSubtitleEngine {
         while (enabled && !released && gen == sessionGeneration) {
             try {
                 SpeechChunk got = speechChunkQueue.poll(250L, TimeUnit.MILLISECONDS);
-                if (got != null) return got;
+                if (got == null) continue;
+                long livePos = latestMainPlayPosMs;
+                if (lookAheadActive && livePos >= 0L && got.endMediaMs >= 0L && got.endMediaMs < livePos - 450L) {
+                    continue;
+                }
+                return got;
             } catch (InterruptedException ignored) {
                 return null;
             }
@@ -1139,6 +1382,9 @@ public class LiveSubtitleEngine {
     }
 
     public ActiveSubtitleFrame sampleActiveCue(long mainPlayPosMs) {
+        if (mainPlayPosMs >= 0L) {
+            latestMainPlayPosMs = mainPlayPosMs;
+        }
         if (!enabled || released) {
             return new ActiveSubtitleFrame("", "", 0L, 0L, 0, -1, 0f, 0f, false, false, "", "");
         }
@@ -1757,13 +2003,11 @@ public class LiveSubtitleEngine {
 
     private static final long[] sStaticFreeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
     private static volatile SherpaLocalRecognizer sStaticSherpa = null;
+    private static volatile TinyAsrLocalRecognizer sStaticTinyAsr = null;
     private static final Object sStaticSherpaLock = new Object();
 
     /**
-     * Stateless single-chunk 16kHz Int16 LE PCM transcription & Japanese->Chinese translation.
-     * Used when the Web player extracts CORS-free HLS/MP4 audio segments inside Android WebView,
-     * giving full access to local offline SenseVoice (Sherpa-ONNX), 3-tier free public cloud ASR,
-     * custom backend, and ProxyRouter without any browser CORS restrictions.
+     * Backward-compatible 6-arg overload for single-chunk PCM16 transcription.
      */
     public static JSONObject transcribeSinglePcm16Static(
             Context context,
@@ -1772,6 +2016,35 @@ public class LiveSubtitleEngine {
             String cloudProvider,
             String cloudEndpoint,
             String prevContext
+    ) {
+        return transcribeSinglePcm16Static(
+                context,
+                pcm16Le,
+                enginePref,
+                cloudProvider,
+                cloudEndpoint,
+                prevContext,
+                LOCAL_MODEL_SENSEVOICE,
+                SherpaLocalRecognizer.PRECISION_INT8,
+                TinyAsrLocalRecognizer.DECODE_ACCURATE
+        );
+    }
+
+    /**
+     * Stateless single-chunk 16kHz Int16 LE PCM transcription & Japanese->Chinese translation.
+     * Supports both Sherpa-ONNX SenseVoice (INT8/FP32) and Telegram TinyASR (INT4 + decode mode),
+     * plus 3-tier free public cloud ASR, custom backend, and ProxyRouter without CORS restrictions.
+     */
+    public static JSONObject transcribeSinglePcm16Static(
+            Context context,
+            byte[] pcm16Le,
+            String enginePref,
+            String cloudProvider,
+            String cloudEndpoint,
+            String prevContext,
+            String localModelRaw,
+            String svPrecisionRaw,
+            String tinyDecodeModeRaw
     ) {
         JSONObject out = new JSONObject();
         try {
@@ -1787,10 +2060,46 @@ public class LiveSubtitleEngine {
             String pref = normalizeEnginePreference(enginePref);
             String provider = normalizeCloudProvider(cloudProvider);
             String endpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
+            String targetLocalModel = normalizeLocalModel(localModelRaw);
+            String svPrecision = SherpaLocalRecognizer.normalizePrecision(svPrecisionRaw);
+            String tinyMode = TinyAsrLocalRecognizer.normalizeDecodeMode(tinyDecodeModeRaw);
+
+            boolean tinyReady = context != null
+                    && TinyAsrLocalRecognizer.isLibraryAvailable()
+                    && TinyAsrLocalRecognizer.isModelDownloaded(context);
+            boolean sherpaReady = context != null
+                    && SherpaLocalRecognizer.isLibraryAvailable()
+                    && SherpaLocalRecognizer.isModelDownloaded(context);
+            boolean anyLocalReady = (LOCAL_MODEL_TINYASR.equals(targetLocalModel) && tinyReady) || sherpaReady;
 
             boolean preferLocal = PREF_LOCAL.equals(pref)
-                    || (PREF_AUTO.equals(pref) && context != null && SherpaLocalRecognizer.isModelDownloaded(context));
-            if (preferLocal && context != null && SherpaLocalRecognizer.isModelDownloaded(context)) {
+                    || (PREF_AUTO.equals(pref) && anyLocalReady);
+
+            if (preferLocal && LOCAL_MODEL_TINYASR.equals(targetLocalModel) && tinyReady) {
+                try {
+                    TinyAsrLocalRecognizer tiny;
+                    synchronized (sStaticSherpaLock) {
+                        if (sStaticTinyAsr == null) {
+                            sStaticTinyAsr = new TinyAsrLocalRecognizer();
+                        }
+                        tiny = sStaticTinyAsr;
+                        tiny.initIfReady(context, tinyMode);
+                    }
+                    if (tiny.isInitialized()) {
+                        String rawJa = tiny.transcribe16kPcm16(pcm16Le);
+                        String cleanJa = cleanCloudAsrJapanese(rawJa);
+                        String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
+                        out.put("ja", cleanJa);
+                        out.put("zh", zh);
+                        out.put("engine", "本地 TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(tinyMode));
+                        return out;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through to SenseVoice or cloud if TinyASR fails
+                }
+            }
+
+            if (preferLocal && sherpaReady) {
                 try {
                     SherpaLocalRecognizer rec;
                     synchronized (sStaticSherpaLock) {
@@ -1798,17 +2107,16 @@ public class LiveSubtitleEngine {
                             sStaticSherpa = new SherpaLocalRecognizer();
                         }
                         rec = sStaticSherpa;
-                        if (!rec.isInitialized()) {
-                            rec.initIfReady(context);
-                        }
+                        rec.initIfReady(context, svPrecision);
                     }
                     if (rec.isInitialized()) {
                         String rawJa = rec.transcribe16kPcm16(pcm16Le);
                         String cleanJa = cleanCloudAsrJapanese(rawJa);
                         String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
+                        boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(rec.getInitializedPrecision());
                         out.put("ja", cleanJa);
                         out.put("zh", zh);
-                        out.put("engine", "本地离线 SenseVoice");
+                        out.put("engine", isFp32 ? "本地 SenseVoice FP32" : "本地 SenseVoice INT8");
                         return out;
                     }
                 } catch (Exception ignored) {
@@ -2304,47 +2612,81 @@ public class LiveSubtitleEngine {
             int totalFrames = dup.remaining() / bytesPerFrame;
             if (totalFrames <= 0) return;
 
-            double step = (double) inSampleRate / (double) TARGET_SAMPLE_RATE;
-            if (step <= 0.0) step = 1.0;
-
-            int estimatedOut = Math.max(1, (int) Math.ceil(totalFrames / step) + 2);
-            byte[] outBytes = new byte[estimatedOut * 2];
+            int basePos = dup.position();
+            byte[] outBytes;
             int outByteIdx = 0;
             double sumSq = 0.0;
             int sampleCount = 0;
-            int basePos = dup.position();
 
-            double pos = resamplePos;
-            while (pos < totalFrames) {
-                // Boxcar anti-aliasing low-pass averaging across [pos, pos + step) prevents
-                // 8kHz-24kHz aliasing from folding into Japanese speech consonants during 48k->16k decimation.
-                int startFrame = (int) pos;
-                int endFrame = Math.min(totalFrames, Math.max(startFrame + 1, (int) Math.floor(pos + step)));
-                long acc = 0L;
-                int count = 0;
-                for (int f = startFrame; f < endFrame; f++) {
-                    int offset = basePos + f * bytesPerFrame;
-                    int mixed = 0;
-                    for (int ch = 0; ch < inChannels; ch++) {
-                        mixed += dup.getShort(offset + ch * 2);
+            // Fast integer 3:1 anti-aliased decimation path for standard 48kHz video streams
+            if (inSampleRate == 48000 && (inChannels == 2 || inChannels == 1)) {
+                int outSamples = totalFrames / 3;
+                if (outSamples <= 0) return;
+                outBytes = new byte[outSamples * 2];
+                if (inChannels == 2) {
+                    for (int s = 0; s < outSamples; s++) {
+                        int off = basePos + (s * 12);
+                        int sum = dup.getShort(off) + dup.getShort(off + 2)
+                                + dup.getShort(off + 4) + dup.getShort(off + 6)
+                                + dup.getShort(off + 8) + dup.getShort(off + 10);
+                        int mono = sum / 6;
+                        if (mono > 32767) mono = 32767;
+                        else if (mono < -32768) mono = -32768;
+                        outBytes[outByteIdx++] = (byte) (mono & 0xFF);
+                        outBytes[outByteIdx++] = (byte) ((mono >> 8) & 0xFF);
+                        sumSq += (double) mono * (double) mono;
+                        sampleCount++;
                     }
-                    acc += (mixed / inChannels);
-                    count++;
+                } else {
+                    for (int s = 0; s < outSamples; s++) {
+                        int off = basePos + (s * 6);
+                        int mono = (dup.getShort(off) + dup.getShort(off + 2) + dup.getShort(off + 4)) / 3;
+                        if (mono > 32767) mono = 32767;
+                        else if (mono < -32768) mono = -32768;
+                        outBytes[outByteIdx++] = (byte) (mono & 0xFF);
+                        outBytes[outByteIdx++] = (byte) ((mono >> 8) & 0xFF);
+                        sumSq += (double) mono * (double) mono;
+                        sampleCount++;
+                    }
                 }
-                int mono = count > 0 ? (int) (acc / count) : 0;
-                if (mono > 32767) mono = 32767;
-                else if (mono < -32768) mono = -32768;
+                resamplePos = 0.0;
+            } else {
+                double step = (double) inSampleRate / (double) TARGET_SAMPLE_RATE;
+                if (step <= 0.0) step = 1.0;
 
-                if (outByteIdx + 1 < outBytes.length) {
-                    outBytes[outByteIdx++] = (byte) (mono & 0xFF);
-                    outBytes[outByteIdx++] = (byte) ((mono >> 8) & 0xFF);
+                int estimatedOut = Math.max(1, (int) Math.ceil(totalFrames / step) + 2);
+                outBytes = new byte[estimatedOut * 2];
+
+                double pos = resamplePos;
+                while (pos < totalFrames) {
+                    int startFrame = (int) pos;
+                    int endFrame = Math.min(totalFrames, Math.max(startFrame + 1, (int) Math.floor(pos + step)));
+                    long acc = 0L;
+                    int count = 0;
+                    for (int f = startFrame; f < endFrame; f++) {
+                        int offset = basePos + f * bytesPerFrame;
+                        int mixed = 0;
+                        for (int ch = 0; ch < inChannels; ch++) {
+                            mixed += dup.getShort(offset + ch * 2);
+                        }
+                        acc += (mixed / inChannels);
+                        count++;
+                    }
+                    int mono = count > 0 ? (int) (acc / count) : 0;
+                    if (mono > 32767) mono = 32767;
+                    else if (mono < -32768) mono = -32768;
+
+                    if (outByteIdx + 1 < outBytes.length) {
+                        outBytes[outByteIdx++] = (byte) (mono & 0xFF);
+                        outBytes[outByteIdx++] = (byte) ((mono >> 8) & 0xFF);
+                    }
+                    sumSq += (double) mono * (double) mono;
+                    sampleCount++;
+                    pos += step;
                 }
-                sumSq += (double) mono * (double) mono;
-                sampleCount++;
-                pos += step;
+                resamplePos = pos - totalFrames;
+                if (resamplePos < 0.0) resamplePos = 0.0;
             }
-            resamplePos = pos - totalFrames;
-            if (resamplePos < 0.0) resamplePos = 0.0;
 
             if (outByteIdx <= 0 || sampleCount <= 0) return;
 

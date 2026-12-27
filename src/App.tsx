@@ -16,7 +16,9 @@ import { AndroidImportGuide } from './components/AndroidImportGuide';
 import { UpdatePromptModal } from './components/UpdatePromptModal';
 import { BackupRestoreModal } from './components/BackupRestoreModal';
 import { ProxySettingsModal } from './components/ProxySettingsModal';
+import { CrashLogModal } from './components/CrashLogModal';
 import { HistoryBottomSheet } from './components/HistoryBottomSheet';
+import { getMergedCrashLogs } from './lib/crashLogger';
 import { VideoTitleInfoCard } from './components/VideoTitleInfoCard';
 import { SmartPosterImage } from './components/SmartPosterImage';
 import {
@@ -355,6 +357,9 @@ export default function App() {
   } | null>(null);
   const [historyDrawerOpen, setHistoryDrawerOpen] = useState(false);
   const [historyDrawerOpenRev, setHistoryDrawerOpenRev] = useState(0);
+  const [crashLogOpen, setCrashLogOpen] = useState(false);
+  const [crashLogCount, setCrashLogCount] = useState(0);
+  const [crashUnreadCount, setCrashUnreadCount] = useState(0);
   const [topBarBottom, setTopBarBottom] = useState<number>(() => getTopBarBottomOffset());
   const [companionTopPx, setCompanionTopPx] = useState<number>(() => getTopBarBottomOffset() + 260);
   const historySlotRef = useRef<{ id: string; el: HTMLDivElement | null }>({ id: '', el: null });
@@ -382,6 +387,30 @@ export default function App() {
       ro?.disconnect();
     };
   }, [measureTopBarBottom, activeTab]);
+
+  // Sync persisted native + Web crash log badge on startup and whenever a new error is logged
+  useEffect(() => {
+    let cancelled = false;
+    const syncLogs = async (notifyIfNativeUnread: boolean) => {
+      const res = await getMergedCrashLogs();
+      if (cancelled) return;
+      setCrashLogCount(res.logs.length);
+      setCrashUnreadCount(res.unreadCount);
+      if (notifyIfNativeUnread && res.nativeUnreadCount > 0) {
+        showNotice(`检测到上次运行有 ${res.nativeUnreadCount} 条崩溃记录，可点击底部「崩溃日志」查看并复制报错代码`);
+      }
+    };
+    void syncLogs(true);
+    const onUpdated = () => {
+      void syncLogs(false);
+    };
+    window.addEventListener('sf-crash-log-updated', onUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sf-crash-log-updated', onUpdated);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const lastCompanionTopRef = useRef<number>(getTopBarBottomOffset() + 260);
   const detachTitlePullRef = useRef<(() => void) | null>(null);
@@ -3145,10 +3174,38 @@ export default function App() {
           }}
         />
       </HistoryBottomSheet>
+      <CrashLogModal
+        open={crashLogOpen}
+        onClose={() => setCrashLogOpen(false)}
+        onLogsChanged={(count, unread) => {
+          setCrashLogCount(count);
+          setCrashUnreadCount(unread);
+        }}
+      />
+
       <footer className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>云流源工坊 · 面向 CloudStream v3 的自动化视频源提取与仓库生成工具</span>
           <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setCrashLogOpen(true)}
+              data-testid="footer-crash-log-btn"
+              className="inline-flex items-center gap-1.5 hover:text-slate-800 transition-colors"
+            >
+              <span>崩溃日志</span>
+              {crashLogCount > 0 && (
+                <span
+                  className={`inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-mono leading-none tabular-nums ${
+                    crashUnreadCount > 0
+                      ? 'bg-rose-600 text-white'
+                      : 'bg-slate-200 text-slate-700'
+                  }`}
+                >
+                  {crashLogCount}
+                </span>
+              )}
+            </button>
             <a
               href="/api/app-icon?download=1"
               download="cloudstream-forge-icon.png"

@@ -5,15 +5,19 @@ import {
   buildNormalizedEnergyCurve,
   bytesToBase64,
   cleanCloudSubtitleJapanese,
+  computeAdaptiveSubtitleChunkLimits,
   computeFloatRms,
   computeJapaneseKaraokeState,
   computeOptimalSyncLeadMs,
   downsampleFloat32ToInt16,
   encodePcm16ToWavBytes,
   extractAudioTrackFromMpegTs,
+  isLikelySpeechRmsFrames,
+  loadSubtitlePrefs,
   normalizeSubtitleLine,
   pickActiveSubtitleCue,
   resolveAutoSubtitlePlan,
+  saveSubtitlePrefs,
   stripSubtitlePunctuation,
 } from './liveSubtitle.ts';
 
@@ -278,5 +282,118 @@ describe('liveSubtitle utilities', () => {
 
     // Invalid/non-TS input returns null cleanly
     assert.equal(extractAudioTrackFromMpegTs(new Uint8Array([1, 2, 3, 4])), null);
+  });
+
+  it('persists and migrates localModel, senseVoicePrecision, and tinyAsrDecodeMode safely', () => {
+    const store = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      },
+    };
+    try {
+      // Fresh install defaults keep original SenseVoice + INT8 and TinyASR accurate decode
+      const defaults = loadSubtitlePrefs();
+      assert.equal(defaults.localModel, 'sensevoice');
+      assert.equal(defaults.senseVoicePrecision, 'int8');
+      assert.equal(defaults.tinyAsrDecodeMode, 'accurate');
+
+      // Legacy saved prefs missing the new fields migrate cleanly
+      store.set(
+        'sf_live_subtitle_prefs_v1',
+        JSON.stringify({
+          mode: 'zh',
+          fontSize: 'lg',
+          enginePref: 'local',
+          cloudProvider: 'free_cloud',
+          syncEnabled: false,
+          karaokeEnabled: true,
+        })
+      );
+      const migrated = loadSubtitlePrefs();
+      assert.equal(migrated.mode, 'zh');
+      assert.equal(migrated.enginePref, 'local');
+      assert.equal(migrated.localModel, 'sensevoice');
+      assert.equal(migrated.senseVoicePrecision, 'int8');
+      assert.equal(migrated.tinyAsrDecodeMode, 'accurate');
+
+      // Explicit save & reload preserves TinyASR + FP32 + balanced decode mode
+      saveSubtitlePrefs({
+        ...migrated,
+        localModel: 'tinyasr',
+        senseVoicePrecision: 'fp32',
+        tinyAsrDecodeMode: 'balanced',
+      });
+      const reloaded = loadSubtitlePrefs();
+      assert.equal(reloaded.localModel, 'tinyasr');
+      assert.equal(reloaded.senseVoicePrecision, 'fp32');
+      assert.equal(reloaded.tinyAsrDecodeMode, 'balanced');
+
+      // Invalid values fall back safely (never allow fake fp32 on TinyASR etc.)
+      store.set(
+        'sf_live_subtitle_prefs_v1',
+        JSON.stringify({
+          localModel: 'whisper_fake',
+          senseVoicePrecision: 'bf16',
+          tinyAsrDecodeMode: 'fp32',
+        })
+      );
+      const sanitized = loadSubtitlePrefs();
+      assert.equal(sanitized.localModel, 'sensevoice');
+      assert.equal(sanitized.senseVoicePrecision, 'int8');
+      assert.equal(sanitized.tinyAsrDecodeMode, 'accurate');
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+
+  it('scales chunk limits for FP32/high-latency scenes and filters non-speech hum before ASR', () => {
+    const fast = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: false,
+      isLocalNative: true,
+      measuredLatencyMs: 320,
+    });
+    const heavyFp32 = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: true,
+      isLocalNative: true,
+      measuredLatencyMs: 320,
+    });
+    const heavySlowInt8 = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: false,
+      isLocalNative: true,
+      measuredLatencyMs: 1450,
+    });
+
+    assert.ok(heavyFp32.maxSpeechSamples > fast.maxSpeechSamples * 1.6);
+    assert.ok(heavyFp32.minSpeechSamples > fast.minSpeechSamples);
+    assert.equal(heavySlowInt8.maxSpeechSamples, heavyFp32.maxSpeechSamples);
+
+    // Silence & sparse click rejected
+    assert.equal(isLikelySpeechRmsFrames([0.001, 0.001, 0.002, 0.001, 0.001], 0.008), false);
+    assert.equal(isLikelySpeechRmsFrames([0.001, 0.001, 0.001, 0.001, 0.02, 0.001, 0.001, 0.001], 0.008), false);
+    // Flat continuous drone/BGM hum rejected
+    assert.equal(isLikelySpeechRmsFrames(new Array(20).fill(0.03), 0.008), false);
+    // Natural syllabic speech accepted
+    assert.equal(
+      isLikelySpeechRmsFrames(
+        [0.003, 0.018, 0.042, 0.011, 0.004, 0.035, 0.055, 0.019, 0.005, 0.028, 0.044, 0.009],
+        0.008
+      ),
+      true
+    );
   });
 });

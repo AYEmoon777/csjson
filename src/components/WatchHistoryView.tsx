@@ -1204,7 +1204,7 @@ export function WatchHistoryView({
             return (
               <article
                 key={item.id}
-                className={`group bg-white border rounded-xl overflow-hidden transition-shadow flex flex-col ${
+                className={`group bg-white border rounded-xl overflow-hidden transition-shadow flex flex-col [contain:layout_paint_style] ${
                   isExpanded
                     ? 'border-blue-400 ring-2 ring-blue-500/20 shadow-md'
                     : isNowPlaying
@@ -1250,6 +1250,8 @@ export function WatchHistoryView({
                       src={ambientPoster}
                       alt=""
                       aria-hidden="true"
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() => {
                         setFailedBgById((prev) =>
@@ -1258,10 +1260,10 @@ export function WatchHistoryView({
                             : { ...prev, [item.id]: ambientPoster }
                         );
                       }}
-                      className="pointer-events-none absolute inset-0 w-full h-full object-cover scale-110 blur-xl opacity-40"
+                      className="pointer-events-none absolute inset-0 w-full h-full object-cover opacity-20"
                     />
                   )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-black/15 pointer-events-none" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-slate-950/35 to-black/25 pointer-events-none" />
 
                   <div className="relative z-[1] w-full h-full">
                     <HistoryLazyPoster
@@ -1294,12 +1296,12 @@ export function WatchHistoryView({
                       </span>
                     )}
                     {item.episodeLabel && (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-600/90 backdrop-blur-xs font-mono text-[10px] font-semibold text-white leading-none shadow-xs">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-600/95 font-mono text-[10px] font-semibold text-white leading-none shadow-xs">
                         {formatEpisodeBadgeLabel(item.episodeLabel)}
                       </span>
                     )}
                     {globalProxyEnabled && item.useProxy !== false && (
-                      <span className="px-1.5 py-0.5 rounded bg-violet-600/85 backdrop-blur-xs text-[10px] font-semibold text-white leading-none">
+                      <span className="px-1.5 py-0.5 rounded bg-violet-600/92 text-[10px] font-semibold text-white leading-none">
                         代理
                       </span>
                     )}
@@ -1324,10 +1326,10 @@ export function WatchHistoryView({
                   {/* Micro watched-time badge tucked cleanly above bottom-right edge */}
                   <div className="pointer-events-none absolute bottom-2 right-2 z-[2] flex items-center gap-1">
                     <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums leading-none backdrop-blur-xs ${
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums leading-none ${
                         item.completed
-                          ? 'bg-emerald-600/90 text-white font-semibold'
-                          : 'bg-black/70 text-white/95'
+                          ? 'bg-emerald-600/95 text-white font-semibold'
+                          : 'bg-black/78 text-white/95'
                       }`}
                     >
                       {progressLabel}
@@ -1336,11 +1338,11 @@ export function WatchHistoryView({
 
                   {/* Double-tap play ripple feedback */}
                   {showPulse && (
-                    <div className="pointer-events-none absolute inset-0 z-[3] flex flex-col items-center justify-center gap-1.5 bg-black/45">
+                    <div className="pointer-events-none absolute inset-0 z-[3] flex flex-col items-center justify-center gap-1.5 bg-black/50">
                       <span className="w-12 h-12 rounded-full bg-blue-600/95 text-white shadow-lg flex items-center justify-center">
                         <Play className="w-5 h-5 fill-current ml-0.5" />
                       </span>
-                      <span className="px-2 py-0.5 rounded-full bg-black/75 text-[11px] font-medium text-white tabular-nums">
+                      <span className="px-2 py-0.5 rounded-full bg-black/80 text-[11px] font-medium text-white tabular-nums">
                         {item.completed
                           ? '从头重播'
                           : item.currentTimeSeconds > 2
@@ -1353,7 +1355,7 @@ export function WatchHistoryView({
                   {/* Single-tap non-intrusive double-tap guide */}
                   {showHint && (
                     <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 z-[3] flex justify-center">
-                      <span className="px-2.5 py-1 rounded-full bg-black/75 text-[11px] font-medium text-white backdrop-blur-xs">
+                      <span className="px-2.5 py-1 rounded-full bg-black/82 text-[11px] font-medium text-white">
                         双击封面继续观看
                       </span>
                     </div>
@@ -1361,7 +1363,7 @@ export function WatchHistoryView({
 
                   {/* Live auto-verify / silent background sniff status overlay */}
                   {isBusy && resumeStatus && (
-                    <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-2 px-3 bg-slate-950/75 backdrop-blur-[2px] text-center">
+                    <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-2 px-3 bg-slate-950/88 text-center">
                       <Loader2 className="w-6 h-6 text-blue-400 animate-spin" />
                       <span className="text-xs font-medium text-white leading-snug">
                         {resumeStatus.message}

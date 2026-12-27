@@ -9,6 +9,9 @@ export type SubtitleFontSize = 'sm' | 'md' | 'lg';
 export type SubtitleEnginePref = 'auto' | 'local' | 'cloud';
 export type SubtitleCloudProvider = 'free_cloud' | 'custom_backend';
 export type SubtitleActiveEngine = 'system_local' | 'sherpa_local' | 'cloud' | 'none';
+export type SubtitleLocalModel = 'sensevoice' | 'tinyasr';
+export type SenseVoicePrecision = 'int8' | 'fp32';
+export type TinyAsrDecodeMode = 'fast' | 'balanced' | 'accurate';
 
 export interface SubtitleEntry {
   id: string;
@@ -24,6 +27,9 @@ export interface SubtitlePrefs {
   cloudProvider: SubtitleCloudProvider;
   syncEnabled: boolean;
   karaokeEnabled: boolean;
+  localModel: SubtitleLocalModel;
+  senseVoicePrecision: SenseVoicePrecision;
+  tinyAsrDecodeMode: TinyAsrDecodeMode;
 }
 
 export interface SubtitleSyncCue {
@@ -61,6 +67,9 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     cloudProvider: 'free_cloud',
     syncEnabled: true,
     karaokeEnabled: true,
+    localModel: 'sensevoice',
+    senseVoicePrecision: 'int8',
+    tinyAsrDecodeMode: 'accurate',
   };
   try {
     const raw = window.localStorage.getItem(SUBTITLE_PREFS_KEY);
@@ -84,7 +93,25 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
         : 'free_cloud';
     const syncEnabled = typeof parsed.syncEnabled === 'boolean' ? parsed.syncEnabled : true;
     const karaokeEnabled = typeof parsed.karaokeEnabled === 'boolean' ? parsed.karaokeEnabled : true;
-    return { mode, fontSize, enginePref, cloudProvider, syncEnabled, karaokeEnabled };
+    const localModel: SubtitleLocalModel =
+      parsed.localModel === 'tinyasr' ? 'tinyasr' : 'sensevoice';
+    const senseVoicePrecision: SenseVoicePrecision =
+      parsed.senseVoicePrecision === 'fp32' ? 'fp32' : 'int8';
+    const tinyAsrDecodeMode: TinyAsrDecodeMode =
+      parsed.tinyAsrDecodeMode === 'fast' || parsed.tinyAsrDecodeMode === 'balanced'
+        ? parsed.tinyAsrDecodeMode
+        : 'accurate';
+    return {
+      mode,
+      fontSize,
+      enginePref,
+      cloudProvider,
+      syncEnabled,
+      karaokeEnabled,
+      localModel,
+      senseVoicePrecision,
+      tinyAsrDecodeMode,
+    };
   } catch {
     return defaults;
   }
@@ -657,6 +684,9 @@ export interface WebSubtitleTapOptions {
   cloudProvider?: SubtitleCloudProvider;
   hasCustomBackend?: boolean;
   isNativeApp?: boolean;
+  localModel?: SubtitleLocalModel;
+  senseVoicePrecision?: SenseVoicePrecision;
+  tinyAsrDecodeMode?: TinyAsrDecodeMode;
   /** Optional same-origin proxy URL for non-HLS cross-origin MP4 shadow capture on Web */
   proxyMediaUrl?: string;
   /** Optional media loader to attach HLS/MP4 stream onto the hidden silent look-ahead <video> */
@@ -955,6 +985,12 @@ export function startWebVideoSubtitleTap(
   const cloudProvider = opts.cloudProvider || 'free_cloud';
   const hasCustomBackend = opts.hasCustomBackend !== false;
   const isNativeApp = Boolean(opts.isNativeApp);
+  const localModel: SubtitleLocalModel = opts.localModel === 'tinyasr' ? 'tinyasr' : 'sensevoice';
+  const senseVoicePrecision: SenseVoicePrecision = opts.senseVoicePrecision === 'fp32' ? 'fp32' : 'int8';
+  const tinyAsrDecodeMode: TinyAsrDecodeMode =
+    opts.tinyAsrDecodeMode === 'fast' || opts.tinyAsrDecodeMode === 'balanced'
+      ? opts.tinyAsrDecodeMode
+      : 'accurate';
 
   let stopped = false;
   let processor: ScriptProcessorNode | null = null;
@@ -1005,12 +1041,19 @@ export function startWebVideoSubtitleTap(
   const TARGET_RATE = 16000;
   const VAD_THRESHOLD = 0.008;
   const SOFT_DIP_THRESHOLD = VAD_THRESHOLD * 1.35;
-  const MIN_SPEECH_SAMPLES = Math.round(TARGET_RATE * 0.72);
-  const SOFT_SPLIT_SAMPLES = Math.round(TARGET_RATE * 1.25);
-  const MAX_SPEECH_SAMPLES = Math.round(TARGET_RATE * 2.1);
-  const PAUSE_FLUSH_MS = 300;
+  const isLocalNativeRoute =
+    isNativeSubtitleTranscribeAvailable() &&
+    (enginePref === 'local' || enginePref === 'auto') &&
+    (localModel === 'sensevoice' || localModel === 'tinyasr');
+  const getActiveLimits = () =>
+    computeAdaptiveSubtitleChunkLimits({
+      sampleRate: TARGET_RATE,
+      isFp32: senseVoicePrecision === 'fp32' && localModel === 'sensevoice',
+      isLocalNative: isLocalNativeRoute,
+      measuredLatencyMs,
+    });
   const SOFT_DIP_FLUSH_MS = 110;
-  const MAX_CONCURRENT_REQUESTS = 2;
+  const MAX_CONCURRENT_REQUESTS = isLocalNativeRoute ? 1 : 2;
 
   const emitSyncState = () => {
     callbacks.onSyncState?.({
@@ -1081,6 +1124,9 @@ export function startWebVideoSubtitleTap(
         cloudProvider,
         cloudEndpoint: hasCustomBackend ? endpointUrl : '',
         prevContext: prevCtx,
+        localModel,
+        senseVoicePrecision,
+        tinyAsrDecodeMode,
       });
       if (nativeRes) {
         return nativeRes;
@@ -1213,15 +1259,16 @@ export function startWebVideoSubtitleTap(
   const drainPendingUtterances = () => {
     if (stopped || inFlightCount >= MAX_CONCURRENT_REQUESTS) return;
     const playMs = Math.round((Number.isFinite(video.currentTime) ? video.currentTime : 0) * 1000);
-    // Drop utterances that have already passed playhead by > 2.2s so subtitles catch up fast after seek
+    // Drop utterances already past playhead (tighter cutoff when latency is high so subtitles never snowball behind)
+    const staleLagMs = measuredLatencyMs > 1200 ? 750 : 1800;
     pendingUtterances = pendingUtterances
-      .filter((u) => u.gen === seekGeneration && u.endMs >= playMs - 2200)
+      .filter((u) => u.gen === seekGeneration && u.endMs >= playMs - staleLagMs)
       .sort((a, b) => a.startMs - b.startMs);
 
     while (!stopped && inFlightCount < MAX_CONCURRENT_REQUESTS && pendingUtterances.length > 0) {
-      // Only transcribe utterances within 28s ahead of playhead so we never burn quota on far-buffered segments
+      // Only transcribe utterances within 24s ahead of playhead so we never burn CPU/quota on far-buffered segments
       const next = pendingUtterances[0];
-      if (next.startMs > playMs + 28000) break;
+      if (next.startMs > playMs + 24000) break;
       pendingUtterances.shift();
 
       inFlightCount++;
@@ -1495,8 +1542,9 @@ export function startWebVideoSubtitleTap(
           softDipStartWall = 0;
         }
       } else if (speechSamples > 0) {
+        const curLimits = getActiveLimits();
         if (softDipStartWall === 0) softDipStartWall = now;
-        if (now - lastVoiceAtWall < PAUSE_FLUSH_MS) {
+        if (now - lastVoiceAtWall < curLimits.pauseFlushMs) {
           speechRmsFrames.push(rms);
           const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
           speechChunks.push(pcm16);
@@ -1504,14 +1552,20 @@ export function startWebVideoSubtitleTap(
         }
       }
 
+      const limits = getActiveLimits();
       const enoughSpeechAndPaused =
-        speechSamples >= MIN_SPEECH_SAMPLES && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= PAUSE_FLUSH_MS;
+        speechSamples >= limits.minSpeechSamples && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= limits.pauseFlushMs;
       const softBreathSplit =
-        speechSamples >= SOFT_SPLIT_SAMPLES && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
+        speechSamples >= limits.softSplitSamples && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
       const reachedMaxChunk =
-        speechSamples >= MAX_SPEECH_SAMPLES || (speechStartedAtWall > 0 && speechSamples >= MIN_SPEECH_SAMPLES && now - speechStartedAtWall >= 2250);
+        speechSamples >= limits.maxSpeechSamples ||
+        (speechStartedAtWall > 0 && speechSamples >= limits.minSpeechSamples && now - speechStartedAtWall >= limits.maxWallMs);
 
       if ((enoughSpeechAndPaused || softBreathSplit || reachedMaxChunk) && inFlightCount < MAX_CONCURRENT_REQUESTS) {
+        if (!isLikelySpeechRmsFrames(speechRmsFrames, VAD_THRESHOLD)) {
+          clearBuffers();
+          return;
+        }
         const sMs = speechStartMediaMs;
         const eMs = Math.max(sMs + 650, speechEndMediaMs);
         const rmsCopy = speechRmsFrames.slice();
@@ -1621,6 +1675,7 @@ export function startWebVideoSubtitleTap(
           const frameStartMs = segStartMs + Math.round((offset * 1000) / rate);
           const frameEndMs = Math.round(frameStartMs + frameDurMs);
 
+          const segLimits = getActiveLimits();
           if (rms >= VAD_THRESHOLD) {
             if (localSamples === 0) {
               localStartMs = frameStartMs;
@@ -1640,7 +1695,7 @@ export function startWebVideoSubtitleTap(
           } else if (localSamples > 0) {
             silentTailMs += frameDurMs;
             softDipMs += frameDurMs;
-            if (silentTailMs < PAUSE_FLUSH_MS) {
+            if (silentTailMs < segLimits.pauseFlushMs) {
               localRms.push(rms);
               const pcm16 = downsampleFloat32ToInt16(slice, rate, TARGET_RATE);
               localChunks.push(pcm16);
@@ -1648,15 +1703,25 @@ export function startWebVideoSubtitleTap(
             }
           }
 
-          const pausedDone = localSamples >= MIN_SPEECH_SAMPLES && silentTailMs >= PAUSE_FLUSH_MS;
-          const softSplit = localSamples >= SOFT_SPLIT_SAMPLES && softDipMs >= SOFT_DIP_FLUSH_MS;
-          const maxCap = localSamples >= MAX_SPEECH_SAMPLES;
+          const pausedDone = localSamples >= segLimits.minSpeechSamples && silentTailMs >= segLimits.pauseFlushMs;
+          const softSplit = localSamples >= segLimits.softSplitSamples && softDipMs >= SOFT_DIP_FLUSH_MS;
+          const maxCap = localSamples >= segLimits.maxSpeechSamples;
           if (pausedDone || softSplit || maxCap) {
-            emitLocalUtterance();
+            if (isLikelySpeechRmsFrames(localRms, VAD_THRESHOLD)) {
+              emitLocalUtterance();
+            } else {
+              localChunks = [];
+              localRms = [];
+              localSamples = 0;
+              silentTailMs = 0;
+              softDipMs = 0;
+            }
           }
         }
-        // Flush trailing utterance at segment boundary if meaningful
-        emitLocalUtterance();
+        // Flush trailing utterance at segment boundary if meaningful and speech-like
+        if (isLikelySpeechRmsFrames(localRms, VAD_THRESHOLD)) {
+          emitLocalUtterance();
+        }
 
         drainPendingUtterances();
       })
@@ -1912,4 +1977,72 @@ export function startWebVideoSubtitleTap(
       }
     },
   };
+}
+
+export interface AdaptiveSubtitleChunkLimits {
+  minSpeechSamples: number;
+  softSplitSamples: number;
+  maxSpeechSamples: number;
+  pauseFlushMs: number;
+  maxWallMs: number;
+}
+
+/**
+ * Computes adaptive VAD chunk sizing so lightweight INT8/cloud stays ultra-responsive
+ * while heavy FP32 (894MB) or high-latency runs merge longer clauses (2x-3x fewer weight sweeps
+ * and richer acoustic context for higher SenseVoice accuracy).
+ */
+export function computeAdaptiveSubtitleChunkLimits(input: {
+  sampleRate: number;
+  isFp32: boolean;
+  isLocalNative: boolean;
+  measuredLatencyMs: number;
+}): AdaptiveSubtitleChunkLimits {
+  const rate = Math.max(8000, Math.round(input.sampleRate));
+  const heavy = input.isFp32 || (input.isLocalNative && input.measuredLatencyMs > 1100);
+  if (heavy) {
+    return {
+      minSpeechSamples: Math.round(rate * 1.25),
+      softSplitSamples: Math.round(rate * 2.45),
+      maxSpeechSamples: Math.round(rate * 4.2),
+      pauseFlushMs: 360,
+      maxWallMs: 4450,
+    };
+  }
+  return {
+    minSpeechSamples: Math.round(rate * 0.78),
+    softSplitSamples: Math.round(rate * 1.32),
+    maxSpeechSamples: Math.round(rate * 2.3),
+    pauseFlushMs: 300,
+    maxWallMs: 2450,
+  };
+}
+
+/**
+ * Fast acoustic pre-gate that skips silence, sparse clicks, and steady-state BGM/hum
+ * before invoking expensive neural ASR inference.
+ */
+export function isLikelySpeechRmsFrames(rmsFrames: number[], baseThreshold: number): boolean {
+  if (!Array.isArray(rmsFrames) || rmsFrames.length < 4) return false;
+  const n = rmsFrames.length;
+  const gate = Math.max(0.004, baseThreshold * 0.92);
+  let active = 0;
+  let sum = 0;
+  let sumSq = 0;
+  let maxVal = 0;
+  for (let i = 0; i < n; i++) {
+    const v = Math.max(0, Number.isFinite(rmsFrames[i]) ? rmsFrames[i] : 0);
+    sum += v;
+    sumSq += v * v;
+    if (v > maxVal) maxVal = v;
+    if (v >= gate) active++;
+  }
+  const mean = sum / n;
+  if (mean < gate * 0.45 && maxVal < gate * 1.45) return false;
+  if (active * 4 < n) return false;
+  const variance = Math.max(0, sumSq / n - mean * mean);
+  const cv = Math.sqrt(variance) / Math.max(1e-6, mean);
+  // Reject flat continuous drone / constant background hum
+  if (mean > baseThreshold * 1.15 && cv < 0.08 && n >= 16) return false;
+  return true;
 }

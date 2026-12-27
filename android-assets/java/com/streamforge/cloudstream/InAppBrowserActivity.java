@@ -165,6 +165,7 @@ public class InAppBrowserActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CrashLogManager.install(this);
 
         String extraUrl = getIntent().getStringExtra(EXTRA_URL);
         if (extraUrl != null && !extraUrl.trim().isEmpty()) {

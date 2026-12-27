@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { hasDrawerCrossedRegionCenter } from '../lib/pipGeometry';
 
@@ -100,8 +101,14 @@ export function HistoryBottomSheet({
 
       const sheet = sheetRef.current;
       if (sheet) {
-        sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0) scale(${scale.toFixed(4)})`;
-        sheet.style.opacity = sheetOpacity.toFixed(3);
+        if (clampedY < 0.25 && Math.abs(scale - 1) < 0.002 && sheetOpacity >= 0.999) {
+          // Release resting transform layer so nested portals never z-fight on Android WebView
+          sheet.style.transform = 'none';
+          sheet.style.opacity = '1';
+        } else {
+          sheet.style.transform = `translate3d(0, ${clampedY.toFixed(1)}px, 0)`;
+          sheet.style.opacity = sheetOpacity.toFixed(3);
+        }
       }
       const backdrop = backdropRef.current;
       if (backdrop) {
@@ -220,10 +227,11 @@ export function HistoryBottomSheet({
     setIsEntered(false);
 
     let childTimer: number | null = null;
+    let safetyTimer: number | null = null;
     const raf = window.requestAnimationFrame(() => {
       setIsEntered(true);
       animateSheetTo(0, {
-        durationMs: 420,
+        durationMs: 320,
         targetOpacity: 1,
         targetScale: 1,
         targetBackdropOpacity: 1,
@@ -233,13 +241,26 @@ export function HistoryBottomSheet({
         childTimer = window.setTimeout(() => {
           childrenReadyRef.current = true;
           setChildrenReady(true);
-        }, 40);
+        }, 20);
       }
     });
+    // Guarantee sheet can never remain stuck invisible if rAF is throttled on Android WebView
+    safetyTimer = window.setTimeout(() => {
+      stopAnim();
+      setIsEntered(true);
+      applySheetVisual(0, 1, 1, 1);
+      if (sheetRef.current) sheetRef.current.style.willChange = 'auto';
+      if (backdropRef.current) backdropRef.current.style.willChange = 'auto';
+      if (!childrenReadyRef.current) {
+        childrenReadyRef.current = true;
+        setChildrenReady(true);
+      }
+    }, 480);
 
     return () => {
       window.cancelAnimationFrame(raf);
       if (childTimer !== null) window.clearTimeout(childTimer);
+      if (safetyTimer !== null) window.clearTimeout(safetyTimer);
     };
   }, [open, hasEverOpened, isRendered, stopAnim, getNearTopStartY, applySheetVisual, animateSheetTo]);
 
@@ -271,6 +292,9 @@ export function HistoryBottomSheet({
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (document.querySelector('[data-testid="yt-video-detail-drawer-root"]')) {
+          return;
+        }
         e.preventDefault();
         onCloseRef.current();
       }
@@ -440,9 +464,9 @@ export function HistoryBottomSheet({
     };
   }, [stopAnim]);
 
-  if (!hasEverOpened) return null;
+  if (!hasEverOpened || typeof document === 'undefined') return null;
 
-  return (
+  return createPortal(
     <div
       role="dialog"
       aria-modal={open ? 'true' : undefined}
@@ -450,7 +474,7 @@ export function HistoryBottomSheet({
       aria-label={title}
       data-testid="history-bottom-sheet"
       data-state={open && isEntered ? 'open' : 'closed'}
-      className={`fixed inset-0 z-50 flex items-end justify-center ${
+      className={`fixed inset-0 z-[55] isolate flex items-end justify-center ${
         isRendered ? 'pointer-events-auto visible' : 'pointer-events-none invisible'
       }`}
     >
@@ -458,7 +482,7 @@ export function HistoryBottomSheet({
       <div
         ref={backdropRef}
         onClick={onClose}
-        className="absolute inset-0 bg-slate-950/42"
+        className="absolute inset-0 bg-slate-950/45"
         style={{ opacity: 0 }}
       />
 
@@ -468,7 +492,7 @@ export function HistoryBottomSheet({
         onPointerDown={handleSheetPointerDown}
         style={{
           opacity: 0,
-          transform: 'translate3d(0, 96px, 0) scale(0.986)',
+          transform: 'translate3d(0, 72px, 0)',
           transformOrigin: 'top center',
         }}
         className="relative z-10 w-full max-w-5xl max-h-[87dvh] bg-slate-50 rounded-t-[20px] shadow-[0_-12px_40px_rgba(15,23,42,0.18)] border-t border-x border-slate-200/80 ring-1 ring-slate-900/5 flex flex-col overflow-hidden"
@@ -507,6 +531,7 @@ export function HistoryBottomSheet({
         {/* Scrollable watch history content */}
         <div
           ref={scrollAreaRef}
+          data-history-scroll-area="true"
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-5 pt-3 pb-[max(2rem,env(safe-area-inset-bottom))]"
         >
           {childrenReady ? (
@@ -518,6 +543,7 @@ export function HistoryBottomSheet({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

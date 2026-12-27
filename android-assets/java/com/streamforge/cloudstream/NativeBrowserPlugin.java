@@ -78,6 +78,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
@@ -144,6 +149,7 @@ public class NativeBrowserPlugin extends Plugin {
     @Override
     public void load() {
         super.load();
+        CrashLogManager.install(getContext());
         ProxyRouter.init(getContext());
         mainHandler.postDelayed(new Runnable() {
             @Override
@@ -3779,6 +3785,10 @@ public class NativeBrowserPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("running", FloatingPipService.isRunning());
         ret.put("ready", FloatingPipService.isReady());
+        ret.put("firstFrameRendered", FloatingPipService.isFirstFrameRendered());
+        ret.put("warmingUp", FloatingPipService.isWarmingUpState());
+        ret.put("allowDockMode", FloatingPipService.isAllowDockMode());
+        ret.put("launchSeq", FloatingPipService.getLaunchSeq());
         ret.put("revealed", FloatingPipService.isRevealed());
         ret.put("mode", FloatingPipService.getMode());
         ret.put("playing", FloatingPipService.isPlayingState());
@@ -3841,6 +3851,15 @@ public class NativeBrowserPlugin extends Plugin {
         boolean karaokeEnabled = call.hasOption("karaokeEnabled")
                 ? call.getBoolean("karaokeEnabled", true)
                 : FloatingPipService.isSubtitleKaraokeEnabled();
+        String localModel = call.hasOption("localModel")
+                ? call.getString("localModel", FloatingPipService.getSubtitleLocalModel())
+                : FloatingPipService.getSubtitleLocalModel();
+        String senseVoicePrecision = call.hasOption("senseVoicePrecision")
+                ? call.getString("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision())
+                : FloatingPipService.getSubtitleSenseVoicePrecision();
+        String tinyAsrDecodeMode = call.hasOption("tinyAsrDecodeMode")
+                ? call.getString("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode())
+                : FloatingPipService.getSubtitleTinyAsrDecodeMode();
         boolean ok = FloatingPipService.setSubtitleConfigStatic(
                 enabled,
                 mode,
@@ -3849,7 +3868,10 @@ public class NativeBrowserPlugin extends Plugin {
                 cloudProvider,
                 cloudEndpoint,
                 syncEnabled,
-                karaokeEnabled
+                karaokeEnabled,
+                localModel,
+                senseVoicePrecision,
+                tinyAsrDecodeMode
         );
         JSObject ret = new JSObject();
         ret.put("ok", ok);
@@ -3860,6 +3882,9 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
         ret.put("syncEnabled", FloatingPipService.isSubtitleSyncEnabled());
         ret.put("karaokeEnabled", FloatingPipService.isSubtitleKaraokeEnabled());
+        ret.put("localModel", FloatingPipService.getSubtitleLocalModel());
+        ret.put("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision());
+        ret.put("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode());
         call.resolve(ret);
     }
 
@@ -3879,25 +3904,121 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
         String action = call.getString("action", "status");
+        String model = call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE);
+        String precision = call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8);
+        boolean isTiny = LiveSubtitleEngine.LOCAL_MODEL_TINYASR.equalsIgnoreCase(model);
+
         if ("download".equalsIgnoreCase(action)) {
-            SherpaLocalRecognizer.startModelDownload(ctx);
+            if (isTiny) {
+                TinyAsrLocalRecognizer.startModelDownload(ctx);
+            } else {
+                SherpaLocalRecognizer.startModelDownload(ctx, precision);
+            }
         } else if ("cancel".equalsIgnoreCase(action)) {
-            SherpaLocalRecognizer.cancelDownload(ctx);
+            if (isTiny) {
+                TinyAsrLocalRecognizer.cancelDownload(ctx);
+            } else {
+                SherpaLocalRecognizer.cancelDownload(ctx);
+            }
         } else if ("delete".equalsIgnoreCase(action)) {
-            SherpaLocalRecognizer.deleteModel(ctx);
+            if (isTiny) {
+                TinyAsrLocalRecognizer.deleteModel(ctx);
+            } else {
+                String deleteTarget = call.hasOption("precision") ? precision : null;
+                SherpaLocalRecognizer.deleteModel(ctx, deleteTarget);
+            }
             FloatingPipService.notifySubtitleModelChangedStatic();
         }
+
         JSObject ret = new JSObject();
         ret.put("ok", true);
         ret.put("androidSdk", Build.VERSION.SDK_INT);
         ret.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+        // Backward-compatible top-level SenseVoice fields
         ret.put("sherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
         ret.put("downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx));
         ret.put("downloading", SherpaLocalRecognizer.isDownloading());
         ret.put("progress", SherpaLocalRecognizer.getDownloadProgress());
         ret.put("status", SherpaLocalRecognizer.getDownloadStatus());
         ret.put("sizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx));
+        // SenseVoice per-precision fields
+        ret.put("int8Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_INT8));
+        ret.put("fp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32));
+        ret.put("int8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8));
+        ret.put("fp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32));
+        ret.put("downloadingPrecision", SherpaLocalRecognizer.getDownloadingPrecision());
+        // Telegram TinyASR INT4 fields
+        ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
+        ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
+        ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
+        ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
+        ret.put("tinyAsrStatus", TinyAsrLocalRecognizer.getDownloadStatus());
+        ret.put("tinyAsrSizeBytes", TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx));
+        // SenseVoice runtime performance telemetry
+        ret.put("activeProvider", SherpaLocalRecognizer.getLastActiveProvider());
+        ret.put("activeThreads", SherpaLocalRecognizer.getLastActiveThreads());
+        ret.put("lastInferMs", SherpaLocalRecognizer.getLastInferMsStatic());
+        ret.put("lastAvgRtf", (double) SherpaLocalRecognizer.getLastAvgRtfStatic());
+        ret.put("deviceRamMb", SherpaLocalRecognizer.getDeviceTotalRamMb(ctx));
+        ret.put("lowRamForFp32", SherpaLocalRecognizer.isLowRamForFp32(ctx));
         call.resolve(ret);
+    }
+
+    private static final class SubtitleBridgeTask implements Runnable {
+        final PluginCall call;
+        final Runnable work;
+        SubtitleBridgeTask(PluginCall call, Runnable work) {
+            this.call = call;
+            this.work = work;
+        }
+        @Override
+        public void run() {
+            work.run();
+        }
+        void resolveDropped() {
+            try {
+                JSObject empty = new JSObject();
+                empty.put("ja", "");
+                empty.put("zh", "");
+                call.resolve(empty);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static final ThreadPoolExecutor SUBTITLE_BRIDGE_EXECUTOR = new ThreadPoolExecutor(
+            1,
+            1,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(2),
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "sf-subtitle-pcm-bridge");
+                    t.setDaemon(true);
+                    t.setPriority(Thread.NORM_PRIORITY);
+                    return t;
+                }
+            },
+            new RejectedExecutionHandler() {
+                @Override
+                public void rejectedExecution(Runnable r, ThreadPoolExecutor executor) {
+                    // Drop the oldest queued stale chunk so the freshest speech wins without stalling GC/lock
+                    Runnable stale = executor.getQueue().poll();
+                    if (stale instanceof SubtitleBridgeTask) {
+                        ((SubtitleBridgeTask) stale).resolveDropped();
+                    }
+                    if (!executor.isShutdown() && !executor.getQueue().offer(r)) {
+                        if (r instanceof SubtitleBridgeTask) {
+                            ((SubtitleBridgeTask) r).resolveDropped();
+                        }
+                    }
+                }
+            }
+    );
+    static {
+        SUBTITLE_BRIDGE_EXECUTOR.allowCoreThreadTimeOut(true);
     }
 
     @PluginMethod
@@ -3908,6 +4029,9 @@ public class NativeBrowserPlugin extends Plugin {
         final String cloudProvider = call.getString("cloudProvider", LiveSubtitleEngine.CLOUD_PROVIDER_FREE);
         final String cloudEndpoint = call.getString("cloudEndpoint", "");
         final String prevContext = call.getString("prevContext", "");
+        final String localModel = call.getString("localModel", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE);
+        final String senseVoicePrecision = call.getString("senseVoicePrecision", SherpaLocalRecognizer.PRECISION_INT8);
+        final String tinyAsrDecodeMode = call.getString("tinyAsrDecodeMode", TinyAsrLocalRecognizer.DECODE_ACCURATE);
         if (pcmBase64 == null || pcmBase64.isEmpty()) {
             JSObject empty = new JSObject();
             empty.put("ja", "");
@@ -3915,9 +4039,13 @@ public class NativeBrowserPlugin extends Plugin {
             call.resolve(empty);
             return;
         }
-        new Thread(new Runnable() {
+        SUBTITLE_BRIDGE_EXECUTOR.execute(new SubtitleBridgeTask(call, new Runnable() {
             @Override
             public void run() {
+                try {
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                } catch (Throwable ignored) {
+                }
                 try {
                     byte[] pcmBytes = Base64.decode(pcmBase64, Base64.DEFAULT);
                     org.json.JSONObject res = LiveSubtitleEngine.transcribeSinglePcm16Static(
@@ -3926,7 +4054,10 @@ public class NativeBrowserPlugin extends Plugin {
                             enginePref,
                             cloudProvider,
                             cloudEndpoint,
-                            prevContext
+                            prevContext,
+                            localModel,
+                            senseVoicePrecision,
+                            tinyAsrDecodeMode
                     );
                     JSObject ret = new JSObject();
                     ret.put("ja", res.optString("ja", ""));
@@ -3944,17 +4075,19 @@ public class NativeBrowserPlugin extends Plugin {
                     call.resolve(ret);
                 }
             }
-        }, "SubtitlePcmBridge").start();
+        }));
     }
 
     @PluginMethod
     public void revealFloatingPip(PluginCall call) {
         Context ctx = getContext();
-        if (ctx != null && FloatingPipService.isRunning()) {
+        if (ctx != null && (FloatingPipService.isRunning() || FloatingPipService.isWarmingUpState())) {
             boolean hasMuted = call.hasOption("muted");
             boolean mutedVal = call.getBoolean("muted", false);
             int posMs = call.hasOption("positionMs") ? Math.max(0, call.getInt("positionMs", 0)) : -1;
-            if (!FloatingPipService.revealFromWarmupStatic(hasMuted, mutedVal, posMs)) {
+            boolean skipSeek = call.getBoolean("skipSeek", false);
+            long launchSeq = call.hasOption("launchSeq") ? Math.max(0L, (long) call.getInt("launchSeq", 0)) : 0L;
+            if (!FloatingPipService.revealFromWarmupStatic(hasMuted, mutedVal, posMs, skipSeek, launchSeq)) {
                 try {
                     Intent svc = new Intent(ctx, FloatingPipService.class);
                     svc.setAction(FloatingPipService.ACTION_REVEAL);
@@ -3963,6 +4096,10 @@ public class NativeBrowserPlugin extends Plugin {
                     }
                     if (posMs >= 0) {
                         svc.putExtra(FloatingPipService.EXTRA_START_MS, posMs);
+                    }
+                    svc.putExtra(FloatingPipService.EXTRA_SKIP_SEEK, skipSeek);
+                    if (launchSeq > 0L) {
+                        svc.putExtra(FloatingPipService.EXTRA_LAUNCH_SEQ, launchSeq);
                     }
                     ctx.startService(svc);
                 } catch (Exception ignored) {
@@ -4126,6 +4263,14 @@ public class NativeBrowserPlugin extends Plugin {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
+                String reqMode = call.getString("mode", FloatingPipService.MODE_OVERLAY);
+                boolean reqDocked = FloatingPipService.MODE_DOCKED.equals(reqMode);
+                boolean reqWarmup = call.getBoolean("warmup", false) && !reqDocked;
+                boolean reqAllowDock = call.hasOption("allowDockMode")
+                        ? call.getBoolean("allowDockMode", reqDocked)
+                        : reqDocked;
+                long launchSeq = FloatingPipService.prepareForLaunchStatic(streamUrl, reqWarmup, reqAllowDock);
+
                 Intent svc = new Intent(ctx, FloatingPipService.class);
                 svc.setAction(FloatingPipService.ACTION_START);
                 svc.putExtra(FloatingPipService.EXTRA_STREAM_URL, streamUrl);
@@ -4139,9 +4284,10 @@ public class NativeBrowserPlugin extends Plugin {
                 svc.putExtra(FloatingPipService.EXTRA_MUTED, call.getBoolean("muted", false));
                 svc.putExtra(FloatingPipService.EXTRA_START_MS, Math.max(0, call.getInt("startPositionMs", 0)));
                 svc.putExtra(FloatingPipService.EXTRA_WIDTH_DP, Math.max(164, Math.min(480, call.getInt("widthDp", 250))));
-                String reqMode = call.getString("mode", FloatingPipService.MODE_OVERLAY);
                 svc.putExtra(FloatingPipService.EXTRA_MODE, reqMode);
-                svc.putExtra(FloatingPipService.EXTRA_WARMUP, call.getBoolean("warmup", false));
+                svc.putExtra(FloatingPipService.EXTRA_ALLOW_DOCK_MODE, reqAllowDock);
+                svc.putExtra(FloatingPipService.EXTRA_LAUNCH_SEQ, launchSeq);
+                svc.putExtra(FloatingPipService.EXTRA_WARMUP, reqWarmup);
                 svc.putExtra(FloatingPipService.EXTRA_USE_PROXY, call.getBoolean("useProxy", true));
 
                 if (call.hasOption("width") && call.hasOption("height")) {
@@ -4172,6 +4318,7 @@ public class NativeBrowserPlugin extends Plugin {
                     ret.put("started", true);
                     ret.put("needsPermission", false);
                     ret.put("canDrawOverlays", true);
+                    ret.put("launchSeq", launchSeq);
                     call.resolve(ret);
                 } catch (Exception e) {
                     call.reject("启动屏幕悬浮窗失败: " + e.getMessage());
@@ -4729,6 +4876,71 @@ public class NativeBrowserPlugin extends Plugin {
                 }
             }
         });
+    }
+
+    @PluginMethod
+    public void getCrashLogs(PluginCall call) {
+        Context ctx = getContext();
+        JSObject ret = new JSObject();
+        try {
+            org.json.JSONArray arr = ctx != null ? CrashLogManager.getLogs(ctx) : new org.json.JSONArray();
+            JSArray jsArr = new JSArray();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject item = arr.optJSONObject(i);
+                if (item != null) {
+                    jsArr.put(item);
+                }
+            }
+            ret.put("logs", jsArr);
+            ret.put("unreadCount", ctx != null ? CrashLogManager.getUnreadCount(ctx) : 0);
+            ret.put("deviceSummary", CrashLogManager.buildDeviceSummary());
+            ret.put("appVersion", ctx != null ? CrashLogManager.getAppVersion(ctx) : "");
+        } catch (Throwable t) {
+            ret.put("logs", new JSArray());
+            ret.put("unreadCount", 0);
+            ret.put("deviceSummary", CrashLogManager.buildDeviceSummary());
+            ret.put("appVersion", "");
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void recordCrashLog(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            String source = call.getString("source", "js_error");
+            String level = call.getString("level", "error");
+            String title = call.getString("title", "Error");
+            String message = call.getString("message", "");
+            String stack = call.getString("stack", "");
+            String thread = call.getString("thread", "web-main");
+            CrashLogManager.recordEntry(ctx, source, level, title, message, stack, thread);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void clearCrashLogs(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            CrashLogManager.clearLogs(ctx);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void markCrashLogsRead(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx != null) {
+            CrashLogManager.markRead(ctx);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
     }
 
     @Override

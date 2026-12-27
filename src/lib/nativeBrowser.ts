@@ -210,6 +210,10 @@ interface NativeBrowserPluginInterface {
   isFloatingPipRunning?: () => Promise<{
     running?: boolean;
     ready?: boolean;
+    firstFrameRendered?: boolean;
+    warmingUp?: boolean;
+    allowDockMode?: boolean;
+    launchSeq?: number;
     revealed?: boolean;
     mode?: 'docked' | 'overlay';
     playing?: boolean;
@@ -257,6 +261,9 @@ interface NativeBrowserPluginInterface {
     cloudEndpoint?: string;
     syncEnabled?: boolean;
     karaokeEnabled?: boolean;
+    localModel?: 'sensevoice' | 'tinyasr';
+    senseVoicePrecision?: 'int8' | 'fp32';
+    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
   }) => Promise<{
     ok?: boolean;
     enabled?: boolean;
@@ -266,10 +273,15 @@ interface NativeBrowserPluginInterface {
     cloudProvider?: 'free_cloud' | 'custom_backend';
     syncEnabled?: boolean;
     karaokeEnabled?: boolean;
+    localModel?: 'sensevoice' | 'tinyasr';
+    senseVoicePrecision?: 'int8' | 'fp32';
+    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
   } | null>;
   skipSubtitleSyncWait?: () => Promise<{ ok?: boolean } | null>;
   manageSubtitleModel?: (options: {
     action: 'status' | 'download' | 'cancel' | 'delete';
+    model?: 'sensevoice' | 'tinyasr';
+    precision?: 'int8' | 'fp32';
   }) => Promise<{
     ok?: boolean;
     androidSdk?: number;
@@ -280,6 +292,23 @@ interface NativeBrowserPluginInterface {
     progress?: number;
     status?: string;
     sizeBytes?: number;
+    int8Downloaded?: boolean;
+    fp32Downloaded?: boolean;
+    int8SizeBytes?: number;
+    fp32SizeBytes?: number;
+    downloadingPrecision?: string;
+    tinyAsrAvailable?: boolean;
+    tinyAsrDownloaded?: boolean;
+    tinyAsrDownloading?: boolean;
+    tinyAsrProgress?: number;
+    tinyAsrStatus?: string;
+    tinyAsrSizeBytes?: number;
+    activeProvider?: string;
+    activeThreads?: number;
+    lastInferMs?: number;
+    lastAvgRtf?: number;
+    deviceRamMb?: number;
+    lowRamForFp32?: boolean;
   } | null>;
   transcribeSubtitlePcm?: (options: {
     pcmBase64: string;
@@ -287,12 +316,43 @@ interface NativeBrowserPluginInterface {
     cloudProvider?: 'free_cloud' | 'custom_backend';
     cloudEndpoint?: string;
     prevContext?: string;
+    localModel?: 'sensevoice' | 'tinyasr';
+    senseVoicePrecision?: 'int8' | 'fp32';
+    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
   }) => Promise<{
     ja?: string;
     zh?: string;
     engine?: string;
     error?: string;
   } | null>;
+  getCrashLogs?: () => Promise<{
+    logs?: Array<{
+      id?: string;
+      timestamp?: string;
+      timestampMs?: number;
+      source?: string;
+      level?: string;
+      title?: string;
+      message?: string;
+      stack?: string;
+      thread?: string;
+      device?: string;
+      appVersion?: string;
+    }>;
+    unreadCount?: number;
+    deviceSummary?: string;
+    appVersion?: string;
+  } | null>;
+  recordCrashLog?: (options: {
+    source: string;
+    level: string;
+    title: string;
+    message: string;
+    stack?: string;
+    thread?: string;
+  }) => Promise<{ ok?: boolean } | null>;
+  clearCrashLogs?: () => Promise<{ ok?: boolean } | null>;
+  markCrashLogsRead?: () => Promise<{ ok?: boolean } | null>;
   webViewFetch?: (options: {
     url: string;
     baseUrl?: string;
@@ -312,6 +372,8 @@ interface NativeBrowserPluginInterface {
   revealFloatingPip?: (options: {
     muted?: boolean;
     positionMs?: number;
+    skipSeek?: boolean;
+    launchSeq?: number;
   }) => Promise<{
     ok?: boolean;
   } | null>;
@@ -371,6 +433,7 @@ interface NativeBrowserPluginInterface {
     widthDp?: number;
     warmup?: boolean;
     mode?: 'docked' | 'overlay';
+    allowDockMode?: boolean;
     useProxy?: boolean;
     x?: number;
     y?: number;
@@ -384,6 +447,7 @@ interface NativeBrowserPluginInterface {
     started?: boolean;
     needsPermission?: boolean;
     canDrawOverlays?: boolean;
+    launchSeq?: number;
   } | null>;
   configureProxy?: (options: {
     enabled: boolean;
@@ -1505,6 +1569,10 @@ export async function scheduleSilentApkCacheCleanup(options?: {
 export interface NativeOverlayStatus {
   running: boolean;
   ready?: boolean;
+  firstFrameRendered?: boolean;
+  warmingUp?: boolean;
+  allowDockMode?: boolean;
+  launchSeq?: number;
   revealed?: boolean;
   mode?: 'docked' | 'overlay';
   playing?: boolean;
@@ -1553,6 +1621,23 @@ export interface NativeSubtitleModelState {
   progress: number;
   status: string;
   sizeBytes: number;
+  int8Downloaded: boolean;
+  fp32Downloaded: boolean;
+  int8SizeBytes: number;
+  fp32SizeBytes: number;
+  downloadingPrecision: 'int8' | 'fp32' | '';
+  tinyAsrAvailable: boolean;
+  tinyAsrDownloaded: boolean;
+  tinyAsrDownloading: boolean;
+  tinyAsrProgress: number;
+  tinyAsrStatus: string;
+  tinyAsrSizeBytes: number;
+  activeProvider?: string;
+  activeThreads?: number;
+  lastInferMs?: number;
+  lastAvgRtf?: number;
+  deviceRamMb?: number;
+  lowRamForFp32?: boolean;
 }
 
 export interface NativeDockRect {
@@ -1570,6 +1655,7 @@ export interface NativeFloatingPipResult {
   started: boolean;
   needsPermission: boolean;
   canDrawOverlays: boolean;
+  launchSeq?: number;
   error?: string;
 }
 
@@ -1602,6 +1688,14 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
     return {
       running: Boolean(res?.running),
       ...(typeof res?.ready === 'boolean' ? { ready: res.ready } : {}),
+      ...(typeof res?.firstFrameRendered === 'boolean'
+        ? { firstFrameRendered: res.firstFrameRendered }
+        : {}),
+      ...(typeof res?.warmingUp === 'boolean' ? { warmingUp: res.warmingUp } : {}),
+      ...(typeof res?.allowDockMode === 'boolean' ? { allowDockMode: res.allowDockMode } : {}),
+      ...(typeof res?.launchSeq === 'number' && Number.isFinite(res.launchSeq)
+        ? { launchSeq: Math.max(0, Math.round(res.launchSeq)) }
+        : {}),
       ...(typeof res?.revealed === 'boolean' ? { revealed: res.revealed } : {}),
       ...(res?.mode === 'docked' || res?.mode === 'overlay' ? { mode: res.mode } : {}),
       ...(typeof res?.playing === 'boolean' ? { playing: res.playing } : {}),
@@ -1710,6 +1804,9 @@ export async function setNativeFloatingPipSubtitle(options: {
   cloudEndpoint?: string;
   syncEnabled?: boolean;
   karaokeEnabled?: boolean;
+  localModel?: 'sensevoice' | 'tinyasr';
+  senseVoicePrecision?: 'int8' | 'fp32';
+  tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
 }): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.setFloatingPipSubtitle !== 'function') return false;
@@ -1723,6 +1820,9 @@ export async function setNativeFloatingPipSubtitle(options: {
       ...(typeof options.cloudEndpoint === 'string' ? { cloudEndpoint: options.cloudEndpoint } : {}),
       ...(typeof options.syncEnabled === 'boolean' ? { syncEnabled: options.syncEnabled } : {}),
       ...(typeof options.karaokeEnabled === 'boolean' ? { karaokeEnabled: options.karaokeEnabled } : {}),
+      ...(options.localModel ? { localModel: options.localModel } : {}),
+      ...(options.senseVoicePrecision ? { senseVoicePrecision: options.senseVoicePrecision } : {}),
+      ...(options.tinyAsrDecodeMode ? { tinyAsrDecodeMode: options.tinyAsrDecodeMode } : {}),
     });
     return Boolean(res?.ok ?? true);
   } catch {
@@ -1742,13 +1842,24 @@ export async function skipNativeSubtitleSyncWait(): Promise<boolean> {
 }
 
 export async function manageNativeSubtitleModel(
-  action: 'status' | 'download' | 'cancel' | 'delete'
+  action: 'status' | 'download' | 'cancel' | 'delete',
+  options?: {
+    model?: 'sensevoice' | 'tinyasr';
+    precision?: 'int8' | 'fp32';
+  }
 ): Promise<NativeSubtitleModelState | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.manageSubtitleModel !== 'function') return null;
   try {
-    const res = await plugin.manageSubtitleModel({ action });
+    const res = await plugin.manageSubtitleModel({
+      action,
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.precision ? { precision: options.precision } : {}),
+    });
     if (!res) return null;
+    const dlPrecRaw = typeof res.downloadingPrecision === 'string' ? res.downloadingPrecision : '';
+    const downloadingPrecision: 'int8' | 'fp32' | '' =
+      dlPrecRaw === 'fp32' ? 'fp32' : dlPrecRaw === 'int8' ? 'int8' : '';
     return {
       androidSdk: typeof res.androidSdk === 'number' ? Math.round(res.androidSdk) : 0,
       androidRelease: typeof res.androidRelease === 'string' ? res.androidRelease : '',
@@ -1764,6 +1875,45 @@ export async function manageNativeSubtitleModel(
         typeof res.sizeBytes === 'number' && Number.isFinite(res.sizeBytes)
           ? Math.max(0, Math.round(res.sizeBytes))
           : 0,
+      int8Downloaded: Boolean(res.int8Downloaded ?? res.downloaded),
+      fp32Downloaded: Boolean(res.fp32Downloaded),
+      int8SizeBytes:
+        typeof res.int8SizeBytes === 'number' && Number.isFinite(res.int8SizeBytes)
+          ? Math.max(0, Math.round(res.int8SizeBytes))
+          : 0,
+      fp32SizeBytes:
+        typeof res.fp32SizeBytes === 'number' && Number.isFinite(res.fp32SizeBytes)
+          ? Math.max(0, Math.round(res.fp32SizeBytes))
+          : 0,
+      downloadingPrecision,
+      tinyAsrAvailable: Boolean(res.tinyAsrAvailable),
+      tinyAsrDownloaded: Boolean(res.tinyAsrDownloaded),
+      tinyAsrDownloading: Boolean(res.tinyAsrDownloading),
+      tinyAsrProgress:
+        typeof res.tinyAsrProgress === 'number' && Number.isFinite(res.tinyAsrProgress)
+          ? Math.max(0, Math.min(100, Math.round(res.tinyAsrProgress)))
+          : 0,
+      tinyAsrStatus: typeof res.tinyAsrStatus === 'string' ? res.tinyAsrStatus : '',
+      tinyAsrSizeBytes:
+        typeof res.tinyAsrSizeBytes === 'number' && Number.isFinite(res.tinyAsrSizeBytes)
+          ? Math.max(0, Math.round(res.tinyAsrSizeBytes))
+          : 0,
+      ...(typeof res.activeProvider === 'string' && res.activeProvider
+        ? { activeProvider: res.activeProvider }
+        : {}),
+      ...(typeof res.activeThreads === 'number' && Number.isFinite(res.activeThreads) && res.activeThreads > 0
+        ? { activeThreads: Math.round(res.activeThreads) }
+        : {}),
+      ...(typeof res.lastInferMs === 'number' && Number.isFinite(res.lastInferMs) && res.lastInferMs > 0
+        ? { lastInferMs: Math.round(res.lastInferMs) }
+        : {}),
+      ...(typeof res.lastAvgRtf === 'number' && Number.isFinite(res.lastAvgRtf) && res.lastAvgRtf > 0
+        ? { lastAvgRtf: res.lastAvgRtf }
+        : {}),
+      ...(typeof res.deviceRamMb === 'number' && Number.isFinite(res.deviceRamMb) && res.deviceRamMb > 0
+        ? { deviceRamMb: Math.round(res.deviceRamMb) }
+        : {}),
+      ...(typeof res.lowRamForFp32 === 'boolean' ? { lowRamForFp32: res.lowRamForFp32 } : {}),
     };
   } catch {
     return null;
@@ -1877,6 +2027,8 @@ export async function controlNativeFloatingPip(
 export async function revealNativeFloatingPip(options?: {
   muted?: boolean;
   positionMs?: number;
+  skipSeek?: boolean;
+  launchSeq?: number;
 }): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.revealFloatingPip !== 'function') return false;
@@ -1885,6 +2037,10 @@ export async function revealNativeFloatingPip(options?: {
       ...(typeof options?.muted === 'boolean' ? { muted: options.muted } : {}),
       ...(typeof options?.positionMs === 'number' && Number.isFinite(options.positionMs)
         ? { positionMs: Math.max(0, Math.round(options.positionMs)) }
+        : {}),
+      ...(typeof options?.skipSeek === 'boolean' ? { skipSeek: options.skipSeek } : {}),
+      ...(typeof options?.launchSeq === 'number' && Number.isFinite(options.launchSeq)
+        ? { launchSeq: Math.max(0, Math.round(options.launchSeq)) }
         : {}),
     });
     return Boolean(res?.ok);
@@ -1928,6 +2084,9 @@ export async function transcribeNativeSubtitlePcm(options: {
   cloudProvider?: 'free_cloud' | 'custom_backend';
   cloudEndpoint?: string;
   prevContext?: string;
+  localModel?: 'sensevoice' | 'tinyasr';
+  senseVoicePrecision?: 'int8' | 'fp32';
+  tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
 }): Promise<{
   ja: string;
   zh: string;
@@ -1964,6 +2123,7 @@ export async function startNativeFloatingPip(options: {
   widthDp?: number;
   warmup?: boolean;
   mode?: 'docked' | 'overlay';
+  allowDockMode?: boolean;
   dockRect?: NativeDockRect;
   useProxy?: boolean;
 }): Promise<NativeFloatingPipResult> {
@@ -2012,6 +2172,7 @@ export async function startNativeFloatingPip(options: {
       widthDp: Math.max(164, Math.min(480, Math.round(options.widthDp || 250))),
       warmup: Boolean(options.warmup),
       ...(options.mode ? { mode: options.mode } : {}),
+      ...(typeof options.allowDockMode === 'boolean' ? { allowDockMode: options.allowDockMode } : {}),
       ...(options.dockRect ? options.dockRect : {}),
       useProxy: options.useProxy !== false,
     });
@@ -2019,6 +2180,9 @@ export async function startNativeFloatingPip(options: {
       started: Boolean(res?.started),
       needsPermission: Boolean(res?.needsPermission),
       canDrawOverlays: Boolean(res?.canDrawOverlays),
+      ...(typeof res?.launchSeq === 'number' && Number.isFinite(res.launchSeq)
+        ? { launchSeq: Math.max(0, Math.round(res.launchSeq)) }
+        : {}),
     };
   } catch (err) {
     return {
@@ -2309,6 +2473,82 @@ export async function setNativeScreenOrientation(
       ...(typeof immersive === 'boolean' ? { immersive } : {}),
     });
     return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export interface NativeCrashLogItem {
+  id?: string;
+  timestamp?: string;
+  timestampMs?: number;
+  source?: string;
+  level?: string;
+  title?: string;
+  message?: string;
+  stack?: string;
+  thread?: string;
+  device?: string;
+  appVersion?: string;
+}
+
+export async function getNativeCrashLogs(): Promise<{
+  logs: NativeCrashLogItem[];
+  unreadCount: number;
+  deviceSummary: string;
+  appVersion: string;
+} | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.getCrashLogs !== 'function') return null;
+  try {
+    const res = await plugin.getCrashLogs();
+    if (!res) return null;
+    return {
+      logs: Array.isArray(res.logs) ? res.logs : [],
+      unreadCount: typeof res.unreadCount === 'number' ? Math.max(0, Math.round(res.unreadCount)) : 0,
+      deviceSummary: typeof res.deviceSummary === 'string' ? res.deviceSummary : '',
+      appVersion: typeof res.appVersion === 'string' ? res.appVersion : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recordNativeCrashLog(options: {
+  source: string;
+  level: string;
+  title: string;
+  message: string;
+  stack?: string;
+  thread?: string;
+}): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.recordCrashLog !== 'function') return false;
+  try {
+    const res = await plugin.recordCrashLog(options);
+    return Boolean(res?.ok ?? true);
+  } catch {
+    return false;
+  }
+}
+
+export async function clearNativeCrashLogs(): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.clearCrashLogs !== 'function') return false;
+  try {
+    const res = await plugin.clearCrashLogs();
+    return Boolean(res?.ok ?? true);
+  } catch {
+    return false;
+  }
+}
+
+export async function markNativeCrashLogsRead(): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.markCrashLogsRead !== 'function') return false;
+  try {
+    const res = await plugin.markCrashLogsRead();
+    return Boolean(res?.ok ?? true);
   } catch {
     return false;
   }

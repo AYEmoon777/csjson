@@ -1,0 +1,317 @@
+package com.streamforge.cloudstream;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.os.Build;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.UUID;
+
+/**
+ * Persistent synchronous crash & fatal error logger for Android.
+ *
+ * Captures:
+ * - Uncaught Java/Kotlin/Chromium-JNI exceptions via Thread.setDefaultUncaughtExceptionHandler
+ * - Caught critical runtime errors (WebView render crashes, Media3 fatal errors, plugin faults)
+ * - Mirrored Web/JS fatal errors sent from the JS crash logger
+ *
+ * Writes synchronously to internal app files so logs survive immediate process death ("应用已停止").
+ */
+public final class CrashLogManager {
+    private static final String LOG_FILE_NAME = "sf_crash_logs_v1.json";
+    private static final String PREFS_NAME = "sf_crash_meta_v1";
+    private static final String KEY_UNREAD_COUNT = "unread_count";
+    private static final int MAX_ENTRIES = 40;
+    private static final int MAX_STACK_CHARS = 12000;
+    private static final int MAX_MSG_CHARS = 1000;
+
+    private static final Object LOCK = new Object();
+    private static volatile boolean sInstalled = false;
+    private static volatile Context sAppContext = null;
+    private static volatile Thread.UncaughtExceptionHandler sPreviousHandler = null;
+
+    private CrashLogManager() {}
+
+    public static void install(Context context) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        if (appCtx == null) return;
+        sAppContext = appCtx;
+        synchronized (LOCK) {
+            if (sInstalled) return;
+            sInstalled = true;
+            sPreviousHandler = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+                @Override
+                public void uncaughtException(Thread thread, Throwable throwable) {
+                    try {
+                        recordThrowable(
+                                appCtx,
+                                "native_crash",
+                                "fatal",
+                                throwable != null ? throwable.getClass().getName() : "UncaughtException",
+                                throwable,
+                                thread != null ? thread.getName() : "unknown"
+                        );
+                    } catch (Throwable ignored) {
+                        // Never mask the original crash
+                    }
+                    Thread.UncaughtExceptionHandler prev = sPreviousHandler;
+                    if (prev != null && prev != this) {
+                        prev.uncaughtException(thread, throwable);
+                    } else {
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                        System.exit(10);
+                    }
+                }
+            });
+        }
+    }
+
+    public static String getAppVersion(Context context) {
+        if (context == null) return "";
+        try {
+            PackageManager pm = context.getPackageManager();
+            PackageInfo pi = pm.getPackageInfo(context.getPackageName(), 0);
+            String name = pi.versionName != null ? pi.versionName : "";
+            long code = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? pi.getLongVersionCode()
+                    : pi.versionCode;
+            return name.isEmpty() ? String.valueOf(code) : (name + " (" + code + ")");
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static void recordThrowable(
+            Context context,
+            String source,
+            String level,
+            String title,
+            Throwable throwable,
+            String threadName
+    ) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return;
+        String message = "";
+        String stack = "";
+        if (throwable != null) {
+            message = throwable.getMessage() != null ? throwable.getMessage() : throwable.toString();
+            try {
+                StringWriter sw = new StringWriter();
+                PrintWriter pw = new PrintWriter(sw);
+                throwable.printStackTrace(pw);
+                pw.flush();
+                stack = sw.toString();
+            } catch (Throwable ignored) {
+                stack = throwable.toString();
+            }
+        }
+        String safeTitle = (title != null && !title.trim().isEmpty())
+                ? title.trim()
+                : (throwable != null ? throwable.getClass().getSimpleName() : "UnknownError");
+        recordEntry(ctx, source, level, safeTitle, message, stack, threadName);
+    }
+
+    public static void recordEntry(
+            Context context,
+            String source,
+            String level,
+            String title,
+            String message,
+            String stack,
+            String threadName
+    ) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return;
+        synchronized (LOCK) {
+            try {
+                JSONArray existing = readArrayUnsafe(ctx);
+                JSONObject entry = new JSONObject();
+                entry.put("id", "an-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 6));
+                entry.put("timestamp", formatIsoNow());
+                entry.put("timestampMs", System.currentTimeMillis());
+                entry.put("source", source != null && !source.isEmpty() ? source : "native_crash");
+                entry.put("level", level != null && !level.isEmpty() ? level : "fatal");
+                entry.put("title", truncate(sanitizeSecrets(title), 160));
+                entry.put("message", truncate(sanitizeSecrets(message), MAX_MSG_CHARS));
+                entry.put("stack", truncate(sanitizeSecrets(stack), MAX_STACK_CHARS));
+                entry.put("thread", threadName != null ? threadName : Thread.currentThread().getName());
+                entry.put("device", buildDeviceSummary());
+                entry.put("appVersion", getAppVersion(ctx));
+
+                JSONArray next = new JSONArray();
+                next.put(entry);
+                int limit = Math.min(existing.length(), MAX_ENTRIES - 1);
+                for (int i = 0; i < limit; i++) {
+                    JSONObject item = existing.optJSONObject(i);
+                    if (item != null) next.put(item);
+                }
+
+                writeArrayUnsafe(ctx, next);
+                if ("fatal".equalsIgnoreCase(level) || "native_crash".equalsIgnoreCase(source) || "webview_crash".equalsIgnoreCase(source)) {
+                    SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                    int cur = prefs.getInt(KEY_UNREAD_COUNT, 0);
+                    prefs.edit().putInt(KEY_UNREAD_COUNT, Math.min(99, cur + 1)).commit();
+                }
+            } catch (Throwable ignored) {
+                // Swallow to avoid secondary crash loops
+            }
+        }
+    }
+
+    public static JSONArray getLogs(Context context) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return new JSONArray();
+        synchronized (LOCK) {
+            return readArrayUnsafe(ctx);
+        }
+    }
+
+    public static int getUnreadCount(Context context) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return 0;
+        try {
+            return ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_UNREAD_COUNT, 0);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    public static void markRead(Context context) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return;
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_UNREAD_COUNT, 0)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void clearLogs(Context context) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return;
+        synchronized (LOCK) {
+            try {
+                File file = new File(ctx.getFilesDir(), LOG_FILE_NAME);
+                if (file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                }
+                ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt(KEY_UNREAD_COUNT, 0)
+                        .commit();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static String buildDeviceSummary() {
+        String manufacturer = Build.MANUFACTURER != null ? Build.MANUFACTURER : "";
+        String model = Build.MODEL != null ? Build.MODEL : "";
+        String rel = Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "";
+        return (manufacturer + " " + model).trim() + " · Android " + rel + " (API " + Build.VERSION.SDK_INT + ")";
+    }
+
+    private static JSONArray readArrayUnsafe(Context ctx) {
+        File file = new File(ctx.getFilesDir(), LOG_FILE_NAME);
+        if (!file.isFile() || file.length() == 0) return new JSONArray();
+        FileInputStream fis = null;
+        try {
+            fis = new FileInputStream(file);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = fis.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+            }
+            String json = bos.toString(StandardCharsets.UTF_8.name());
+            return new JSONArray(json);
+        } catch (Throwable ignored) {
+            return new JSONArray();
+        } finally {
+            if (fis != null) {
+                try {
+                    fis.close();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static void writeArrayUnsafe(Context ctx, JSONArray arr) {
+        File target = new File(ctx.getFilesDir(), LOG_FILE_NAME);
+        File tmp = new File(ctx.getFilesDir(), LOG_FILE_NAME + ".tmp");
+        FileOutputStream fos = null;
+        try {
+            byte[] data = arr.toString().getBytes(StandardCharsets.UTF_8);
+            fos = new FileOutputStream(tmp, false);
+            fos.write(data);
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {}
+            fos.close();
+            fos = null;
+            if (!tmp.renameTo(target)) {
+                // Fallback direct write
+                FileOutputStream direct = new FileOutputStream(target, false);
+                direct.write(data);
+                direct.flush();
+                try {
+                    direct.getFD().sync();
+                } catch (Throwable ignored) {}
+                direct.close();
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (Throwable ignored) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static String sanitizeSecrets(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String out = raw;
+        out = out.replaceAll("(?i)(authorization\\s*[:=]\\s*bearer\\s+)[a-z0-9._\\-]+", "$1[REDACTED]");
+        out = out.replaceAll("(?i)(cookie\\s*[:=]\\s*)[^\\r\\n]+", "$1[REDACTED]");
+        out = out.replaceAll("(?i)(token|password|secret|api[_-]?key)=([^&\\s\"']+)", "$1=[REDACTED]");
+        return out;
+    }
+
+    private static String truncate(String s, int maxLen) {
+        if (s == null) return "";
+        if (s.length() <= maxLen) return s;
+        return s.substring(0, maxLen) + "\n...[truncated]";
+    }
+
+    private static String formatIsoNow() {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date());
+    }
+}
