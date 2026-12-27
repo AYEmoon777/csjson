@@ -94,7 +94,11 @@ public class NativeBrowserPlugin extends Plugin {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
-            "(?:\\.m3u8|\\.mp4|\\.mpd|/hls\\d*/|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt)(?:[/?#]|$)",
+            "(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|/hls\\d*/|/m3u8/|/get_video|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt|[?&](?:mime|type|format)=?(?:m3u8|mp4|video|hls))(?:[/?#&=]|$)",
+            Pattern.CASE_INSENSITIVE
+    );
+    static final Pattern SKIP_RANGE_ASSET_PATTERN = Pattern.compile(
+            "\\.(?:ts|m4s|m4a|aac|mp3|ogg|opus|vtt|srt|ass|ssa|wasm|json|xml|html?|js|css)(?:[?#]|$)|/(?:seg|chunk|frag)[_-]?\\d+\\.",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
@@ -461,18 +465,21 @@ public class NativeBrowserPlugin extends Plugin {
         boolean isHls = "hls".equalsIgnoreCase(streamType)
                 || rawUrl.toLowerCase(Locale.ROOT).contains(".m3u8")
                 || rawUrl.toLowerCase(Locale.ROOT).contains("/hls")
+                || rawUrl.toLowerCase(Locale.ROOT).contains("/m3u8/")
                 || rawUrl.toLowerCase(Locale.ROOT).contains("/v/eyj");
+        boolean isDashHint = "dash".equalsIgnoreCase(streamType)
+                || rawUrl.toLowerCase(Locale.ROOT).contains(".mpd");
         try {
             int redirects = 0;
             while (redirects <= 3) {
                 conn = ProxyRouter.openConnection(new URL(currentUrl), useProxy);
                 conn.setRequestMethod("GET");
                 conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(1800);
-                conn.setReadTimeout(2000);
+                conn.setConnectTimeout(2600);
+                conn.setReadTimeout(3000);
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
-                conn.setRequestProperty("Range", isHls ? "bytes=0-65535" : "bytes=0-0");
+                conn.setRequestProperty("Range", (isHls || isDashHint) ? "bytes=0-65535" : "bytes=0-0");
                 if (userAgent != null && !userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
                 if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
                 if (origin != null && !origin.isEmpty()) conn.setRequestProperty("Origin", origin);
@@ -518,14 +525,20 @@ public class NativeBrowserPlugin extends Plugin {
                     result.put("contentLengthBytes", totalBytes);
                 }
 
-                // Reject fake HTML / image / JSON responses posing as video URLs
-                if (!isHls && (lowCt.startsWith("text/html") || lowCt.startsWith("image/") || lowCt.startsWith("application/json"))) {
+                // Image responses on non-HLS endpoints are banners/trackers
+                if (!isHls && lowCt.startsWith("image/")) {
                     result.put("probeStatus", "tiny_ad_clip");
                     result.put("adSuspect", true);
                     return result;
                 }
 
-                if (isHls) {
+                boolean ctIsHls = lowCt.contains("mpegurl") || lowCt.contains("m3u8") || lowCt.contains("x-mpegurl");
+                boolean ctIsDash = lowCt.contains("dash+xml");
+                boolean shouldInspectManifest = isHls || isDashHint || ctIsHls || ctIsDash
+                        || lowCt.startsWith("text/plain")
+                        || (!lowCt.startsWith("video/") && totalBytes > 0L && totalBytes <= 131072L);
+
+                if (shouldInspectManifest) {
                     in = new BufferedInputStream(conn.getInputStream());
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
@@ -537,6 +550,7 @@ public class NativeBrowserPlugin extends Plugin {
                     }
                     String body = bos.toString("UTF-8").replace("\uFEFF", "").trim();
                     if (body.startsWith("#EXTM3U")) {
+                        result.put("resolvedStreamType", "hls");
                         if (body.contains("#EXT-X-STREAM-INF:")) {
                             result.put("probeStatus", "verified_real");
                             return result;
@@ -562,14 +576,27 @@ public class NativeBrowserPlugin extends Plugin {
                         } else if (totalRead >= 16384 && !body.contains("#EXT-X-ENDLIST")) {
                             result.put("probeStatus", "verified_real");
                         }
-                    } else if (lowCt.startsWith("text/html") || lowCt.startsWith("image/")) {
-                        result.put("probeStatus", "tiny_ad_clip");
-                        result.put("adSuspect", true);
+                        return result;
                     }
-                    return result;
+                    if (body.contains("<MPD")) {
+                        result.put("resolvedStreamType", "dash");
+                        result.put("probeStatus", "verified_real");
+                        return result;
+                    }
+                    // If Java HttpURLConnection received HTML/JSON (often anti-hotlink or CF challenge),
+                    // do NOT blacklist a WebView-captured stream as an ad — keep probeStatus = "unknown".
+                    if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
+                        return result;
+                    }
+                    if (isHls || isDashHint || ctIsHls || ctIsDash) {
+                        return result;
+                    }
                 }
 
-                // Direct MP4 / DASH size classification
+                // Only classify non-manifest binary/video responses by byte size
+                if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
+                    return result;
+                }
                 if (totalBytes >= REAL_FEATURE_MP4_MIN_BYTES) {
                     result.put("probeStatus", "verified_real");
                 } else if (totalBytes > 0L && totalBytes < TINY_AD_MP4_MAX_BYTES) {
@@ -1828,7 +1855,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  try{Object.defineProperty(window,'open',{configurable:true,writable:true,value:function(u){return fakeWin(u);}});}catch(e){}"
                 + "}"
                 + "var cfDetected=Boolean(window._cf_chl_opt||document.querySelector('script[src*=\"/cdn-cgi/challenge-platform/\"],iframe[src*=\"challenges.cloudflare.com\"],#challenge-error-text,#challenge-running,.cf-turnstile,input[name=\"cf-turnstile-response\"]'));"
-                + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\/hls\\d*\\/|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#]|$)/i;"
+                + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\/hls\\d*\\/|\\/m3u8\\/|\\/get_video|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#&=]|$)/i;"
                 + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|\\/hls\\/\\d{6,}\\/master\\/|preview|trailer|thumb|sample|banner|preroll|pre-roll|vast|vpaid|adserver|ad[-_]?video|video[-_]?ad|pop[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|popunder|doubleclick|googlesyndication|analytics|\\/(?:ads?|promo|sponsors?|creatives?|campaigns?|floating)\\/|[_-](?:ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm))/i;"
                 + "var embedSkip=/(?:google|doubleclick|facebook|twitter|disqus|ads|analytics|recaptcha|challenges\\.cloudflare|t\\.me\\/|telegram\\.|discord\\.|exoclick|tsyndicate|juicyads|trafficjunky|popads|adsterra|hilltopads|magsrv|realsrv)/i;"
                 + "var primaryPlaySel='#start,[id=\"start\"],[id*=\"start-btn\"],[class*=\"start-btn\"],[style*=\"play.png\"],[style*=\"play.svg\"],[style*=\"play.webp\"],[style*=\"play.gif\"],[data-plyr=\"play\"],.plyr__control--overlaid,.plyr__poster,.dplayer-play-icon,.dplayer-mobile-play,.art-icon-state,.art-layer-play,.clappr-play-button,.fp-play,.vjs-big-play-button,.jw-display-icon-container,.ec-play,.fed-play,.play-btn,.play-button,.btn-play,.video-play,.play-overlay,.player-cover,.video-cover,[class*=\"play-icon\"],[class*=\"play-btn\"],[class*=\"btn-play\"],[class*=\"video-play\"],[class*=\"big-play\"],[class*=\"playButton\"],[class*=\"play-layer\"],button[class*=\"play\"],a[class*=\"play\"],[data-action=\"play\"],#play,[role=\"button\"][aria-label*=\"play\" i],[role=\"button\"][aria-label*=\"播放\"],[title*=\"播放\"],button[aria-label*=\"Play\"],button[aria-label*=\"play\"],button[aria-label*=\"播放\"]';"
@@ -2013,6 +2040,32 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(covers||full||(el.tagName==='A'&&el.target==='_blank'&&covers)){el.style.setProperty('pointer-events','none','important');el.dataset.sfCleaned='1';}"
                 + "  }"
                 + "}catch(e){}}"
+                + "function peelBlockerAt(doc,win,tx,ty){"
+                + "  if(!doc||!doc.elementFromPoint)return;"
+                + "  try{"
+                + "    var safeCtrlRe=/plyr|jwplayer|vjs|video-js|dplayer|art-|controls|play-btn|play-icon|macplayer|^start$/i;"
+                + "    var adLinkRe=/ad|ads|adv|advert|banner|promo|sponsor|float|pop|overlay|casino|betting|tg-ad/i;"
+                + "    for(var pass=0;pass<4;pass++){"
+                + "      var hit=doc.elementFromPoint(tx,ty);"
+                + "      if(!hit||hit===doc.body||hit===doc.documentElement)break;"
+                + "      var ht=(hit.tagName||'').toLowerCase();"
+                + "      if(ht==='video'||ht==='iframe')break;"
+                + "      var hidc=((hit.id||'')+' '+(typeof hit.className==='string'?hit.className:''));"
+                + "      if(safeCtrlRe.test(hidc)||ht==='button')break;"
+                + "      var ancBlank=hit.closest&&hit.closest('a[target=\"_blank\"]');"
+                + "      var cs=win.getComputedStyle(hit);"
+                + "      var r=hit.getBoundingClientRect();"
+                + "      var isOverlay=(cs.position==='fixed'||cs.position==='absolute')&&r.width>=100&&r.height>=60;"
+                + "      var isTransparent=parseFloat(cs.opacity||'1')<=0.18||cs.backgroundColor==='rgba(0, 0, 0, 0)'||cs.backgroundColor==='transparent';"
+                + "      var hasNoRealText=((hit.textContent||'').replace(/\\s+/g,'').length<=2);"
+                + "      if(ancBlank||isLikelyAdVideoEl(hit,win)||adLinkRe.test(hidc)||(isOverlay&&(isTransparent||hasNoRealText))){"
+                + "        var targetHide=ancBlank||hit;"
+                + "        targetHide.style.setProperty('pointer-events','none','important');"
+                + "        if(isLikelyAdVideoEl(targetHide,win)||ancBlank){targetHide.style.setProperty('visibility','hidden','important');}"
+                + "      }else{break;}"
+                + "    }"
+                + "  }catch(e){}"
+                + "}"
                 + "function probeDoc(doc,win,baseHref,offX,offY,allowRetryClick){"
                 + "  if(!doc||!win)return;"
                 + "  patchWinNetwork(win,baseHref);"
@@ -2040,6 +2093,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0,baseHref);}catch(e){}}"
                 + "  }}catch(e){}"
                 + "  if(cfDetected)return;"
+                + "  try{var skipEls=doc.querySelectorAll('[class*=\"skip-ad\" i],[class*=\"ad-skip\" i],[id*=\"skip\" i],.vast-skip-button,.vjs-ad-skip-button,.jw-skip,button,a,span,div');for(var ski=0;ski<skipEls.length&&ski<80;ski++){var ske=skipEls[ski];if(ske.__sfSkipClicked)continue;var scs=win.getComputedStyle(ske);if(scs.display==='none'||scs.visibility==='hidden'||scs.pointerEvents==='none')continue;var sr=ske.getBoundingClientRect();if(sr.width<12||sr.height<12||sr.width>240||sr.height>80)continue;var stxt=((ske.textContent||'')+' '+(ske.getAttribute&&ske.getAttribute('aria-label')||'')).trim();if(/^(?:skip(?:\\s*ad)?s?|跳过(?:广告)?|关闭广告)$/i.test(stxt)){ske.__sfSkipClicked=true;fireClick(ske,win);}}}catch(e){}"
                 + "  if(!window.__sfSavedLocked){"
                 + "    var clickedThisTick=0;"
                 + "    try{var playEls=doc.querySelectorAll(primaryPlaySel);"
@@ -2050,6 +2104,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      if(/trailer|preview|download|login|register|signup|share|comment|like|report|pause|暂停/i.test(pTxt))continue;"
                 + "      if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
                 + "        pe.__sfClicked=true;clickedThisTick++;"
+                + "        try{var pr0=pe.getBoundingClientRect();if(pr0.width>14&&pr0.height>14)peelBlockerAt(doc,win,pr0.left+pr0.width/2,pr0.top+pr0.height/2);}catch(e){}"
                 + "        fireClick(pe,win);"
                 + "        try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}"
                 + "      }"
@@ -2065,13 +2120,14 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      }}catch(e){}"
                 + "    }"
                 + "    if(clickedThisTick===0){"
-                + "      try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
+                + "      try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;peelBlockerAt(doc,win,br2.left+br2.width/2,br2.top+br2.height/2);bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
                 + "    }"
-                + "    try{var rawVids=Array.prototype.slice.call(doc.querySelectorAll('video'));var realVids=[];for(var vi=0;vi<rawVids.length&&vi<12;vi++){var rv=rawVids[vi];if(isLikelyAdVideoEl(rv,win))continue;var rvr=rv.getBoundingClientRect();realVids.push({el:rv,area:Math.max(0,rvr.width)*Math.max(0,rvr.height)});}realVids.sort(function(a,b){return b.area-a.area;});for(var rvi=0;rvi<realVids.length&&rvi<3;rvi++){var vd=realVids[rvi].el;vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>120&&vr.height>80){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
+                + "    try{var rawVids=Array.prototype.slice.call(doc.querySelectorAll('video'));var realVids=[];for(var vi=0;vi<rawVids.length&&vi<12;vi++){var rv=rawVids[vi];if(isLikelyAdVideoEl(rv,win))continue;var rvr=rv.getBoundingClientRect();realVids.push({el:rv,area:Math.max(0,rvr.width)*Math.max(0,rvr.height)});}realVids.sort(function(a,b){return b.area-a.area;});for(var rvi=0;rvi<realVids.length&&rvi<3;rvi++){var vd=realVids[rvi].el;vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>120&&vr.height>80){peelBlockerAt(doc,win,vr.left+vr.width/2,vr.top+vr.height/2);window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
                 + "    if(!window.__sfTapTarget){"
                 + "      var bestBox=doc.querySelector(boxSel);"
                 + "      if(bestBox){"
                 + "        try{if(bestBox.scrollIntoView)bestBox.scrollIntoView({block:'center',inline:'center'});var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
+                + "          peelBlockerAt(doc,win,br.left+br.width/2,br.top+br.height/2);"
                 + "          window.__sfTapTarget=toNormTap(offX+br.left+br.width/2,offY+br.top+br.height/2,'player_box','');"
                 + "          if(clickedThisTick===0&&(!win.__sfCenterTapped||allowRetryClick)){win.__sfCenterTapped=true;fireClick(bestBox,win);}"
                 + "        }}catch(e){}"
@@ -2088,7 +2144,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    var el=null;"
                 + "    try{if(g.selector)el=document.querySelector(g.selector);}catch(e){}"
                 + "    if(!el&&g.pathSelector){try{el=document.querySelector(g.pathSelector);}catch(e){}}"
-                + "    if(el){try{var cs=window.getComputedStyle(el);if(cs.display!=='none'&&cs.visibility!=='hidden'){try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();if(r.width>12&&r.height>12){if(window.__sfScrollSettled){fireClick(el,window);}return toNormTap(r.left+r.width*rx,r.top+r.height*ry,'saved_selector',g.selector||g.pathSelector);}}}catch(e){}}"
+                + "    if(el){try{var cs=window.getComputedStyle(el);if(cs.display!=='none'&&cs.visibility!=='hidden'){try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();if(r.width>12&&r.height>12){peelBlockerAt(document,window,r.left+r.width*rx,r.top+r.height*ry);if(window.__sfScrollSettled){fireClick(el,window);}return toNormTap(r.left+r.width*rx,r.top+r.height*ry,'saved_selector',g.selector||g.pathSelector);}}}catch(e){}}"
                 + "  }"
                 + "  if(g.kind==='iframe'){"
                 + "    try{"
@@ -2099,7 +2155,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      if(!chosen&&g.srcHost){for(var j=0;j<vis.length;j++){try{var h=new URL(vis[j].src,location.href).host.toLowerCase();if(h===g.srcHost||h.indexOf(g.srcHost)>=0){chosen=vis[j].el;break;}}catch(e){}}}"
                 + "      if(!chosen&&typeof g.iframeIdx==='number'&&g.iframeIdx>=0&&g.iframeIdx<vis.length)chosen=vis[g.iframeIdx].el;"
                 + "      if(!chosen&&vis.length>0){vis.sort(function(a,b){return b.area-a.area;});chosen=vis[0].el;}"
-                + "      if(chosen){try{if(chosen.scrollIntoView)chosen.scrollIntoView({block:'center',inline:'center'});}catch(e){}var cr=chosen.getBoundingClientRect();if(cr.width>=100&&cr.height>=70){return toNormTap(cr.left+cr.width*rx,cr.top+cr.height*ry,'saved_iframe',g.srcHost||('iframe#'+(g.iframeIdx||0)));}}"
+                + "      if(chosen){try{if(chosen.scrollIntoView)chosen.scrollIntoView({block:'center',inline:'center'});}catch(e){}var cr=chosen.getBoundingClientRect();if(cr.width>=100&&cr.height>=70){peelBlockerAt(document,window,cr.left+cr.width*rx,cr.top+cr.height*ry);return toNormTap(cr.left+cr.width*rx,cr.top+cr.height*ry,'saved_iframe',g.srcHost||('iframe#'+(g.iframeIdx||0)));}}"
                 + "    }catch(e){}"
                 + "  }"
                 + "  if((g.kind==='doc'||g.kind==='selector'||g.kind==='iframe')&&typeof g.docY==='number'&&g.docY>0&&typeof g.docX==='number'&&g.docX>0){"
@@ -2118,6 +2174,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      var sy=window.scrollY||window.pageYOffset||(document.documentElement&&document.documentElement.scrollTop)||0;"
                 + "      var cx=ox+(targetX-sx),cy=oy+(targetY-sy);"
                 + "      if(cx>=4&&cx<=vw-4&&cy>=4&&cy<=vh-4){"
+                + "        peelBlockerAt(document,window,cx,cy);"
                 + "        if(window.__sfScrollSettled){try{var hitEl=document.elementFromPoint(cx,cy);if(hitEl&&hitEl!==document.body&&hitEl!==document.documentElement){fireClick(hitEl,window);}}catch(e){}}"
                 + "        return toNormTap(cx,cy,'saved_doc','Y:'+Math.round(targetY)+'px');"
                 + "      }"
@@ -2137,7 +2194,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  else{window.__sfTapTarget=savedTap;}"
                 + "}"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
-                + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfSavedLocked&&!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
+                + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfSavedLocked&&!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){peelBlockerAt(document,window,bfr.left+bfr.width/2,bfr.top+bfr.height/2);window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
                 + "if(!window.__sfTapTarget&&window.__sfClickStage>=5&&window.__sfSavedGesture&&window.__sfSavedGesture.kind==='viewport'&&typeof window.__sfSavedGesture.nx==='number'&&typeof window.__sfSavedGesture.ny==='number'&&window.__sfSavedGesture.nx>0.01&&window.__sfSavedGesture.nx<0.99&&window.__sfSavedGesture.ny>0.01&&window.__sfSavedGesture.ny<0.99){"
                 + "  window.__sfTapTarget={nx:window.__sfSavedGesture.nx,ny:window.__sfSavedGesture.ny,kind:'saved_viewport',label:'viewport'};"
                 + "}"
@@ -2215,6 +2272,8 @@ public class NativeBrowserPlugin extends Plugin {
                                 String pStatus = meta.optString("probeStatus", "unknown");
                                 try {
                                     item.put("probeStatus", pStatus);
+                                    String resolvedType = meta.optString("resolvedStreamType", "");
+                                    if (!resolvedType.isEmpty()) item.put("streamType", resolvedType);
                                     if (meta.has("contentLengthBytes")) item.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
                                     if (meta.has("durationSec")) item.put("durationSec", meta.optDouble("durationSec"));
                                     if (meta.optBoolean("adSuspect", false)) item.put("adSuspect", true);
@@ -2362,6 +2421,7 @@ public class NativeBrowserPlugin extends Plugin {
                         if (request != null && request.getUrl() != null) {
                             final String reqUrl = request.getUrl().toString();
                             boolean isVideoFetchDest = false;
+                            boolean hasByteRange = false;
                             Map<String, String> interceptHdrs = request.getRequestHeaders();
                             if (interceptHdrs != null) {
                                 for (Map.Entry<String, String> he : interceptHdrs.entrySet()) {
@@ -2369,14 +2429,16 @@ public class NativeBrowserPlugin extends Plugin {
                                     String hk = he.getKey().toLowerCase(Locale.ROOT);
                                     String hv = he.getValue().toLowerCase(Locale.ROOT);
                                     if (("sec-fetch-dest".equals(hk) && "video".equals(hv))
-                                            || ("accept".equals(hk) && hv.contains("video/"))) {
+                                            || ("accept".equals(hk) && (hv.contains("video/") || hv.contains("mpegurl") || hv.contains("dash+xml")))) {
                                         isVideoFetchDest = true;
-                                        break;
+                                    } else if ("range".equals(hk) && hv.startsWith("bytes=")) {
+                                        hasByteRange = true;
                                     }
                                 }
                             }
+                            boolean isGenericByteRange = hasByteRange && !SKIP_RANGE_ASSET_PATTERN.matcher(reqUrl).find();
                             if (isAllowedHttpUrl(reqUrl)
-                                    && (STREAM_URL_PATTERN.matcher(reqUrl).find() || isVideoFetchDest)
+                                    && (STREAM_URL_PATTERN.matcher(reqUrl).find() || isVideoFetchDest || isGenericByteRange)
                                     && !SKIP_STREAM_PATTERN.matcher(reqUrl).find()
                                     && capturedStreams.size() < MAX_CAPTURED_STREAMS) {
                                 String reqReferer = targetUrl;
@@ -2661,9 +2723,9 @@ public class NativeBrowserPlugin extends Plugin {
                                                 if (!hasVerifiedRealRef[0]
                                                         && !pageCf
                                                         && !tapInFlightRef[0]
-                                                        && realTapCountRef[0] < 6
+                                                        && realTapCountRef[0] < 8
                                                         && (tapNow - startedAt) >= 500L
-                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1200L)) {
+                                                        && (lastRealTapAtRef[0] == 0L || (tapNow - lastRealTapAtRef[0]) >= 1150L)) {
                                                     int curW = wv.getWidth() > 0 ? wv.getWidth() : wPx;
                                                     int curH = wv.getHeight() > 0 ? wv.getHeight() : hPx;
                                                     JSONObject tapObj = obj.optJSONObject("tap");
