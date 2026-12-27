@@ -1348,11 +1348,71 @@ export function startWebVideoSubtitleTap(
     }
   };
 
+  const isVideoCorsSafeForMediaElementSource = (el: HTMLVideoElement): boolean => {
+    const srcAttr = (el.currentSrc || el.getAttribute('src') || '').trim();
+    if (!srcAttr) return false;
+    if (srcAttr.startsWith('blob:') || srcAttr.startsWith('data:')) return true;
+    if (el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials') return true;
+    try {
+      const resolved = new URL(srcAttr, window.location.href);
+      if (resolved.origin === window.location.origin) return true;
+      if (resolved.pathname.startsWith('/api/media-proxy')) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
   const attachMainVideoTap = (AudioCtx: typeof AudioContext) => {
     lookAheadActive = false;
     nonZeroSeen = false;
     playingSilentFrames = 0;
     clearBuffers();
+
+    // 1) Prefer non-destructive captureStream()/mozCaptureStream(): clones audio track without
+    // rerouting or muting the <video> element's native speaker output!
+    const capVideo = video as HTMLVideoElement & {
+      captureStream?: () => MediaStream;
+      mozCaptureStream?: () => MediaStream;
+    };
+    const captureFn =
+      typeof capVideo.captureStream === 'function'
+        ? () => capVideo.captureStream!()
+        : typeof capVideo.mozCaptureStream === 'function'
+          ? () => capVideo.mozCaptureStream!()
+          : null;
+    if (captureFn && isVideoCorsSafeForMediaElementSource(video)) {
+      try {
+        const stream = captureFn();
+        if (stream && stream.getAudioTracks().length > 0) {
+          const ctx = new AudioCtx();
+          shadowAudioCtx = ctx;
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
+          const streamSource = ctx.createMediaStreamSource(stream);
+          attachProcessorToSource(ctx, streamSource, video, AudioCtx);
+          callbacks.onStatus('监听日语语音中...', '云端日语字幕');
+          emitSyncState();
+          return;
+        }
+      } catch {
+        // Fall through to CORS-safe check below while keeping video speaker audio untouched
+      }
+    }
+
+    // 2) CRITICAL: Never call createMediaElementSource(video) on a cross-origin element without CORS!
+    // Per W3C Web Audio spec it permanently hijacks the speaker output and emits 100% silence until
+    // switching to native overlay playback.
+    if (!isVideoCorsSafeForMediaElementSource(video)) {
+      callbacks.onStatus(
+        isNativeApp
+          ? '已保持原声播放；该直链受跨域限制，点右上角「置顶悬浮」即可启用实时翻译'
+          : '已保持原声播放；该跨域视频轨受浏览器安全限制，请切换 HLS 线路或使用客户端'
+      );
+      return;
+    }
+
     try {
       let graph = videoAudioGraphCache.get(video);
       if (!graph) {
@@ -1371,15 +1431,15 @@ export function startWebVideoSubtitleTap(
     } catch {
       callbacks.onStatus(
         isNativeApp
-          ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
-          : '该跨域视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
+          ? '已保持原声播放；点右上角「置顶悬浮」即可启用原生翻译'
+          : '该视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
       );
     }
   };
 
   const attachProcessorToSource = (
     ctx: AudioContext,
-    source: MediaElementAudioSourceNode,
+    source: AudioNode,
     tapVideo: HTMLVideoElement,
     AudioCtxCtor: typeof AudioContext
   ) => {

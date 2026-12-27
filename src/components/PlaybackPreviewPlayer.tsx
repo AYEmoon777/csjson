@@ -143,6 +143,7 @@ interface PlaybackPreviewPlayerProps {
   youtubeMinimized?: boolean;
   youtubeTopOffset?: number;
   youtubeEnterNonce?: number;
+  youtubeOriginRect?: { x: number; y: number; width: number; height: number } | null;
   onYoutubeMinimizedChange?: (minimized: boolean) => void;
   onYoutubeCompanionStyle?: (style: {
     translateY: number;
@@ -150,6 +151,8 @@ interface PlaybackPreviewPlayerProps {
     pointerEvents: 'auto' | 'none';
     topPx: number;
     progress: number;
+    liveBottomPx?: number;
+    expandedBottomPx?: number;
   }) => void;
   onYoutubeCinemaBackdrop?: (style: YoutubeCinemaBackdropStyle) => void;
   onViewModeChange?: (mode: 'docked' | 'mini' | 'portrait_fs' | 'landscape_fs') => void;
@@ -232,6 +235,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     youtubeMinimized = false,
     youtubeTopOffset,
     youtubeEnterNonce,
+    youtubeOriginRect,
     onYoutubeMinimizedChange,
     onYoutubeCompanionStyle,
     onYoutubeCinemaBackdrop,
@@ -430,6 +434,21 @@ export const PlaybackPreviewPlayer = forwardRef<
   const ytModeRef = useRef(youtubeMode);
   ytModeRef.current = youtubeMode;
   const miniProgressBarRef = useRef<HTMLDivElement | null>(null);
+  const edgeScrubTrackRef = useRef<HTMLDivElement | null>(null);
+  const edgeScrubThumbRef = useRef<HTMLDivElement | null>(null);
+  const edgeScrubBubbleRef = useRef<HTMLDivElement | null>(null);
+  const edgeScrubDragRef = useRef<{
+    pointerId: number;
+    rectLeft: number;
+    rectWidth: number;
+    durSec: number;
+    ratio: number;
+    lastCommitAt: number;
+  } | null>(null);
+  const [edgeScrubbing, setEdgeScrubbing] = useState(false);
+  const ytOriginRectRef = useRef(youtubeOriginRect);
+  ytOriginRectRef.current = youtubeOriginRect;
+  const ytEnterAnimRafRef = useRef<number | null>(null);
   const controlsHideTimerRef = useRef<number | null>(null);
   const controlsVisibleRef = useRef(false);
   const isDraggingRef = useRef(false);
@@ -614,11 +633,17 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   const getHeaderHeight = useCallback(() => 0, []);
 
-  const updateMiniProgressBarDom = useCallback((ratio: number) => {
-    const bar = miniProgressBarRef.current;
-    if (!bar) return;
+  const updateMiniProgressBarDom = useCallback((ratio: number, force = false) => {
+    if (edgeScrubDragRef.current && !force) return;
     const clamped = Math.min(1, Math.max(0, Number.isFinite(ratio) ? ratio : 0));
-    bar.style.transform = `scaleX(${clamped.toFixed(4)})`;
+    const bar = miniProgressBarRef.current;
+    if (bar) {
+      bar.style.transform = `scaleX(${clamped.toFixed(4)})`;
+    }
+    const thumb = edgeScrubThumbRef.current;
+    if (thumb) {
+      thumb.style.left = `${(clamped * 100).toFixed(3)}%`;
+    }
   }, []);
 
   const revealControlsBriefly = useCallback((durationMs = 2800) => {
@@ -1058,6 +1083,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       window.cancelAnimationFrame(portraitAnimRafRef.current);
       portraitAnimRafRef.current = null;
     }
+    if (ytEnterAnimRafRef.current !== null) {
+      window.cancelAnimationFrame(ytEnterAnimRafRef.current);
+      ytEnterAnimRafRef.current = null;
+    }
   }, []);
 
   const applyYoutubeFrame = useCallback(
@@ -1112,6 +1141,8 @@ export const PlaybackPreviewPlayer = forwardRef<
         pointerEvents: companion.pointerEvents,
         topPx: Math.round(expRect.y + expRect.height),
         progress: p,
+        liveBottomPx: Math.round((frame.y + frame.videoHeight) * 10) / 10,
+        expandedBottomPx: Math.round((expRect.y + expRect.height) * 10) / 10,
       });
     },
     [isFullscreen, resolveYoutubeTopOffset, applyYoutubeBaseLayout, applyGpuBoxTransform]
@@ -2346,14 +2377,114 @@ export const PlaybackPreviewPlayer = forwardRef<
     ytProgressRef.current = 0;
     portraitProgressRef.current = 0;
     setIsFloating(false);
-    setYtEntering(true);
     applyYoutubeBaseLayout();
+
+    const origin = ytOriginRectRef.current;
+    const viewport = getViewportSize();
+    const topBarBottom = resolveYoutubeTopOffset();
+    const ar = aspectRatioRef.current || 16 / 9;
+    const dockedRect = getYoutubeExpandedRect({
+      viewport,
+      aspectRatio: ar,
+      topBarBottom,
+      headerHeight: 0,
+    });
+    const hasOrigin =
+      origin &&
+      Number.isFinite(origin.width) &&
+      Number.isFinite(origin.height) &&
+      origin.width > 24 &&
+      origin.height > 24 &&
+      origin.y < viewport.height &&
+      origin.y + origin.height > 0;
+
+    if (ytEnterAnimRafRef.current !== null) {
+      window.cancelAnimationFrame(ytEnterAnimRafRef.current);
+      ytEnterAnimRafRef.current = null;
+    }
+
+    const expBottom = Math.round(dockedRect.y + dockedRect.videoHeight);
+    if (hasOrigin && origin && cardRef.current) {
+      // Smooth GPU shared-rect flight from the double-tapped history card up into top-docked player
+      setYtEntering(false);
+      const startX = origin.x;
+      const startY = origin.y;
+      const startW = origin.width;
+      const startH = origin.height;
+      const endX = dockedRect.x;
+      const endY = dockedRect.y;
+      const endW = dockedRect.width;
+      const endH = dockedRect.videoHeight;
+      const durationMs = 340;
+      const startedAt = performance.now();
+
+      cardRef.current.style.willChange = 'transform, opacity';
+      cardRef.current.style.opacity = '0.94';
+      applyGpuBoxTransform({ x: startX, y: startY, width: startW, height: startH, borderRadius: 12 });
+      ytCompanionStyleRef.current?.({
+        translateY: 32,
+        opacity: 0,
+        pointerEvents: 'none',
+        topPx: expBottom,
+        progress: 0,
+        liveBottomPx: expBottom,
+        expandedBottomPx: expBottom,
+      });
+
+      const step = (now: number) => {
+        const rawT = Math.min(1, (now - startedAt) / durationMs);
+        const eased = 1 - Math.pow(1 - rawT, 3.2);
+        const cx = startX + (endX - startX) * eased;
+        const cy = startY + (endY - startY) * eased;
+        const cw = startW + (endW - startW) * eased;
+        const ch = startH + (endH - startH) * eased;
+        const br = 12 * (1 - eased);
+        applyGpuBoxTransform({ x: cx, y: cy, width: cw, height: ch, borderRadius: br });
+        if (cardRef.current) {
+          cardRef.current.style.opacity = (0.94 + 0.06 * eased).toFixed(3);
+        }
+        const compT = Math.max(0, Math.min(1, (rawT - 0.14) / 0.86));
+        const compEased = 1 - Math.pow(1 - compT, 2.6);
+        ytCompanionStyleRef.current?.({
+          translateY: Math.round((1 - compEased) * 32 * 10) / 10,
+          opacity: Math.round(compEased * 1000) / 1000,
+          pointerEvents: compEased > 0.7 ? 'auto' : 'none',
+          topPx: expBottom,
+          progress: 0,
+          liveBottomPx: expBottom,
+          expandedBottomPx: expBottom,
+        });
+        if (rawT < 1) {
+          ytEnterAnimRafRef.current = window.requestAnimationFrame(step);
+        } else {
+          ytEnterAnimRafRef.current = null;
+          if (cardRef.current) {
+            cardRef.current.style.opacity = '';
+            cardRef.current.style.willChange = 'auto';
+          }
+          applyYoutubeFrame(0);
+        }
+      };
+      ytEnterAnimRafRef.current = window.requestAnimationFrame(step);
+      revealControlsBriefly(2600);
+      return () => {
+        if (ytEnterAnimRafRef.current !== null) {
+          window.cancelAnimationFrame(ytEnterAnimRafRef.current);
+          ytEnterAnimRafRef.current = null;
+        }
+        if (cardRef.current) {
+          cardRef.current.style.opacity = '';
+        }
+      };
+    }
+
+    setYtEntering(true);
     applyYoutubeFrame(0);
-    // Briefly reveal the bright-white controls (play/pause, close, seekbar, fullscreen) on video start
+    // Briefly reveal the bright-white controls (play/pause, close, fullscreen) on video start
     revealControlsBriefly(2600);
-    const t = window.setTimeout(() => setYtEntering(false), 240);
+    const t = window.setTimeout(() => setYtEntering(false), 260);
     return () => window.clearTimeout(t);
-  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame, revealControlsBriefly]);
+  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame, applyGpuBoxTransform, resolveYoutubeTopOffset, revealControlsBriefly]);
 
   // Sync progress line smoothly on mount / source change using pure GPU scaleX
   useEffect(() => {
@@ -5008,123 +5139,141 @@ export const PlaybackPreviewPlayer = forwardRef<
                     const safeMax = Math.max(1, durSec);
                     const safeCur = Math.min(safeMax, Math.max(0, curSec));
                     const canScrub = durSec > 0;
+                    const isDockedEdgeBarMode = youtubeMode && !isFullscreen && !isFloating;
                     return (
-                      <div className="flex items-center gap-2" data-no-yt-drag="true">
-                        <span
-                          className={`text-[10.5px] font-mono tabular-nums text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0 ${
-                            nativeSeeking ? 'font-semibold' : ''
-                          }`}
-                        >
-                          {formatDurationMs(safeCur * 1000)}
-                        </span>
-                        <input
-                          type="range"
-                          min={0}
-                          max={Math.round(safeMax * 1000)}
-                          value={canScrub ? Math.round(safeCur * 1000) : 0}
-                          disabled={!canScrub}
-                          aria-label="播放进度"
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            if (!canScrub) return;
-                            if (controlsHideTimerRef.current !== null) {
-                              window.clearTimeout(controlsHideTimerRef.current);
-                              controlsHideTimerRef.current = null;
-                            }
-                            if (useSingleNativeEngine) {
-                              nativeSeekingRef.current = true;
-                              setNativeSeeking(true);
-                            } else {
-                              webSeekingRef.current = true;
-                            }
-                          }}
-                          onTouchStart={(e) => {
-                            e.stopPropagation();
-                            if (!canScrub) return;
-                            if (controlsHideTimerRef.current !== null) {
-                              window.clearTimeout(controlsHideTimerRef.current);
-                              controlsHideTimerRef.current = null;
-                            }
-                            if (useSingleNativeEngine) {
-                              nativeSeekingRef.current = true;
-                              setNativeSeeking(true);
-                            } else {
-                              webSeekingRef.current = true;
-                            }
-                          }}
-                          onChange={(e) => {
-                            e.stopPropagation();
-                            if (!canScrub) return;
-                            const nextMs = Number(e.target.value);
-                            if (useSingleNativeEngine) {
-                              setNativePosMs(nextMs);
-                              lastPlayedPosMsRef.current = nextMs;
-                            } else {
-                              const nextSec = nextMs / 1000;
-                              setWebPosSec(nextSec);
-                              if (videoRef.current && !webSeekingRef.current) {
-                                try {
-                                  videoRef.current.currentTime = nextSec;
-                                } catch {
-                                  // ignore
+                      <div
+                        className={`flex items-center ${isDockedEdgeBarMode ? 'justify-between' : ''} gap-2`}
+                        data-no-yt-drag="true"
+                      >
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            className={`text-[10.5px] font-mono tabular-nums text-white/95 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0 ${
+                              nativeSeeking || edgeScrubbing ? 'font-semibold' : ''
+                            }`}
+                          >
+                            {formatDurationMs(safeCur * 1000)}
+                          </span>
+                          {isDockedEdgeBarMode && (
+                            <>
+                              <span className="text-[10px] text-white/55">/</span>
+                              <span className="text-[10.5px] font-mono tabular-nums text-white/80 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0">
+                                {durSec > 0 ? formatDurationMs(durSec * 1000) : isLiveStream ? '直播' : '--:--'}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        {!isDockedEdgeBarMode && (
+                          <>
+                            <input
+                              type="range"
+                              min={0}
+                              max={Math.round(safeMax * 1000)}
+                              value={canScrub ? Math.round(safeCur * 1000) : 0}
+                              disabled={!canScrub}
+                              aria-label="播放进度"
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                if (!canScrub) return;
+                                if (controlsHideTimerRef.current !== null) {
+                                  window.clearTimeout(controlsHideTimerRef.current);
+                                  controlsHideTimerRef.current = null;
                                 }
-                              }
-                            }
-                          }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            if (!canScrub) return;
-                            const nextMs = Number((e.target as HTMLInputElement).value);
-                            if (useSingleNativeEngine) {
-                              nativeSeekingRef.current = false;
-                              setNativeSeeking(false);
-                              lastPlayedPosMsRef.current = nextMs;
-                              void controlNativeFloatingPip('seek', nextMs);
-                            } else {
-                              webSeekingRef.current = false;
-                              if (videoRef.current) {
-                                try {
-                                  videoRef.current.currentTime = nextMs / 1000;
-                                } catch {
-                                  // ignore
+                                if (useSingleNativeEngine) {
+                                  nativeSeekingRef.current = true;
+                                  setNativeSeeking(true);
+                                } else {
+                                  webSeekingRef.current = true;
                                 }
-                              }
-                            }
-                            revealControlsBriefly();
-                          }}
-                          onTouchEnd={(e) => {
-                            e.stopPropagation();
-                            if (!canScrub) return;
-                            const nextMs = Number((e.target as HTMLInputElement).value);
-                            if (useSingleNativeEngine) {
-                              nativeSeekingRef.current = false;
-                              setNativeSeeking(false);
-                              lastPlayedPosMsRef.current = nextMs;
-                              void controlNativeFloatingPip('seek', nextMs);
-                            } else {
-                              webSeekingRef.current = false;
-                              if (videoRef.current) {
-                                try {
-                                  videoRef.current.currentTime = nextMs / 1000;
-                                } catch {
-                                  // ignore
+                              }}
+                              onTouchStart={(e) => {
+                                e.stopPropagation();
+                                if (!canScrub) return;
+                                if (controlsHideTimerRef.current !== null) {
+                                  window.clearTimeout(controlsHideTimerRef.current);
+                                  controlsHideTimerRef.current = null;
                                 }
-                              }
-                            }
-                            revealControlsBriefly();
-                          }}
-                          onPointerCancel={() => {
-                            nativeSeekingRef.current = false;
-                            webSeekingRef.current = false;
-                            setNativeSeeking(false);
-                          }}
-                          className={`flex-1 h-1 accent-white touch-none ${
-                            canScrub ? 'cursor-pointer' : 'cursor-default opacity-50'
-                          }`}
-                        />
-                        <span className="text-[10.5px] font-mono tabular-nums text-white/80 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0">
-                          {durSec > 0 ? formatDurationMs(durSec * 1000) : isLiveStream ? '直播' : '--:--'}
-                        </span>
+                                if (useSingleNativeEngine) {
+                                  nativeSeekingRef.current = true;
+                                  setNativeSeeking(true);
+                                } else {
+                                  webSeekingRef.current = true;
+                                }
+                              }}
+                              onChange={(e) => {
+                                e.stopPropagation();
+                                if (!canScrub) return;
+                                const nextMs = Number(e.target.value);
+                                if (useSingleNativeEngine) {
+                                  setNativePosMs(nextMs);
+                                  lastPlayedPosMsRef.current = nextMs;
+                                } else {
+                                  const nextSec = nextMs / 1000;
+                                  setWebPosSec(nextSec);
+                                  if (videoRef.current && !webSeekingRef.current) {
+                                    try {
+                                      videoRef.current.currentTime = nextSec;
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                }
+                              }}
+                              onPointerUp={(e) => {
+                                e.stopPropagation();
+                                if (!canScrub) return;
+                                const nextMs = Number((e.target as HTMLInputElement).value);
+                                if (useSingleNativeEngine) {
+                                  nativeSeekingRef.current = false;
+                                  setNativeSeeking(false);
+                                  lastPlayedPosMsRef.current = nextMs;
+                                  void controlNativeFloatingPip('seek', nextMs);
+                                } else {
+                                  webSeekingRef.current = false;
+                                  if (videoRef.current) {
+                                    try {
+                                      videoRef.current.currentTime = nextMs / 1000;
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                }
+                                revealControlsBriefly();
+                              }}
+                              onTouchEnd={(e) => {
+                                e.stopPropagation();
+                                if (!canScrub) return;
+                                const nextMs = Number((e.target as HTMLInputElement).value);
+                                if (useSingleNativeEngine) {
+                                  nativeSeekingRef.current = false;
+                                  setNativeSeeking(false);
+                                  lastPlayedPosMsRef.current = nextMs;
+                                  void controlNativeFloatingPip('seek', nextMs);
+                                } else {
+                                  webSeekingRef.current = false;
+                                  if (videoRef.current) {
+                                    try {
+                                      videoRef.current.currentTime = nextMs / 1000;
+                                    } catch {
+                                      // ignore
+                                    }
+                                  }
+                                }
+                                revealControlsBriefly();
+                              }}
+                              onPointerCancel={() => {
+                                nativeSeekingRef.current = false;
+                                webSeekingRef.current = false;
+                                setNativeSeeking(false);
+                              }}
+                              className={`flex-1 h-1 accent-white touch-none ${
+                                canScrub ? 'cursor-pointer' : 'cursor-default opacity-50'
+                              }`}
+                            />
+                            <span className="text-[10.5px] font-mono tabular-nums text-white/80 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] shrink-0">
+                              {durSec > 0 ? formatDurationMs(durSec * 1000) : isLiveStream ? '直播' : '--:--'}
+                            </span>
+                          </>
+                        )}
 
                         {/* Fullscreen icon shown INSIDE bottom-right corner ONLY when top-docked (enters sensor-landscape fullscreen) */}
                         {!isFullscreen && (
@@ -5178,16 +5327,173 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* Whisper-thin always-on progress line along bottom edge when overlay controls are hidden */}
-            {!controlsVisible && !isFullscreen && !errorMsg && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/20 z-10">
+            {/* Always-on full-width bottom-edge interactive seek/scrub progress bar (docked) or passive hairline (mini) */}
+            {!isFullscreen && !errorMsg && (() => {
+              const isInteractiveEdge = youtubeMode && !isFloating;
+              const liveDurSec = useSingleNativeEngine
+                ? nativeDurMs / 1000
+                : videoRef.current && Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
+                  ? videoRef.current.duration
+                  : webDurSec;
+              const canEdgeScrub = isInteractiveEdge && liveDurSec > 0;
+              const updateBubbleAtRatio = (ratio: number, durSec: number) => {
+                const clamped = Math.min(1, Math.max(0, ratio));
+                updateMiniProgressBarDom(clamped, true);
+                const bubble = edgeScrubBubbleRef.current;
+                if (bubble) {
+                  const pct = Math.min(88, Math.max(12, clamped * 100));
+                  bubble.style.left = `${pct.toFixed(2)}%`;
+                  bubble.textContent = `${formatDurationMs(clamped * durSec * 1000)} / ${formatDurationMs(durSec * 1000)}`;
+                }
+              };
+              const resolveRatioFromClientX = (clientX: number, rectLeft: number, rectWidth: number) =>
+                Math.min(1, Math.max(0, (clientX - rectLeft) / Math.max(1, rectWidth)));
+
+              if (!isInteractiveEdge) {
+                if (controlsVisible) return null;
+                return (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-white/20 z-10">
+                    <div
+                      ref={miniProgressBarRef}
+                      className="h-full w-full bg-white/90 origin-left"
+                      style={{ transform: 'scaleX(0)' }}
+                    />
+                  </div>
+                );
+              }
+
+              return (
                 <div
-                  ref={miniProgressBarRef}
-                  className="h-full w-full bg-white/90 origin-left"
-                  style={{ transform: 'scaleX(0)' }}
-                />
-              </div>
-            )}
+                  ref={edgeScrubTrackRef}
+                  data-testid="docked-edge-seekbar"
+                  data-no-yt-drag="true"
+                  role="slider"
+                  aria-label="底部边缘播放进度条"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.round(Math.max(0, liveDurSec))}
+                  aria-valuenow={Math.round(
+                    useSingleNativeEngine ? nativePosMs / 1000 : webPosSec
+                  )}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    if (!canEdgeScrub || e.button !== 0) return;
+                    const rect = edgeScrubTrackRef.current?.getBoundingClientRect();
+                    if (!rect || rect.width <= 4) return;
+                    const durSec =
+                      useSingleNativeEngine
+                        ? nativeDurMs / 1000
+                        : videoRef.current && Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
+                          ? videoRef.current.duration
+                          : webDurSec;
+                    if (durSec <= 0) return;
+
+                    if (controlsHideTimerRef.current !== null) {
+                      window.clearTimeout(controlsHideTimerRef.current);
+                      controlsHideTimerRef.current = null;
+                    }
+                    const pointerId = e.pointerId;
+                    const initRatio = resolveRatioFromClientX(e.clientX, rect.left, rect.width);
+                    edgeScrubDragRef.current = {
+                      pointerId,
+                      rectLeft: rect.left,
+                      rectWidth: rect.width,
+                      durSec,
+                      ratio: initRatio,
+                      lastCommitAt: 0,
+                    };
+                    if (useSingleNativeEngine) {
+                      nativeSeekingRef.current = true;
+                      setNativeSeeking(true);
+                    } else {
+                      webSeekingRef.current = true;
+                    }
+                    setEdgeScrubbing(true);
+                    updateBubbleAtRatio(initRatio, durSec);
+
+                    try {
+                      e.currentTarget.setPointerCapture(pointerId);
+                    } catch {
+                      // fallback to window listeners below
+                    }
+
+                    const onMove = (ev: PointerEvent) => {
+                      const d = edgeScrubDragRef.current;
+                      if (!d || ev.pointerId !== pointerId) return;
+                      const r = resolveRatioFromClientX(ev.clientX, d.rectLeft, d.rectWidth);
+                      d.ratio = r;
+                      updateBubbleAtRatio(r, d.durSec);
+                      const now = performance.now();
+                      if (now - d.lastCommitAt > 120) {
+                        d.lastCommitAt = now;
+                        if (useSingleNativeEngine) {
+                          const targetMs = Math.round(r * d.durSec * 1000);
+                          setNativePosMs(targetMs);
+                          lastPlayedPosMsRef.current = targetMs;
+                        } else {
+                          setWebPosSec(r * d.durSec);
+                        }
+                      }
+                    };
+                    const finish = (ev: PointerEvent) => {
+                      const d = edgeScrubDragRef.current;
+                      if (!d || ev.pointerId !== pointerId) return;
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', finish);
+                      window.removeEventListener('pointercancel', finish);
+                      const finalRatio = resolveRatioFromClientX(ev.clientX, d.rectLeft, d.rectWidth);
+                      const targetSec = finalRatio * d.durSec;
+                      edgeScrubDragRef.current = null;
+                      setEdgeScrubbing(false);
+                      nativeSeekingRef.current = false;
+                      webSeekingRef.current = false;
+                      setNativeSeeking(false);
+                      updateMiniProgressBarDom(finalRatio, true);
+                      commitSeekToSec(targetSec);
+                      if (controlsVisibleRef.current) {
+                        revealControlsBriefly();
+                      }
+                    };
+                    window.addEventListener('pointermove', onMove, { passive: true });
+                    window.addEventListener('pointerup', finish, { passive: true });
+                    window.addEventListener('pointercancel', finish, { passive: true });
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none ${
+                    canEdgeScrub ? 'cursor-pointer' : 'pointer-events-none'
+                  }`}
+                >
+                  {/* Floating time preview pill while scrubbing the bottom edge */}
+                  <div
+                    ref={edgeScrubBubbleRef}
+                    className={`pointer-events-none absolute -top-6 -translate-x-1/2 px-2 py-0.5 rounded-md bg-slate-950/88 text-white text-[10.5px] font-mono tabular-nums whitespace-nowrap shadow-md border border-white/15 transition-opacity duration-150 ${
+                      edgeScrubbing ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  />
+                  {/* Thin full-width track flush along the player's bottom edge */}
+                  <div
+                    className={`relative w-full transition-[height] duration-150 ${
+                      edgeScrubbing ? 'h-[4px] bg-white/35' : 'h-[2.5px] bg-white/22'
+                    }`}
+                  >
+                    <div
+                      ref={miniProgressBarRef}
+                      className={`h-full w-full origin-left ${
+                        edgeScrubbing ? 'bg-blue-400' : 'bg-blue-500/95'
+                      }`}
+                      style={{ transform: 'scaleX(0)' }}
+                    />
+                    {/* Crisp scrub thumb shown while dragging */}
+                    <div
+                      ref={edgeScrubThumbRef}
+                      className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-2 ring-blue-500 shadow transition-transform duration-150 ${
+                        edgeScrubbing ? 'h-3 w-3 scale-100 opacity-100' : 'h-2.5 w-2.5 scale-50 opacity-0'
+                      }`}
+                      style={{ left: '0%' }}
+                    />
+                  </div>
+                </div>
+              );
+            })()}
 
             {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay with 60fps KTV karaoke highlight */}
             {!useSingleNativeEngine &&

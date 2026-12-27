@@ -81,6 +81,7 @@ import {
   getResumeTargetPageUrl,
   loadTagColorMap,
   loadWatchHistory,
+  markWatchHistorySliced,
   mergeWatchHistoryItems,
   parseWatchHistoryImportText,
   removeWatchHistoryItem,
@@ -217,6 +218,7 @@ export default function App() {
     youtubeMode?: boolean;
     youtubeMinimized?: boolean;
     youtubeEnterNonce?: number;
+    youtubeOriginRect?: { x: number; y: number; width: number; height: number } | null;
     seriesCatalog?: SeriesCatalog;
     activeDetailUrl?: string;
     siteId?: string;
@@ -381,24 +383,54 @@ export default function App() {
       pointerEvents: 'auto' | 'none';
       topPx: number;
       progress: number;
+      liveBottomPx?: number;
+      expandedBottomPx?: number;
     }) => {
       const nextTop = Math.round(style.topPx);
       if (Number.isFinite(nextTop) && nextTop > 0) {
         lastCompanionTopRef.current = nextTop;
       }
+      const hasLiveBottom =
+        typeof style.liveBottomPx === 'number' &&
+        Number.isFinite(style.liveBottomPx) &&
+        typeof style.expandedBottomPx === 'number' &&
+        Number.isFinite(style.expandedBottomPx);
+      const attachedDeltaY = hasLiveBottom
+        ? Math.max(0, style.liveBottomPx! - style.expandedBottomPx!)
+        : style.translateY;
+      const drawerFadeOpacity =
+        style.progress <= 0
+          ? style.opacity
+          : Math.max(0, 1 - Math.pow(Math.min(1, style.progress / 0.72), 1.25));
+
       const panel = companionPanelRef.current;
       if (!panel) {
         if (Number.isFinite(nextTop) && nextTop > 0) {
           setCompanionTopPx((prev) => (Math.abs(prev - nextTop) >= 1 ? nextTop : prev));
         }
-        return;
+      } else {
+        if (Number.isFinite(nextTop) && nextTop > 0) {
+          panel.style.top = `${nextTop}px`;
+        }
+        panel.style.transform = `translate3d(0, ${(style.progress > 0 ? attachedDeltaY : style.translateY).toFixed(1)}px, 0) scale(1)`;
+        panel.style.opacity = style.opacity.toFixed(3);
+        panel.style.pointerEvents = style.pointerEvents;
       }
-      if (Number.isFinite(nextTop) && nextTop > 0) {
-        panel.style.top = `${nextTop}px`;
+
+      // Keep open VideoDetailDrawer top edge glued synchronously to docked player bottom edge
+      const dockedDrawerRoot = document.querySelector<HTMLElement>(
+        '[data-docked-detail-drawer-root="true"]'
+      );
+      if (dockedDrawerRoot) {
+        if (Number.isFinite(nextTop) && nextTop > 0) {
+          dockedDrawerRoot.style.top = `${nextTop}px`;
+        }
+        const dy = style.progress > 0 ? attachedDeltaY : style.translateY;
+        dockedDrawerRoot.style.transform =
+          Math.abs(dy) < 0.2 ? 'translate3d(0, 0px, 0)' : `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+        dockedDrawerRoot.style.opacity = drawerFadeOpacity.toFixed(3);
+        dockedDrawerRoot.style.pointerEvents = style.progress > 0.08 ? 'none' : '';
       }
-      panel.style.transform = `translate3d(0, ${style.translateY.toFixed(1)}px, 0) scale(1)`;
-      panel.style.opacity = style.opacity.toFixed(3);
-      panel.style.pointerEvents = style.pointerEvents;
     },
     []
   );
@@ -1241,6 +1273,21 @@ export default function App() {
     );
   }
 
+  const handleMarkHistorySliced = useCallback(
+    (query: {
+      detailUrl?: string;
+      pageUrl?: string;
+      streamUrl?: string;
+      siteId?: string;
+      siteUrl?: string;
+      title?: string;
+      seriesKey?: string;
+    }) => {
+      setWatchHistory((prev) => markWatchHistorySliced(prev, query));
+    },
+    []
+  );
+
   function handleDeleteWatchHistoryItem(id: string) {
     setWatchHistory((prev) => removeWatchHistoryItem(prev, id));
     // Only remove this video's cached cover image; NEVER clear site cookies so sibling videos stay verified
@@ -1468,6 +1515,7 @@ export default function App() {
     cookie?: string;
     initialSeekSeconds: number;
     attemptedFallback: boolean;
+    originRect?: { x: number; y: number; width: number; height: number } | null;
   }) {
     if (!params.streamUrl || !/^(https?:\/\/|\/api\/)/i.test(params.streamUrl)) {
       showNotice('捕获的视频流地址无效，请重试');
@@ -1518,6 +1566,7 @@ export default function App() {
       youtubeMode: true,
       youtubeMinimized: false,
       youtubeEnterNonce: Date.now(),
+      youtubeOriginRect: params.originRect ?? null,
       seriesCatalog: getSeriesCatalogForItem(params.item),
       activeDetailUrl: params.item.detailUrl || getResumeTargetPageUrl(params.item) || undefined,
       siteId: params.item.siteId,
@@ -1553,7 +1602,12 @@ export default function App() {
 
   async function handleResumeWatchHistory(
     item: WatchHistoryItem,
-    options?: { fromStart?: boolean; forceRefresh?: boolean; skipDirect?: boolean }
+    options?: {
+      fromStart?: boolean;
+      forceRefresh?: boolean;
+      skipDirect?: boolean;
+      originRect?: { x: number; y: number; width: number; height: number } | null;
+    }
   ) {
     const myToken = ++historyResumeTokenRef.current;
     const seekSec = options?.fromStart || item.completed ? 0 : Math.max(0, item.currentTimeSeconds);
@@ -1589,6 +1643,7 @@ export default function App() {
         streamType: item.streamType || 'hls',
         initialSeekSeconds: seekSec,
         attemptedFallback: false,
+        originRect: options?.originRect ?? null,
       });
       if (seekSec >= 2) {
         showNotice(`正在从 ${formatHistoryTime(seekSec)} 继续播放`);
@@ -1688,6 +1743,7 @@ export default function App() {
             cookie: best.cookie,
             initialSeekSeconds: seekSec,
             attemptedFallback: true,
+            originRect: options?.originRect ?? null,
           });
           showNotice(
             seekSec >= 2
@@ -1785,6 +1841,7 @@ export default function App() {
             cookie: bestFromBrowser.cookie,
             initialSeekSeconds: seekSec,
             attemptedFallback: true,
+            originRect: options?.originRect ?? null,
           });
           showNotice(
             seekSec >= 2
@@ -1844,6 +1901,7 @@ export default function App() {
               cookie: bestPost.cookie || brRes.cookies,
               initialSeekSeconds: seekSec,
               attemptedFallback: true,
+              originRect: options?.originRect ?? null,
             });
             showNotice(
               seekSec >= 2
@@ -2306,6 +2364,7 @@ export default function App() {
                 youtubeMinimized={Boolean(historyPlayerState.youtubeMinimized)}
                 youtubeTopOffset={topBarBottom}
                 youtubeEnterNonce={historyPlayerState.youtubeEnterNonce}
+                youtubeOriginRect={historyPlayerState.youtubeOriginRect}
                 onYoutubeCompanionStyle={handleYoutubeCompanionStyle}
                 onYoutubeCinemaBackdrop={handleYoutubeCinemaBackdrop}
                 onYoutubeMinimizedChange={(minimized) => {
@@ -2465,6 +2524,8 @@ export default function App() {
             activeGlobalStreamUrl={historyPlayerState?.rawUrl || null}
             activeGlobalStreamReady={globalPlayerReady}
             historyCount={watchHistory.length}
+            watchHistory={watchHistory}
+            onMarkHistorySliced={handleMarkHistorySliced}
             onOpenHistoryDrawer={() => {
               setHistoryDrawerOpen(true);
               setHistoryDrawerOpenRev((n) => n + 1);

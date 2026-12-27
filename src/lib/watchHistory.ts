@@ -163,6 +163,7 @@ export interface WatchHistoryItem {
   lastWatchedAt: string;
   tags?: string[];
   notes?: string[];
+  slicedAt?: string;
 }
 
 export interface WatchHistoryUpsertInput {
@@ -195,6 +196,7 @@ export interface WatchHistoryUpsertInput {
   incrementWatchCount?: boolean;
   tags?: string[];
   notes?: string[];
+  slicedAt?: string;
   nowIso?: string;
 }
 
@@ -779,6 +781,9 @@ export function upsertWatchHistory(
     lastWatchedAt: nowIso,
     tags: mergeUniqueTags(existing?.tags, input.tags),
     notes: mergeUniqueNotes(existing?.notes, input.notes),
+    ...(sanitizeOptionalString(input.slicedAt) ?? existing?.slicedAt
+      ? { slicedAt: sanitizeOptionalString(input.slicedAt) ?? existing?.slicedAt }
+      : {}),
   };
 
   // Remove existing match AND any stray legacy episode rows belonging to the same seriesKey
@@ -858,6 +863,85 @@ export function removeWatchHistoryItem(
   id: string
 ): WatchHistoryItem[] {
   return items.filter((item) => item.id !== id);
+}
+
+export function findWatchHistoryMatch(
+  items: WatchHistoryItem[],
+  query: {
+    id?: string;
+    detailUrl?: string;
+    pageUrl?: string;
+    streamUrl?: string;
+    siteId?: string;
+    siteUrl?: string;
+    title?: string;
+    seriesKey?: string;
+  }
+): WatchHistoryItem | undefined {
+  if (!items.length) return undefined;
+  if (query.id) {
+    const byId = items.find((item) => item.id === query.id);
+    if (byId) return byId;
+  }
+  const computedSeriesKey = deriveSeriesKey(query);
+  if (computedSeriesKey) {
+    const bySeries = items.find(
+      (item) => item.seriesKey === computedSeriesKey || deriveSeriesKey(item) === computedSeriesKey
+    );
+    if (bySeries) return bySeries;
+  }
+  const targetDetail = normalizeStableUrl(query.detailUrl);
+  if (targetDetail) {
+    const byDetail = items.find(
+      (item) =>
+        normalizeStableUrl(item.detailUrl) === targetDetail ||
+        normalizeStableUrl(item.pageUrl) === targetDetail
+    );
+    if (byDetail) return byDetail;
+  }
+  const targetPage = normalizeStableUrl(query.pageUrl);
+  if (targetPage) {
+    const byPage = items.find(
+      (item) =>
+        normalizeStableUrl(item.pageUrl) === targetPage ||
+        normalizeStableUrl(item.detailUrl) === targetPage
+    );
+    if (byPage) return byPage;
+  }
+  const targetStream = normalizeStableUrl(query.streamUrl);
+  if (targetStream) {
+    const byStream = items.find((item) => normalizeStableUrl(item.streamUrl) === targetStream);
+    if (byStream) return byStream;
+  }
+  const key = buildWatchHistoryKey({
+    title: query.title || 'untitled',
+    siteUrl: query.siteUrl,
+    detailUrl: query.detailUrl,
+    pageUrl: query.pageUrl,
+    streamUrl: query.streamUrl,
+  });
+  return items.find((item) => item.id === key);
+}
+
+export function markWatchHistorySliced(
+  items: WatchHistoryItem[],
+  query: {
+    id?: string;
+    detailUrl?: string;
+    pageUrl?: string;
+    streamUrl?: string;
+    siteId?: string;
+    siteUrl?: string;
+    title?: string;
+    seriesKey?: string;
+    nowIso?: string;
+  }
+): WatchHistoryItem[] {
+  const matched = findWatchHistoryMatch(items, query);
+  if (!matched) return items;
+  if (matched.slicedAt) return items;
+  const iso = query.nowIso || new Date().toISOString();
+  return items.map((item) => (item.id === matched.id ? { ...item, slicedAt: iso } : item));
 }
 
 export function filterWatchHistory(

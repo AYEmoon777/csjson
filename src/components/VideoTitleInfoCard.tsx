@@ -214,9 +214,6 @@ export function VideoTitleInfoCard({
           onSelectEpisode
             ? async (ep, sourceLabel) => {
                 const res = await onSelectEpisode(ep, sourceLabel);
-                if (res === true) {
-                  setDrawerOpen(false);
-                }
                 return res === true;
               }
             : undefined

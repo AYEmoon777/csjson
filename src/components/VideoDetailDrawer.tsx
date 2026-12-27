@@ -748,8 +748,9 @@ export function VideoDetailDrawer({
       aria-modal="true"
       aria-label={`${displayTitle} 视频详情`}
       data-testid="yt-video-detail-drawer-root"
-      style={{ top: `${anchorTopPx}px` }}
-      className="fixed left-0 right-0 bottom-0 z-[70] overflow-hidden flex justify-center"
+      data-docked-detail-drawer-root={isDockedAnchor ? 'true' : undefined}
+      style={{ top: `${anchorTopPx}px`, transformOrigin: 'top center', willChange: isDockedAnchor ? 'transform, opacity' : undefined }}
+      className={`fixed left-0 right-0 bottom-0 ${isDockedAnchor ? 'z-[38]' : 'z-[70]'} overflow-hidden flex justify-center`}
     >
       {/* Soft dim backdrop */}
       <div

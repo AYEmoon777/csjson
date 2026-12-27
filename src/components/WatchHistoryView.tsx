@@ -74,7 +74,11 @@ interface WatchHistoryViewProps {
   posterSyncVersionByHost?: Record<string, number>;
   onResumePlay: (
     item: WatchHistoryItem,
-    options?: { fromStart?: boolean; forceRefresh?: boolean }
+    options?: {
+      fromStart?: boolean;
+      forceRefresh?: boolean;
+      originRect?: { x: number; y: number; width: number; height: number } | null;
+    }
   ) => void;
   onOpenInWorkbench: (item: WatchHistoryItem) => void;
   onOpenInBrowser: (url: string, useProxy?: boolean) => void;
@@ -732,7 +736,7 @@ export function WatchHistoryView({
     saveWatchHistoryLayout(next);
   }
 
-  function triggerResumeWithFeedback(item: WatchHistoryItem) {
+  function triggerResumeWithFeedback(item: WatchHistoryItem, sourceEl?: HTMLElement | null) {
     if (singleTapHintTimerRef.current !== null) {
       window.clearTimeout(singleTapHintTimerRef.current);
       singleTapHintTimerRef.current = null;
@@ -743,7 +747,19 @@ export function WatchHistoryView({
     pulseTimerRef.current = window.setTimeout(() => {
       setPulseId((cur) => (cur === item.id ? null : cur));
     }, 620);
-    onResumePlay(item, { fromStart: item.completed });
+    let originRect: { x: number; y: number; width: number; height: number } | null = null;
+    if (sourceEl) {
+      const r = sourceEl.getBoundingClientRect();
+      if (r.width > 24 && r.height > 24) {
+        originRect = {
+          x: Math.round(r.left),
+          y: Math.round(r.top),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        };
+      }
+    }
+    onResumePlay(item, { fromStart: item.completed, originRect });
   }
 
   function showSingleTapHint(id: string) {
@@ -786,7 +802,7 @@ export function WatchHistoryView({
     ) {
       lastTapRef.current = null;
       e.preventDefault();
-      triggerResumeWithFeedback(item);
+      triggerResumeWithFeedback(item, e.currentTarget as HTMLElement);
       return;
     }
     lastTapRef.current = { id: item.id, time: now, x, y };
@@ -1215,11 +1231,11 @@ export function WatchHistoryView({
                   onTouchStart={handleCoverTouchStart}
                   onTouchMove={handleCoverTouchMove}
                   onTouchEnd={(e) => handleCoverTouchEnd(item, e)}
-                  onDoubleClick={() => triggerResumeWithFeedback(item)}
+                  onDoubleClick={(e) => triggerResumeWithFeedback(item, e.currentTarget)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      triggerResumeWithFeedback(item);
+                      triggerResumeWithFeedback(item, e.currentTarget);
                     }
                   }}
                   className={`relative w-full overflow-hidden bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 ${

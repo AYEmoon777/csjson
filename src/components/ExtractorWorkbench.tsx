@@ -154,7 +154,7 @@ import {
   type VideoSliceItem,
 } from '../lib/videoSlices';
 import { matchEpisodeLocation, mergeSeriesCatalogs } from '../lib/seriesTemplate';
-import { deriveSeriesKey } from '../lib/watchHistory';
+import { deriveSeriesKey, findWatchHistoryMatch } from '../lib/watchHistory';
 import {
   findMatchingSiteMemory,
   isSitePlayableVerified,
@@ -258,6 +258,16 @@ interface ExtractorWorkbenchProps {
   pendingHistoryInspect?: { detailUrl?: string; siteUrl?: string; triggerId: number } | null;
   onConsumePendingHistoryInspect?: () => void;
   historyCount?: number;
+  watchHistory?: import('../lib/watchHistory').WatchHistoryItem[];
+  onMarkHistorySliced?: (query: {
+    detailUrl?: string;
+    pageUrl?: string;
+    streamUrl?: string;
+    siteId?: string;
+    siteUrl?: string;
+    title?: string;
+    seriesKey?: string;
+  }) => void;
   onOpenHistoryDrawer?: () => void;
   onRegisterSeriesController?: (ctrl: WorkbenchSeriesController | null) => void;
   onOpenGlobalPlayer?: (session: {
@@ -324,6 +334,8 @@ export function ExtractorWorkbench({
   pendingHistoryInspect = null,
   onConsumePendingHistoryInspect,
   historyCount = 0,
+  watchHistory = [],
+  onMarkHistorySliced,
   onOpenHistoryDrawer,
   onRegisterSeriesController,
   onOpenGlobalPlayer,
@@ -381,6 +393,10 @@ export function ExtractorWorkbench({
 
   const sitesRef = useRef(sites);
   sitesRef.current = sites;
+  const watchHistoryRef = useRef(watchHistory);
+  watchHistoryRef.current = watchHistory;
+  const onMarkHistorySlicedRef = useRef(onMarkHistorySliced);
+  onMarkHistorySlicedRef.current = onMarkHistorySliced;
   const memoryRecordsRef = useRef(memoryRecords);
   memoryRecordsRef.current = memoryRecords;
   const activeSeriesCatalogRef = useRef<{ siteId: string; catalog: import('../types/cloudstream').SeriesCatalog } | null>(null);
@@ -476,8 +492,18 @@ export function ExtractorWorkbench({
   const videoPlaybackCacheRef = useRef<Record<string, CachedVideoPlayback>>({});
   const prefetchInFlightRef = useRef<Set<string>>(new Set());
   const [showQuickJumpDock, setShowQuickJumpDock] = useState(false);
+  const [isNearPlaybackLogs, setIsNearPlaybackLogs] = useState(false);
   useEffect(() => {
-    const onScroll = () => setShowQuickJumpDock(window.scrollY > 240);
+    const onScroll = () => {
+      setShowQuickJumpDock(window.scrollY > 280);
+      const logEl = document.getElementById('workbench-playback-logs-card');
+      if (logEl) {
+        const rect = logEl.getBoundingClientRect();
+        setIsNearPlaybackLogs(rect.top < window.innerHeight - 60 && rect.bottom > 80);
+      } else {
+        setIsNearPlaybackLogs(false);
+      }
+    };
     onScroll();
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
@@ -2521,6 +2547,16 @@ export function ExtractorWorkbench({
         };
       });
     }
+    if (!result.aborted && (sliceStoreRef.current[key]?.items.length || 0) > 0) {
+      onMarkHistorySlicedRef.current?.({
+        detailUrl: pv.testedDetailUrl,
+        pageUrl: pv.testedDetailUrl,
+        streamUrl: route.streamUrl,
+        siteId: site.id,
+        siteUrl: site.mainUrl,
+        title: pv.testedTitle || site.name,
+      });
+    }
   };
 
   // Auto-trigger silent initial 5 random frame slices whenever a playable direct stream appears
@@ -2566,6 +2602,18 @@ export function ExtractorWorkbench({
     const { key, site, pv, route, originalIdx } = activeSliceTarget;
     if (autoStartedSliceKeysRef.current.has(key)) return;
     if ((sliceStoreRef.current[key]?.items.length || 0) > 0) {
+      autoStartedSliceKeysRef.current.add(key);
+      return;
+    }
+    const matchedHistory = findWatchHistoryMatch(watchHistoryRef.current, {
+      detailUrl: pv.testedDetailUrl,
+      pageUrl: pv.testedDetailUrl,
+      streamUrl: route.streamUrl,
+      siteId: site.id,
+      siteUrl: site.mainUrl,
+      title: pv.testedTitle || site.name,
+    });
+    if (matchedHistory?.slicedAt) {
       autoStartedSliceKeysRef.current.add(key);
       return;
     }
@@ -2720,6 +2768,12 @@ export function ExtractorWorkbench({
           ? route.durationSeconds
           : undefined,
       incrementWatchCount: true,
+      ...(targetSite &&
+      (sliceStoreRef.current[
+        buildSliceKey(targetSite.id, pv.testedDetailUrl || '', route.streamUrl)
+      ]?.items.length || 0) > 0
+        ? { slicedAt: new Date().toISOString() }
+        : {}),
     });
     const streamSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
     const playerTitle = `${pv.testedTitle || targetSite?.name || '影片'} · ${route.serverLabel}`;
@@ -4279,17 +4333,6 @@ export function ExtractorWorkbench({
                     {historyCount > 99 ? '99+' : historyCount}
                   </span>
                 )}
-              </button>
-            )}
-            {playbackVerifyLogs.length > 0 && (
-              <button
-                type="button"
-                onClick={scrollToPlaybackLogs}
-                title="滑至实测解密与抓流日志"
-                className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 min-h-[36px] text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <ArrowDown className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
-                <span>日志</span>
               </button>
             )}
             <button
@@ -8731,56 +8774,49 @@ export function ExtractorWorkbench({
         </div>
       )}
 
-      {/* Workbench Footer Quick-Jump Bar */}
-      <div className="pt-1 pb-2 flex items-center justify-end gap-2">
-        {playbackVerifyLogs.length > 0 && (
-          <button
-            type="button"
-            onClick={scrollToPlaybackLogs}
-            className="inline-flex items-center justify-center gap-1 px-3 py-1.5 min-h-[34px] text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+      {/* Unified Ergonomic Quick-Nav Control (only visible when genuinely helpful) */}
+      {(showQuickJumpDock || (playbackVerifyLogs.length > 0 && !isNearPlaybackLogs)) &&
+        !browserUrl &&
+        !sliceLightbox && (
+          <nav
+            aria-label="工坊快捷导航"
+            className="fixed right-3 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-30 flex flex-col rounded-xl border border-slate-200/90 bg-white/92 backdrop-blur-md shadow-[0_6px_20px_rgba(15,23,42,0.12)] divide-y divide-slate-100"
           >
-            <ArrowDown className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
-            <span>实测日志 ({playbackVerifyLogs.length})</span>
-          </button>
+            {showQuickJumpDock && (
+              <button
+                type="button"
+                onClick={scrollToWorkbenchTop}
+                title="回到页首"
+                aria-label="回到页首"
+                className={`flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors ${
+                  playbackVerifyLogs.length > 0 && !isNearPlaybackLogs
+                    ? 'rounded-t-xl'
+                    : 'rounded-xl'
+                }`}
+              >
+                <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="text-[9.5px] font-medium leading-tight mt-0.5">顶部</span>
+              </button>
+            )}
+            {playbackVerifyLogs.length > 0 && !isNearPlaybackLogs && (
+              <button
+                type="button"
+                onClick={scrollToPlaybackLogs}
+                title="定位到实测日志"
+                aria-label="定位到实测日志"
+                className={`relative flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors ${
+                  showQuickJumpDock ? 'rounded-b-xl' : 'rounded-xl'
+                }`}
+              >
+                <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="text-[9.5px] font-medium leading-tight mt-0.5">日志</span>
+                <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-[16px] px-1 inline-flex items-center justify-center rounded-full bg-blue-600 text-[9px] font-mono font-semibold text-white leading-none shadow-xs">
+                  {playbackVerifyLogs.length > 9 ? '9+' : playbackVerifyLogs.length}
+                </span>
+              </button>
+            )}
+          </nav>
         )}
-        <button
-          type="button"
-          onClick={scrollToWorkbenchTop}
-          className="inline-flex items-center justify-center gap-1 px-3 py-1.5 min-h-[34px] text-xs font-medium text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
-        >
-          <ArrowUp className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
-          <span>滑至页首</span>
-        </button>
-      </div>
-
-      {/* Subtle Floating Quick-Jump Controls (only when scrolled down) */}
-      {showQuickJumpDock && !browserUrl && !sliceLightbox && (
-        <div
-          aria-label="工坊快捷滑动"
-          className="fixed bottom-4 right-3 z-30 flex flex-col gap-1.5"
-        >
-          <button
-            type="button"
-            onClick={scrollToWorkbenchTop}
-            title="一键滑至页首"
-            className="inline-flex items-center justify-center gap-1 px-2.5 py-2 min-h-[36px] text-[11px] font-medium text-slate-800 bg-white/95 backdrop-blur-sm border border-slate-300/90 shadow-sm rounded-full hover:bg-slate-50 active:scale-95 transition-all"
-          >
-            <ArrowUp className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
-            <span>页首</span>
-          </button>
-          {playbackVerifyLogs.length > 0 && (
-            <button
-              type="button"
-              onClick={scrollToPlaybackLogs}
-              title="定位到实测解密与抓流日志"
-              className="inline-flex items-center justify-center gap-1 px-2.5 py-2 min-h-[36px] text-[11px] font-medium text-slate-800 bg-white/95 backdrop-blur-sm border border-slate-300/90 shadow-sm rounded-full hover:bg-slate-50 active:scale-95 transition-all"
-            >
-              <ArrowDown className="w-3.5 h-3.5 text-slate-600" aria-hidden="true" />
-              <span>日志</span>
-            </button>
-          )}
-        </div>
-      )}
 
       {browserUrl && (
         <InAppBrowser
