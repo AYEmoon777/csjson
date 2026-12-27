@@ -1,7 +1,6 @@
 {
   global:
     Java_com_streamforge_cloudstream_TinyAsrLocalRecognizer_*;
-    JNI_OnLoad;
   local:
     *;
 };
