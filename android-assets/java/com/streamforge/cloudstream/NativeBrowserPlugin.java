@@ -1609,7 +1609,7 @@ public class NativeBrowserPlugin extends Plugin {
                 }
                 if (oldestKey != null) editor.remove(oldestKey);
             }
-            editor.putString(domain, safe.toString()).apply();
+            editor.putString(domain, safe.toString()).commit();
         } catch (Exception ignored) {
             // ignore gesture save errors
         }
@@ -1633,15 +1633,36 @@ public class NativeBrowserPlugin extends Plugin {
     static boolean clearPlayerGestureHint(Context ctx, String pageUrlOrDomain) {
         if (ctx == null) return false;
         String domain = extractRegistrableDomainForSniff(pageUrlOrDomain);
-        if (domain.isEmpty()) return false;
+        String rawTrim = pageUrlOrDomain != null ? pageUrlOrDomain.trim().toLowerCase(Locale.ROOT) : "";
+        if (domain.isEmpty() && rawTrim.isEmpty()) return false;
         try {
             SharedPreferences prefs = ctx.getApplicationContext()
                     .getSharedPreferences(GESTURE_PREFS_NAME, Context.MODE_PRIVATE);
-            boolean existed = prefs.contains(domain);
-            if (existed) {
-                prefs.edit().remove(domain).apply();
+            Map<String, ?> all = prefs.getAll();
+            SharedPreferences.Editor editor = prefs.edit();
+            boolean removedAny = false;
+            if (!domain.isEmpty() && prefs.contains(domain)) {
+                editor.remove(domain);
+                removedAny = true;
             }
-            return existed;
+            if (!rawTrim.isEmpty() && prefs.contains(rawTrim)) {
+                editor.remove(rawTrim);
+                removedAny = true;
+            }
+            if (all != null && !domain.isEmpty()) {
+                for (String key : all.keySet()) {
+                    if (key == null) continue;
+                    String keyNorm = extractRegistrableDomainForSniff(key);
+                    if (domain.equals(keyNorm) || key.equalsIgnoreCase(domain)) {
+                        editor.remove(key);
+                        removedAny = true;
+                    }
+                }
+            }
+            if (removedAny) {
+                editor.commit();
+            }
+            return removedAny;
         } catch (Exception ignored) {
             return false;
         }
@@ -1655,7 +1676,7 @@ public class NativeBrowserPlugin extends Plugin {
             Map<String, ?> all = prefs.getAll();
             int count = all != null ? all.size() : 0;
             if (count > 0) {
-                prefs.edit().clear().apply();
+                prefs.edit().clear().commit();
             }
             return count;
         } catch (Exception ignored) {
@@ -2104,9 +2125,10 @@ public class NativeBrowserPlugin extends Plugin {
                 final long[] lastRealTapAtRef = new long[]{0L};
                 final boolean[] tapInFlightRef = new boolean[]{false};
                 final boolean[] savedGestureLoggedRef = new boolean[]{false};
+                final boolean[] usedSavedGestureTapRef = new boolean[]{false};
+                final long[] firstSavedTapAtRef = new long[]{0L};
                 final AtomicBoolean simTapEffectiveLoggedRef = new AtomicBoolean(false);
                 final boolean[] savedTapToastShownRef = new boolean[]{false};
-                final long[] lastSimTapToastAtRef = new long[]{0L};
 
                 final Map<String, JSONObject> capturedStreams = Collections.synchronizedMap(new LinkedHashMap<String, JSONObject>());
                 final List<JSONObject> capturedApis = Collections.synchronizedList(new ArrayList<JSONObject>());
@@ -2161,9 +2183,14 @@ public class NativeBrowserPlugin extends Plugin {
                                     double ds = meta.optDouble("durationSec", 0.0);
                                     String info = cl > 0L ? (Math.round(cl / (1024f * 1024f)) + "MB") : (ds > 0 ? Math.round(ds) + "s" : "HLS主清单");
                                     logs.add("已验证大文件/正片流（" + info + "）");
-                                    if (realTapCountRef[0] > 0 && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
-                                        logs.add("模拟点击已生效，已捕获并验证正片流（" + info + "）");
-                                        final String okTip = "模拟点击已生效，已捕获正片（" + info + "）";
+                                    long itemCapturedAt = item.optLong("_capturedAtMs", 0L);
+                                    boolean triggeredAfterSavedTap = savedGestureHint != null
+                                            && usedSavedGestureTapRef[0]
+                                            && firstSavedTapAtRef[0] > 0L
+                                            && (itemCapturedAt == 0L || itemCapturedAt >= firstSavedTapAtRef[0]);
+                                    if (triggeredAfterSavedTap && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
+                                        logs.add("记忆手势模拟点击已生效，已捕获并验证正片流（" + info + "）");
+                                        final String okTip = "记忆手势点击已生效，捕获正片（" + info + "）";
                                         mainHandler.post(new Runnable() {
                                             @Override
                                             public void run() {
@@ -2358,6 +2385,7 @@ public class NativeBrowserPlugin extends Plugin {
                                     if (!reqOrigin.isEmpty()) item.put("origin", reqOrigin);
                                     item.put("userAgent", chosenUa);
                                     item.put("serverLabel", "Android WebView 后台抓流");
+                                    item.put("_capturedAtMs", System.currentTimeMillis());
                                     JSONObject existing = capturedStreams.get(reqUrl);
                                     if (existing == null) {
                                         capturedStreams.put(reqUrl, item);
@@ -2433,13 +2461,23 @@ public class NativeBrowserPlugin extends Plugin {
                         } else {
                             String gestureTag = savedGestureHint != null ? "有记忆手势" : "无记忆手势";
                             String adTag = filteredAdClipCountRef[0] > 0 ? (" · 已过滤广告 " + filteredAdClipCountRef[0]) : "";
-                            if (realTapCountRef[0] > 0 && !nonAdOnly.isEmpty() && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
-                                logs.add("模拟点击已生效，已捕获 " + nonAdOnly.size() + " 条播放流");
+                            boolean hasPostSavedTapStream = false;
+                            if (savedGestureHint != null && usedSavedGestureTapRef[0] && firstSavedTapAtRef[0] > 0L) {
+                                for (JSONObject s : nonAdOnly) {
+                                    long capAt = s.optLong("_capturedAtMs", 0L);
+                                    if (capAt == 0L || capAt >= firstSavedTapAtRef[0]) {
+                                        hasPostSavedTapStream = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (hasPostSavedTapStream && simTapEffectiveLoggedRef.compareAndSet(false, true)) {
+                                logs.add("记忆手势模拟点击已生效，已捕获 " + nonAdOnly.size() + " 条播放流");
                                 mainHandler.post(new Runnable() {
                                     @Override
                                     public void run() {
                                         if (!activity.isFinishing()) {
-                                            Toast.makeText(activity.getApplicationContext(), "模拟点击已生效，已捕获播放流", Toast.LENGTH_SHORT).show();
+                                            Toast.makeText(activity.getApplicationContext(), "记忆手势点击已生效，已捕获播放流", Toast.LENGTH_SHORT).show();
                                         }
                                     }
                                 });
@@ -2546,6 +2584,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                         }
                                                         JSONObject existing = capturedStreams.get(u);
                                                         if (existing == null) {
+                                                            it.put("_capturedAtMs", System.currentTimeMillis());
                                                             capturedStreams.put(u, it);
                                                             scheduleProbe.schedule(it);
                                                         } else if (it.optBoolean("adSuspect", false) && !isStreamVerifiedReal(existing)) {
@@ -2593,7 +2632,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                             tapX = (float) (nx * curW);
                                                             tapY = (float) (ny * curH);
                                                         }
-                                                    } else if (realTapCountRef[0] >= 1) {
+                                                    } else if (savedGestureHint != null && realTapCountRef[0] >= 1) {
                                                         tapX = curW * 0.5f;
                                                         tapY = curH * (realTapCountRef[0] % 2 == 1 ? 0.36f : 0.48f);
                                                         tapKind = "center_fallback";
@@ -2605,33 +2644,32 @@ public class NativeBrowserPlugin extends Plugin {
                                                         int pctX = Math.round(tapX * 100f / curW);
                                                         int pctY = Math.round(tapY * 100f / curH);
                                                         String kindDisplay = tapKind.isEmpty() ? "auto" : tapKind;
-                                                        boolean isSavedTap = tapKind.startsWith("saved_");
+                                                        boolean isSavedTap = savedGestureHint != null && tapKind.startsWith("saved_");
                                                         if (isSavedTap) {
+                                                            usedSavedGestureTapRef[0] = true;
+                                                            if (firstSavedTapAtRef[0] == 0L) {
+                                                                firstSavedTapAtRef[0] = tapNow;
+                                                            }
                                                             if (!savedGestureLoggedRef[0]) {
                                                                 savedGestureLoggedRef[0] = true;
                                                                 logs.add("已调用本站记忆播放手势 #" + realTapCountRef[0] + "（" + kindDisplay + (tapLabel.isEmpty() ? "" : ": " + tapLabel) + " · " + pctX + "%," + pctY + "%）");
                                                             } else {
                                                                 logs.add("后台记忆手势重试点击 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
                                                             }
-                                                        } else {
-                                                            logs.add("后台模拟点击 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
-                                                        }
-                                                        boolean shouldToastTap = (isSavedTap && !savedTapToastShownRef[0])
-                                                                || (lastSimTapToastAtRef[0] == 0L);
-                                                        if (shouldToastTap && (tapNow - lastSimTapToastAtRef[0] >= 2800L || (isSavedTap && !savedTapToastShownRef[0]))) {
-                                                            lastSimTapToastAtRef[0] = tapNow;
-                                                            if (isSavedTap) savedTapToastShownRef[0] = true;
-                                                            final String tapTip = isSavedTap
-                                                                    ? ("已调用记忆手势模拟点击（" + pctX + "%," + pctY + "%）")
-                                                                    : ("正在后台模拟点击播放（" + pctX + "%," + pctY + "%）");
-                                                            mainHandler.post(new Runnable() {
-                                                                @Override
-                                                                public void run() {
-                                                                    if (!activity.isFinishing()) {
-                                                                        Toast.makeText(activity.getApplicationContext(), tapTip, Toast.LENGTH_SHORT).show();
+                                                            if (!savedTapToastShownRef[0]) {
+                                                                savedTapToastShownRef[0] = true;
+                                                                final String tapTip = "已调用记忆手势模拟点击（" + pctX + "%," + pctY + "%）";
+                                                                mainHandler.post(new Runnable() {
+                                                                    @Override
+                                                                    public void run() {
+                                                                        if (!activity.isFinishing()) {
+                                                                            Toast.makeText(activity.getApplicationContext(), tapTip, Toast.LENGTH_SHORT).show();
+                                                                        }
                                                                     }
-                                                                }
-                                                            });
+                                                                });
+                                                            }
+                                                        } else {
+                                                            logs.add("无记忆手势 · 后台自动探测 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
                                                         }
                                                     }
                                                 }

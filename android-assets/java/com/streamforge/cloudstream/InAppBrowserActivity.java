@@ -136,6 +136,8 @@ public class InAppBrowserActivity extends Activity {
     private volatile long pendingTapAtMs = 0L;
     private volatile String pendingTapPageUrl = "";
     private volatile boolean gestureSavedForCurrentCapture = false;
+    private volatile int gestureClearEpoch = 0;
+    private volatile long lastBlockedPopupAtMs = 0L;
     private View tapRippleView;
     private TextView tapHintChip;
     private Runnable tapHintHideRunnable;
@@ -388,17 +390,25 @@ public class InAppBrowserActivity extends Activity {
             @Override
             public void onClick(View v) {
                 String current = webView != null && webView.getUrl() != null ? webView.getUrl() : initialUrl;
+                String prevPendingUrl = pendingTapPageUrl;
                 boolean hadPending = pendingTapHint != null;
+                gestureClearEpoch += 1;
                 pendingTapHint = null;
                 pendingTapAtMs = 0L;
                 pendingTapPageUrl = "";
                 gestureSavedForCurrentCapture = false;
                 showedGestureSaveToast = false;
                 boolean removedSaved = NativeBrowserPlugin.clearPlayerGestureHint(InAppBrowserActivity.this, current);
+                if (initialUrl != null && !initialUrl.isEmpty() && !initialUrl.equals(current)) {
+                    removedSaved = NativeBrowserPlugin.clearPlayerGestureHint(InAppBrowserActivity.this, initialUrl) || removedSaved;
+                }
+                if (prevPendingUrl != null && !prevPendingUrl.isEmpty() && !prevPendingUrl.equals(current) && !prevPendingUrl.equals(initialUrl)) {
+                    removedSaved = NativeBrowserPlugin.clearPlayerGestureHint(InAppBrowserActivity.this, prevPendingUrl) || removedSaved;
+                }
                 updateClearGestureButton();
                 if (removedSaved || hadPending) {
                     showTapFeedbackChip(
-                            "已清除本站记忆手势，请重新点击正片播放按钮",
+                            "已彻底清除本站记忆手势，请重新点击正片播放按钮",
                             "#E69F1239",
                             "#FDA4AF",
                             3000L
@@ -558,6 +568,7 @@ public class InAppBrowserActivity extends Activity {
                 challengeCleared = false;
                 challengeClearedAtMs = 0L;
                 sawChallengeOnCurrentPage = false;
+                gestureClearEpoch += 1;
                 pendingTapHint = null;
                 pendingTapAtMs = 0L;
                 pendingTapPageUrl = "";
@@ -1093,6 +1104,7 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private void recordBlockedPopup(final String host) {
+        lastBlockedPopupAtMs = System.currentTimeMillis();
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
@@ -1630,6 +1642,7 @@ public class InAppBrowserActivity extends Activity {
 
     private void captureTapHintAsync(final String pageUrl, final double nx, final double ny, final long tapAtMs) {
         if (webView == null) return;
+        final int tapEpoch = gestureClearEpoch;
         try {
             JSONObject fallback = new JSONObject();
             fallback.put("kind", "viewport");
@@ -1699,7 +1712,7 @@ public class InAppBrowserActivity extends Activity {
             @Override
             public void onReceiveValue(String value) {
                 try {
-                    if (pendingTapAtMs != tapAtMs || value == null || "null".equals(value)) return;
+                    if (tapEpoch != gestureClearEpoch || pendingTapAtMs != tapAtMs || value == null || "null".equals(value)) return;
                     Object parsed = new JSONTokener(value).nextValue();
                     String jsonStr = parsed instanceof String ? (String) parsed : value;
                     if (jsonStr == null || jsonStr.isEmpty() || "null".equals(jsonStr)) return;
@@ -1740,7 +1753,9 @@ public class InAppBrowserActivity extends Activity {
         String current = (webView != null && webView.getUrl() != null && !webView.getUrl().isEmpty())
                 ? webView.getUrl()
                 : initialUrl;
-        boolean hasSaved = NativeBrowserPlugin.loadPlayerGestureHint(InAppBrowserActivity.this, current) != null;
+        boolean hasSaved = NativeBrowserPlugin.loadPlayerGestureHint(InAppBrowserActivity.this, current) != null
+                || (initialUrl != null && !initialUrl.isEmpty()
+                    && NativeBrowserPlugin.loadPlayerGestureHint(InAppBrowserActivity.this, initialUrl) != null);
         boolean hasPending = pendingTapHint != null;
         if (hasSaved) {
             clearGestureBtn.setText("清手势·已记");
@@ -1855,7 +1870,15 @@ public class InAppBrowserActivity extends Activity {
         String tapUrl = pendingTapPageUrl;
         if (hint == null || gestureSavedForCurrentCapture || tapAt <= 0L) return;
         long now = System.currentTimeMillis();
-        if ((now - tapAt) > 20000L) return;
+        if ((now - tapAt) > 8000L) return;
+        if (lastBlockedPopupAtMs >= tapAt && (lastBlockedPopupAtMs - tapAt) <= 900L) {
+            // This tap triggered an ad popup instead of the actual player
+            pendingTapHint = null;
+            pendingTapAtMs = 0L;
+            pendingTapPageUrl = "";
+            updateClearGestureButton();
+            return;
+        }
         String currentUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
         if (!isSameRootDomain(tapUrl, currentUrl)) return;
         NativeBrowserPlugin.savePlayerGestureHint(InAppBrowserActivity.this, tapUrl, hint);
