@@ -1407,6 +1407,7 @@ public class InAppBrowserActivity extends Activity {
         if (view == null || isFinishing() || autoCloseFinished) return;
         final String js = "(function(){"
                 + "try{"
+                + "try{['BarcodeDetector','FaceDetector','TextDetector'].forEach(function(n){if(n in window){try{Object.defineProperty(window,n,{value:undefined,configurable:true,writable:true});}catch(e){try{window[n]=undefined;}catch(e2){}}}});}catch(e){}"
                 + "if(!window.sfStreamBridge||typeof window.sfStreamBridge.onCandidate!=='function')return;"
                 + "if(!window.__sfSeenUrls)window.__sfSeenUrls={};"
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\.webm|\\/hls\\d*\\/|\\/m3u8\\/|\\/get_video|\\/videoplayback|\\/urlset\\/|\\/manifest(?:\\/|\\.|\\?|$)|\\/playlist(?:\\/|\\.|\\?|$)|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#&=]|$)/i;"
@@ -1875,17 +1876,20 @@ public class InAppBrowserActivity extends Activity {
         }
         autoCloseStreamScheduled = true;
         autoCloseIsFallbackMode = !hasVerifiedReal;
+        int adFiltered = filteredAdUrls.size();
         long delayMs = hasVerifiedReal
                 ? 750L
                 : (hasNonAdHlsOrDashUnknown()
-                    ? (filteredAdUrls.size() > 0 ? 2200L : 1400L)
-                    : (filteredAdUrls.size() > 0 ? 6800L : 2600L));
+                    ? (adFiltered >= 2 ? 3800L : (adFiltered > 0 ? 2400L : 1400L))
+                    : (adFiltered >= 2 ? 9500L : (adFiltered > 0 ? 7200L : 2600L)));
         if (verifyDoneBtn != null) {
             verifyDoneBtn.setText(hasVerifiedReal
                     ? "已验证正片 · 即将返回播放..."
-                    : (filteredAdCount > 0
-                        ? "已捕获流 · 确认正片后返回..."
-                        : "已捕获播放流 · 即将返回..."));
+                    : (adFiltered >= 2
+                        ? "已过滤 " + adFiltered + " 条广告 · 确认正片后返回..."
+                        : (filteredAdCount > 0
+                            ? "已捕获流 · 确认正片后返回..."
+                            : "已捕获播放流 · 即将返回...")));
             verifyDoneBtn.setBackground(roundedBg(
                     Color.parseColor(hasVerifiedReal ? "#047857" : "#0F766E"),
                     Color.TRANSPARENT,

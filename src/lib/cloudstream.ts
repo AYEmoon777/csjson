@@ -4508,6 +4508,20 @@ jobs:
               const serviceTag = "        <service android:name=\\".FloatingPipService\\" android:exported=\\"false\\" android:foregroundServiceType=\\"mediaPlayback\\" />\\n";
               xml = xml.replace("</application>", \`\${serviceTag}    </application>\`);
             }
+            if (!xml.includes("com.google.android.gms.version")) {
+              const gmsValuesDir = "android/app/src/main/res/values";
+              const gmsValuesPath = \`\${gmsValuesDir}/gms.xml\`;
+              if (!fs.existsSync(gmsValuesPath)) {
+                fs.mkdirSync(gmsValuesDir, { recursive: true });
+                fs.writeFileSync(
+                  gmsValuesPath,
+                  "<?xml version=\\"1.0\\" encoding=\\"utf-8\\"?>\\n<resources>\\n    <integer name=\\"google_play_services_version\\">12451000</integer>\\n</resources>\\n",
+                  "utf8"
+                );
+              }
+              const gmsMetaTag = "        <meta-data android:name=\\"com.google.android.gms.version\\" android:value=\\"@integer/google_play_services_version\\" />\\n";
+              xml = xml.replace("</application>", \`\${gmsMetaTag}    </application>\`);
+            }
             const perms = [
               "    <uses-permission android:name=\\"android.permission.WRITE_EXTERNAL_STORAGE\\" />",
               "    <uses-permission android:name=\\"android.permission.READ_EXTERNAL_STORAGE\\" />",
