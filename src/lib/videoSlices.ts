@@ -3,6 +3,11 @@ import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
 } from './hlsNativeBridge';
+import {
+  isNativeLocalProxyAvailable,
+  registerLocalStreamProxy,
+} from './nativeBrowser';
+import { inferPlaybackStreamType } from './streamLinkProfile';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
 
 export const SLICE_INITIAL_COUNT = 5;
@@ -420,10 +425,11 @@ export async function captureVideoFrameSlices(
   };
 
   try {
+    const effectiveStreamType = inferPlaybackStreamType(src, streamType);
     const useCapacitorLoader =
       Boolean(getNativeHttpClient()) && /^https?:\/\//i.test(src);
 
-    if (streamType === 'hls' && Hls.isSupported()) {
+    if (effectiveStreamType === 'hls' && Hls.isSupported()) {
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(params.requestHeaders, undefined, {
             useProxy: params.useProxy,
@@ -481,8 +487,29 @@ export async function captureVideoFrameSlices(
         await waitForEvent(video, 'loadedmetadata', 8000, signal);
       }
     } else {
-      video.src = src;
-      const metaOk = await waitForEvent(video, 'loadedmetadata', 11000, signal);
+      let resolvedSrc = src;
+      if (
+        isNativeLocalProxyAvailable() &&
+        /^https?:\/\//i.test(src) &&
+        !/^http:\/\/127\.0\.0\.1:/i.test(src)
+      ) {
+        const proxyUrl = await registerLocalStreamProxy({
+          url: src,
+          referer: params.requestHeaders?.referer,
+          origin: params.requestHeaders?.origin,
+          userAgent: params.requestHeaders?.userAgent,
+          cookie: params.requestHeaders?.cookie,
+          useProxy: params.useProxy !== false,
+        });
+        if (proxyUrl) {
+          resolvedSrc = proxyUrl;
+        }
+      }
+      if (signal?.aborted) {
+        return { capturedCount: 0, aborted: true };
+      }
+      video.src = resolvedSrc;
+      const metaOk = await waitForEvent(video, 'loadedmetadata', 14000, signal);
       if (!metaOk || signal?.aborted) {
         return {
           capturedCount: 0,

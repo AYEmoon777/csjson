@@ -70,10 +70,12 @@ import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeFloatingPipAvailable,
+  isNativeLocalProxyAvailable,
   isNativeSeamlessDockAvailable,
   isNativeSubtitleTranscribeAvailable,
   manageNativeSubtitleModel,
   proxyAwareFetch,
+  registerLocalStreamProxy,
   revealNativeFloatingPip,
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
@@ -84,6 +86,7 @@ import {
   updateNativeFloatingPipBounds,
   type NativeDockRect,
 } from '../lib/nativeBrowser';
+import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
   applyRubberBandRect,
   clamp01,
@@ -376,6 +379,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const warmupAttemptIdRef = useRef(0);
   const hlsInitSegmentRef = useRef<Uint8Array | null>(null);
   const hlsSegmentCacheRef = useRef<IngestedMediaSegment[]>([]);
+  const localMp4ProxyUrlRef = useRef<string | null>(null);
   const isPhoneOverlayActiveRef = useRef(false);
   const suppressNativeMuteEchoRef = useRef(false);
   const nativeDockedStartedRef = useRef(false);
@@ -1981,6 +1985,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     lastReportedPosSecRef.current = seedSeekSec;
     setUsingWebViewRelay(false);
     let hls: Hls | null = null;
+    let cancelled = false;
+    let cleanupListeners: (() => void) | null = null;
+    localMp4ProxyUrlRef.current = null;
     const applySeedSeekBeforePlay = () => {
       if (seedSeekSec <= 0 || !seedSeekKey) return;
       if (appliedSeekKeyRef.current === seedSeekKey) return;
@@ -2003,14 +2010,76 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
     };
 
+    const formatNativeVideoError = (errCode?: number): string => {
+      if (errCode === 2) {
+        return '视频网络加载失败（代理通道或直链连接中断），请重试或切换线路';
+      }
+      if (errCode === 3) {
+        return '视频解码失败（可能为不支持的编码格式，如 HEVC/AC3），请尝试外置播放器';
+      }
+      if (errCode === 4) {
+        return '内置播放器无法打开该视频流（链接可能已过期、需 Referer/Cookie 或编码不受支持），请重试或直开播放页';
+      }
+      return '内置播放器无法直接解码该视频地址（可能需要 Referer 或硬件解码），请使用下方直开/外置播放器';
+    };
+
+    const attachProgressiveSource = (targetUrl: string, allowAnonymousCors: boolean) => {
+      if (allowAnonymousCors) {
+        video.crossOrigin = 'anonymous';
+      } else {
+        video.removeAttribute('crossorigin');
+      }
+      video.src = targetUrl;
+      const onCanPlay = () => {
+        if (cancelled) return;
+        applySeedSeekBeforePlay();
+        setStatus('ready');
+        void video.play().catch(() => {});
+      };
+      const onErr = () => {
+        if (cancelled) return;
+        setStatus('error');
+        setErrorMsg(formatNativeVideoError(video.error?.code));
+      };
+      video.addEventListener('canplay', onCanPlay);
+      video.addEventListener('error', onErr);
+      cleanupListeners = () => {
+        video.removeEventListener('canplay', onCanPlay);
+        video.removeEventListener('error', onErr);
+      };
+    };
+
+    const shouldUseNativeLoopback = (candidateUrl: string): boolean =>
+      isNativeLocalProxyAvailable() &&
+      /^https?:\/\//i.test(candidateUrl) &&
+      !/^http:\/\/127\.0\.0\.1:/i.test(candidateUrl);
+
+    const resolveLoopbackOrRaw = async (candidateUrl: string): Promise<{ url: string; cors: boolean }> => {
+      if (!shouldUseNativeLoopback(candidateUrl)) {
+        return {
+          url: candidateUrl,
+          cors: candidateUrl.startsWith('/api/media-proxy') || candidateUrl.startsWith('http://127.0.0.1:'),
+        };
+      }
+      const proxyUrl = await registerLocalStreamProxy({
+        url: candidateUrl,
+        referer: requestHeaders?.referer,
+        origin: requestHeaders?.origin,
+        userAgent: requestHeaders?.userAgent,
+        cookie: requestHeaders?.cookie,
+        useProxy: useProxy !== false,
+      });
+      if (proxyUrl) {
+        return { url: proxyUrl, cors: true };
+      }
+      return { url: candidateUrl, cors: false };
+    };
+
     const urlLooksHls =
       /(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
         src
       );
-    const urlLooksDirectBinary =
-      /\/download(?:\/|\?)|\/file\/|[?&]fid=/i.test(src) && !urlLooksHls;
-    const effectiveWebStreamType =
-      streamType === 'hls' && urlLooksDirectBinary ? 'mp4' : streamType;
+    const effectiveWebStreamType = inferPlaybackStreamType(src, streamType);
 
     if (effectiveWebStreamType === 'hls' && Hls.isSupported()) {
       const CustomLoader = useCapacitorLoader
@@ -2129,19 +2198,15 @@ export const PlaybackPreviewPlayer = forwardRef<
               // ignore destroy error
             }
             hls = null;
-            video.src = src;
             setStatus('loading');
             setErrorMsg(null);
-            if (seedSeekSec > 0) {
-              const onFallbackCanPlay = () => {
-                applySeedSeekBeforePlay();
-                setStatus('ready');
-                void video.play().catch(() => {});
-              };
-              video.addEventListener('canplay', onFallbackCanPlay, { once: true });
-            } else {
-              void video.play().catch(() => {});
-            }
+            void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) => {
+              if (cancelled) return;
+              if (resolvedUrl.startsWith('http://127.0.0.1:')) {
+                localMp4ProxyUrlRef.current = resolvedUrl;
+              }
+              attachProgressiveSource(resolvedUrl, cors);
+            });
             return;
           }
           if (httpCode || reasonText) {
@@ -2172,30 +2237,24 @@ export const PlaybackPreviewPlayer = forwardRef<
       };
       video.addEventListener('loadedmetadata', onMeta);
       video.addEventListener('error', onErr);
-      return () => {
+      cleanupListeners = () => {
         video.removeEventListener('loadedmetadata', onMeta);
         video.removeEventListener('error', onErr);
       };
     } else {
-      video.src = src;
-      const onCanPlay = () => {
-        applySeedSeekBeforePlay();
-        setStatus('ready');
-        void video.play().catch(() => {});
-      };
-      const onErr = () => {
-        setStatus('error');
-        setErrorMsg('内置播放器无法直接解码该视频地址（可能需要 Referer 或硬件解码），请使用下方直开/外置播放器');
-      };
-      video.addEventListener('canplay', onCanPlay);
-      video.addEventListener('error', onErr);
-      return () => {
-        video.removeEventListener('canplay', onCanPlay);
-        video.removeEventListener('error', onErr);
-      };
+      void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) => {
+        if (cancelled) return;
+        if (resolvedUrl.startsWith('http://127.0.0.1:')) {
+          localMp4ProxyUrlRef.current = resolvedUrl;
+        }
+        attachProgressiveSource(resolvedUrl, cors);
+      });
     }
 
     return () => {
+      cancelled = true;
+      localMp4ProxyUrlRef.current = null;
+      cleanupListeners?.();
       if (hls) {
         hls.destroy();
       }
@@ -3140,7 +3199,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       }, 5500);
     };
 
-    const isHlsJsStream = streamType === 'hls' && Hls.isSupported();
+    const isHlsJsStream = inferPlaybackStreamType(src, streamType) === 'hls' && Hls.isSupported();
     const isNativeApp = nativeFloatingPipAvailable || isNativeSubtitleTranscribeAvailable();
     const hasCustomBackend = Boolean(getApiBaseUrl());
     const proxyMediaUrl =
@@ -3216,7 +3275,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               shadowVideo.load();
             };
           }
-          shadowVideo.src = proxyMediaUrl || src;
+          shadowVideo.src = localMp4ProxyUrlRef.current || proxyMediaUrl || src;
           return () => {
             shadowVideo.removeAttribute('src');
             shadowVideo.load();
@@ -5091,7 +5150,11 @@ export const PlaybackPreviewPlayer = forwardRef<
               <video
                 ref={videoRef}
                 playsInline
-                crossOrigin={src.startsWith('/api/media-proxy') ? 'anonymous' : undefined}
+                crossOrigin={
+                  src.startsWith('/api/media-proxy') || src.startsWith('http://127.0.0.1:')
+                    ? 'anonymous'
+                    : undefined
+                }
                 className="w-full h-full object-contain pointer-events-none"
               />
             ) : (

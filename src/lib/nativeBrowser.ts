@@ -406,6 +406,20 @@ interface NativeBrowserPluginInterface {
     password?: string;
     timeoutMs?: number;
   }) => Promise<ProxyTestResult | null>;
+  registerLocalStreamProxy?: (options: {
+    url: string;
+    referer?: string;
+    origin?: string;
+    userAgent?: string;
+    cookie?: string;
+    useProxy?: boolean;
+    fileName?: string;
+  }) => Promise<{
+    ok?: boolean;
+    proxyUrl?: string;
+    proxied?: boolean;
+    error?: string;
+  } | null>;
   proxyHttpRequest?: (options: {
     url: string;
     method?: string;
@@ -2107,6 +2121,42 @@ export async function testSocks5ProxySmart(config: Socks5ProxyConfig): Promise<P
 export function isNativeProxyHttpAvailable(): boolean {
   const plugin = getNativeBrowserPlugin();
   return Boolean(plugin && typeof plugin.proxyHttpRequest === 'function');
+}
+
+export function isNativeLocalProxyAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.registerLocalStreamProxy === 'function');
+}
+
+export async function registerLocalStreamProxy(options: {
+  url: string;
+  referer?: string;
+  origin?: string;
+  userAgent?: string;
+  cookie?: string;
+  useProxy?: boolean;
+  fileName?: string;
+}): Promise<string | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.registerLocalStreamProxy !== 'function') return null;
+  if (!/^https?:\/\//i.test(options.url)) return null;
+  try {
+    const res = await plugin.registerLocalStreamProxy({
+      url: options.url,
+      ...(options.referer ? { referer: options.referer } : {}),
+      ...(options.origin ? { origin: options.origin } : {}),
+      ...(options.userAgent ? { userAgent: options.userAgent } : {}),
+      ...(options.cookie ? { cookie: options.cookie } : {}),
+      useProxy: options.useProxy !== false,
+      ...(options.fileName ? { fileName: options.fileName } : {}),
+    });
+    if (res?.ok && typeof res.proxyUrl === 'string' && res.proxyUrl.startsWith('http://127.0.0.1:')) {
+      return res.proxyUrl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 export async function nativeProxyHttpRequest(options: {

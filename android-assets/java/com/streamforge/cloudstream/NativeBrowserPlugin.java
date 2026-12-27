@@ -4603,6 +4603,58 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     /**
+     * Registers a remote progressive video URL (MP4/WebM/MOV/download endpoint) on the
+     * loopback LocalMediaProxy so WebView <video>, <canvas> slicing, and Web Audio tapping
+     * receive Referer/Origin/UA/Cookie headers, SOCKS5 proxy routing, HTTP 206 Range streaming,
+     * and CORS headers without buffering whole files in RAM.
+     */
+    @PluginMethod
+    public void registerLocalStreamProxy(final PluginCall call) {
+        final String url = call.getString("url", "");
+        if (!isAllowedHttpUrl(url)) {
+            call.reject("Only http/https URLs are allowed");
+            return;
+        }
+        final String referer = sanitizeHeaderValue(call.getString("referer", ""));
+        final String origin = sanitizeHeaderValue(call.getString("origin", ""));
+        final String requestedUa = sanitizeHeaderValue(call.getString("userAgent", ""));
+        final String userAgent = requestedUa.isEmpty() ? MOBILE_UA : requestedUa;
+        final String explicitCookie = call.getString("cookie", "");
+        final boolean useProxy = call.getBoolean("useProxy", true);
+        final String fileName = call.getString("fileName", "");
+
+        String mergedCookie = explicitCookie != null ? explicitCookie.trim() : "";
+        try {
+            CookieManager cm = CookieManager.getInstance();
+            String urlCookie = cm.getCookie(url);
+            String refCookie = !referer.isEmpty() ? cm.getCookie(referer) : "";
+            mergedCookie = mergeCookies(refCookie, mergeCookies(urlCookie, mergedCookie));
+        } catch (Throwable ignored) {}
+
+        try {
+            String proxyUrl = LocalMediaProxy.getInstance().register(
+                    url,
+                    referer,
+                    origin,
+                    userAgent,
+                    mergedCookie,
+                    useProxy,
+                    fileName
+            );
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("proxyUrl", proxyUrl);
+            ret.put("proxied", ProxyRouter.shouldProxy(useProxy));
+            call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", t.getMessage() != null ? t.getMessage() : "registerLocalStreamProxy failed");
+            call.resolve(ret);
+        }
+    }
+
+    /**
      * Switches native Android Activity screen orientation and optional immersive system bars:
      * - "sensor_landscape" / "landscape": SCREEN_ORIENTATION_SENSOR_LANDSCAPE (auto-flips 90/270 via gravity sensor)
      * - "portrait": SCREEN_ORIENTATION_PORTRAIT

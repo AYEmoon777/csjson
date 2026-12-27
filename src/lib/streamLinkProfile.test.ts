@@ -4,6 +4,7 @@ import {
   analyzeStreamLink,
   chooseFastRecoveryPhase,
   formatExpiryStatus,
+  inferPlaybackStreamType,
   isStreamLinkKnownExpired,
   mergeSiteStreamLinkProfile,
   mergeSyncedStreamLinkProfiles,
@@ -262,4 +263,34 @@ test('siteMemory and watchHistory round-trip streamLinkProfile cleanly for GitHu
     assert.equal(parsedHist.items[0].streamHost, 'cdn1.demo.site');
     assert.equal(parsedHist.items[0].streamExpiresAt, analysis.expiresAt);
   }
+});
+
+test('inferPlaybackStreamType detects direct binary downloads and overrides stale HLS labels', () => {
+  assert.equal(
+    inferPlaybackStreamType(
+      'https://dl-z01a-0050.mypikpak.com/download/?fid=HrV1IkrM6ECGGvjIx&expire=1798464000&sign=AE4B843AFEF3373D1EAD7A2138CFD9E1',
+      'hls'
+    ),
+    'mp4'
+  );
+  assert.equal(
+    inferPlaybackStreamType('https://cdn.example.com/file/abc123?token=xyz', undefined),
+    'mp4'
+  );
+  assert.equal(
+    inferPlaybackStreamType('https://cdn.example.com/media/movie.webm?s=1', 'hls'),
+    'mp4'
+  );
+  assert.equal(
+    inferPlaybackStreamType('https://cdn.example.com/hls/master.m3u8?download=1', 'mp4'),
+    'hls'
+  );
+  assert.equal(
+    inferPlaybackStreamType('https://cdn.example.com/live/manifest.mpd', 'hls'),
+    'dash'
+  );
+  assert.equal(
+    inferPlaybackStreamType('https://cdn.example.com/stream/index.m3u8', undefined),
+    'hls'
+  );
 });

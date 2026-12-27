@@ -109,6 +109,7 @@ import {
   isNativeAutoChallengeAvailable,
   isNativeBrowserAvailable,
   isNativeGestureControlAvailable,
+  isNativeLocalProxyAvailable,
   isNativePlaybackSniffAvailable,
   launchExternalPlayer,
   listAvailableExternalPlayers,
@@ -119,6 +120,7 @@ import {
   subscribeSavedPlayerGesturesChanged,
   type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
+import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
   clearDefaultExternalPlayer,
   loadDefaultExternalPlayer,
@@ -2393,7 +2395,11 @@ export function ExtractorWorkbench({
         }
       : route.capturedHeaders;
 
-    const useNativeDirect = Boolean(getNativeHttpClient()) && route.streamType === 'hls';
+    const effectiveRouteType = inferPlaybackStreamType(route.streamUrl, route.streamType);
+    const useNativeDirect =
+      Boolean(getNativeHttpClient()) &&
+      (effectiveRouteType === 'hls' ||
+        (effectiveRouteType === 'mp4' && isNativeLocalProxyAvailable()));
     let captureSrc = route.streamUrl;
 
     if (!useNativeDirect) {
@@ -2413,7 +2419,7 @@ export function ExtractorWorkbench({
 
     const result = await generateVideoPreviewReel({
       src: captureSrc,
-      streamType: route.streamType,
+      streamType: effectiveRouteType,
       mode,
       targetTotalSeconds,
       durationHintSeconds: sliceStoreRef.current[key]?.durationSeconds ?? route.durationSeconds,
@@ -2496,7 +2502,11 @@ export function ExtractorWorkbench({
         }
       : route.capturedHeaders;
 
-    const useNativeDirect = Boolean(getNativeHttpClient()) && route.streamType === 'hls';
+    const effectiveRouteType = inferPlaybackStreamType(route.streamUrl, route.streamType);
+    const useNativeDirect =
+      Boolean(getNativeHttpClient()) &&
+      (effectiveRouteType === 'hls' ||
+        (effectiveRouteType === 'mp4' && isNativeLocalProxyAvailable()));
     let captureSrc = route.streamUrl;
 
     if (!useNativeDirect) {
@@ -2525,7 +2535,7 @@ export function ExtractorWorkbench({
 
     const result = await captureVideoFrameSlices({
       src: captureSrc,
-      streamType: route.streamType,
+      streamType: effectiveRouteType,
       count,
       durationHintSeconds: existingEntry?.durationSeconds ?? route.durationSeconds,
       startIndex: existingItems.length,
@@ -2824,7 +2834,7 @@ export function ExtractorWorkbench({
         embedUrl: route.embedUrl,
         posterUrl: posterUrl || pv.testedMetadata?.posterUrl,
         streamUrl: route.streamUrl,
-        streamType: route.streamType,
+        streamType: inferPlaybackStreamType(route.streamUrl, route.streamType),
         serverLabel: route.serverLabel,
         referer: normalizedHeaders?.referer,
         origin: normalizedHeaders?.origin,
@@ -2861,7 +2871,7 @@ export function ExtractorWorkbench({
         onOpenGlobalPlayer({
           src: streamSrc,
           rawUrl: route.streamUrl,
-          streamType: route.streamType,
+          streamType: inferPlaybackStreamType(route.streamUrl, route.streamType),
           title: playerTitle,
           requestHeaders: normalizedHeaders,
           embedUrl: route.embedUrl,
@@ -8350,8 +8360,10 @@ export function ExtractorWorkbench({
                                       const sActive = sliceActiveKey === sKey;
                                       const rEntry = previewReelStore[sKey];
                                       const rActive = previewReelActiveKey === sKey;
+                                      const sbType = inferPlaybackStreamType(route.streamUrl, route.streamType);
                                       const sbSrc =
-                                        Boolean(getNativeHttpClient()) && route.streamType === 'hls'
+                                        Boolean(getNativeHttpClient()) &&
+                                        (sbType === 'hls' || (sbType === 'mp4' && isNativeLocalProxyAvailable()))
                                           ? route.streamUrl
                                           : buildMediaProxyUrl(route.streamUrl, mediaProxyToken, originalIdx);
                                       const routeHeaders = {

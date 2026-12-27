@@ -27,6 +27,7 @@ import {
   formatTtlDuration,
   getStreamLinkStrategyLabel,
   getStreamLinkTypeLabel,
+  inferPlaybackStreamType,
 } from '../lib/streamLinkProfile';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import {
@@ -705,11 +706,17 @@ export function VideoDetailDrawer({
       ? activeItem.durationSeconds - activeItem.currentTimeSeconds
       : 0;
 
+  const displayStreamType = activeItem
+    ? activeItem.streamUrl || activeItem.streamType
+      ? inferPlaybackStreamType(activeItem.streamUrl, activeItem.streamType)
+      : undefined
+    : undefined;
+
   const specSummary = (() => {
     if (!activeItem) return '';
     const parts: string[] = [];
     if (activeItem.resolutionLabel) parts.push(activeItem.resolutionLabel);
-    if (activeItem.streamType) parts.push(activeItem.streamType.toUpperCase());
+    if (displayStreamType) parts.push(displayStreamType.toUpperCase());
     if (globalProxyEnabled && activeItem.useProxy !== false) parts.push('代理通道');
     else if (activeItem.useProxy === true) parts.push('代理通道');
     else if (activeItem.useProxy === false) parts.push('直连通道');
@@ -756,20 +763,23 @@ export function VideoDetailDrawer({
     }
     return 'bg-slate-100 text-slate-600';
   })();
-  const linkTypeSummary = (() => {
-    if (!effectiveLinkType) return '';
-    const parts: string[] = [getStreamLinkTypeLabel(effectiveLinkType)];
-    const reason = activeItem?.streamLinkReason || siteStreamProfile?.reason;
-    if (reason) parts.push(reason);
-    if (expiryStatus) parts.push(expiryStatus.label);
+  const linkTypeReasonParts = (() => {
+    if (!effectiveLinkType) return { headline: '', cdnHost: '', detail: '' };
+    const reason = activeItem?.streamLinkReason || siteStreamProfile?.reason || '';
+    const extra: string[] = [];
+    if (reason) extra.push(reason);
+    if (expiryStatus) extra.push(expiryStatus.label);
     else if (siteStreamProfile?.typicalTtlSeconds) {
-      parts.push(`站点通常${formatTtlDuration(siteStreamProfile.typicalTtlSeconds)}`);
+      extra.push(`站点通常${formatTtlDuration(siteStreamProfile.typicalTtlSeconds)}`);
     }
-    const cdnHost = activeItem?.streamHost || siteStreamProfile?.sampleCdnHosts?.[0];
-    if (cdnHost) parts.push(cdnHost);
-    return parts.join(' · ');
+    const cdnHost = activeItem?.streamHost || siteStreamProfile?.sampleCdnHosts?.[0] || '';
+    return {
+      headline: getStreamLinkTypeLabel(effectiveLinkType),
+      cdnHost,
+      detail: extra.join(' · '),
+    };
   })();
-  const siteStrategySummary = (() => {
+  const siteStrategyParts = (() => {
     const strategy =
       siteStreamProfile?.preferredStrategy ||
       (effectiveLinkType === 'signed_expiring'
@@ -779,15 +789,18 @@ export function VideoDetailDrawer({
           : effectiveLinkType === 'static_direct'
             ? 'direct'
             : undefined);
-    if (!strategy) return '';
-    const parts: string[] = [getStreamLinkStrategyLabel(strategy)];
+    if (!strategy) return { label: '', detail: '' };
+    const extra: string[] = [];
     if (siteStreamProfile) {
       if (siteStreamProfile.signatureKeys && siteStreamProfile.signatureKeys.length > 0) {
-        parts.push(`参数 ${siteStreamProfile.signatureKeys.slice(0, 3).join('/')}`);
+        extra.push(`参数 ${siteStreamProfile.signatureKeys.slice(0, 3).join('/')}`);
       }
-      parts.push(`已记忆 ${siteStreamProfile.observedCount} 次（可同步 GitHub）`);
+      extra.push(`已记忆 ${siteStreamProfile.observedCount} 次 · 可同步 GitHub`);
     }
-    return parts.join(' · ');
+    return {
+      label: getStreamLinkStrategyLabel(strategy),
+      detail: extra.join(' · '),
+    };
   })();
 
   const notesText = (activeItem?.notes || []).map((n) => n.trim()).filter(Boolean);
@@ -900,9 +913,9 @@ export function VideoDetailDrawer({
                       {activeItem.resolutionLabel}
                     </span>
                   )}
-                  {activeItem.streamType && (
+                  {displayStreamType && (
                     <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono uppercase leading-none">
-                      {activeItem.streamType}
+                      {displayStreamType}
                     </span>
                   )}
                   {linkTypeBadgeText && (
@@ -946,7 +959,7 @@ export function VideoDetailDrawer({
               </div>
               <div className="rounded-xl bg-slate-50 border border-slate-200/70 px-3 py-2 text-center">
                 <div className="text-[13px] font-bold text-slate-900 truncate">
-                  {activeItem.resolutionLabel || activeItem.streamType?.toUpperCase() || '视频流'}
+                  {activeItem.resolutionLabel || displayStreamType?.toUpperCase() || '视频流'}
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">视频规格</div>
               </div>
@@ -1095,16 +1108,37 @@ export function VideoDetailDrawer({
                 <span className="text-slate-800 text-right">{captureSummary}</span>
               </div>
             )}
-            {linkTypeSummary && (
-              <div className="flex items-start justify-between gap-2">
+            {linkTypeReasonParts.headline && (
+              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1 sm:gap-3 pt-0.5">
                 <span className="text-slate-500 shrink-0">直链类型</span>
-                <span className="text-slate-800 text-right break-words">{linkTypeSummary}</span>
+                <div className="sm:text-right space-y-1 min-w-0">
+                  <div className="flex flex-wrap sm:justify-end items-center gap-1.5">
+                    <span className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold leading-none ${linkTypeBadgeClass}`}>
+                      {linkTypeReasonParts.headline}
+                    </span>
+                    {linkTypeReasonParts.cdnHost && (
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200/80 text-slate-600 text-[10.5px] font-mono leading-none whitespace-nowrap max-w-full truncate">
+                        {linkTypeReasonParts.cdnHost}
+                      </span>
+                    )}
+                  </div>
+                  {linkTypeReasonParts.detail && (
+                    <p className="text-[11.5px] text-slate-700 leading-snug">
+                      {linkTypeReasonParts.detail}
+                    </p>
+                  )}
+                </div>
               </div>
             )}
-            {siteStrategySummary && (
-              <div className="flex items-start justify-between gap-2">
+            {siteStrategyParts.label && (
+              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1 sm:gap-3 pt-0.5">
                 <span className="text-slate-500 shrink-0">重播策略</span>
-                <span className="text-slate-700 text-right break-words">{siteStrategySummary}</span>
+                <div className="sm:text-right space-y-0.5 min-w-0">
+                  <div className="text-[11.5px] font-medium text-slate-800">{siteStrategyParts.label}</div>
+                  {siteStrategyParts.detail && (
+                    <p className="text-[11px] text-slate-500 leading-snug">{siteStrategyParts.detail}</p>
+                  )}
+                </div>
               </div>
             )}
             {(lastWatchedFull || firstWatchedFull) && (

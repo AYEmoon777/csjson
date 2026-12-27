@@ -3,6 +3,11 @@ import {
   createCapacitorHlsLoaderClass,
   getNativeHttpClient,
 } from './hlsNativeBridge';
+import {
+  isNativeLocalProxyAvailable,
+  registerLocalStreamProxy,
+} from './nativeBrowser';
+import { inferPlaybackStreamType } from './streamLinkProfile';
 import { formatSliceTime } from './videoSlices';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
 
@@ -449,10 +454,11 @@ export async function generateVideoPreviewReel(
     // Mute video element until Web Audio graph captures it safely without speaker bleed
     video.muted = true;
 
+    const effectiveStreamType = inferPlaybackStreamType(src, streamType);
     const useCapacitorLoader =
       Boolean(getNativeHttpClient()) && /^https?:\/\//i.test(src);
 
-    if (streamType === 'hls' && Hls.isSupported()) {
+    if (effectiveStreamType === 'hls' && Hls.isSupported()) {
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(params.requestHeaders, undefined, {
             useProxy: params.useProxy,
@@ -502,8 +508,27 @@ export async function generateVideoPreviewReel(
         await waitForVideoEvent(video, 'loadedmetadata', 8000, signal);
       }
     } else {
-      video.src = src;
-      const ok = await waitForVideoEvent(video, 'loadedmetadata', 11000, signal);
+      let resolvedSrc = src;
+      if (
+        isNativeLocalProxyAvailable() &&
+        /^https?:\/\//i.test(src) &&
+        !/^http:\/\/127\.0\.0\.1:/i.test(src)
+      ) {
+        const proxyUrl = await registerLocalStreamProxy({
+          url: src,
+          referer: params.requestHeaders?.referer,
+          origin: params.requestHeaders?.origin,
+          userAgent: params.requestHeaders?.userAgent,
+          cookie: params.requestHeaders?.cookie,
+          useProxy: params.useProxy !== false,
+        });
+        if (proxyUrl) {
+          resolvedSrc = proxyUrl;
+        }
+      }
+      if (signal?.aborted) return { aborted: true };
+      video.src = resolvedSrc;
+      const ok = await waitForVideoEvent(video, 'loadedmetadata', 14000, signal);
       if (signal?.aborted) return { aborted: true };
       if (!ok) return { error: '预览初始化失败：视频元数据加载失败' };
     }

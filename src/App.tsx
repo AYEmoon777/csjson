@@ -133,6 +133,7 @@ import {
   analyzeStreamLink,
   chooseFastRecoveryPhase,
   formatExpiryStatus,
+  inferPlaybackStreamType,
   isStreamLinkKnownExpired,
 } from './lib/streamLinkProfile';
 import {
@@ -1606,7 +1607,7 @@ export default function App() {
         originTab: reusePendingSlot ? prev!.originTab : activeTab,
         src: params.streamUrl,
         rawUrl: params.streamUrl,
-        streamType: params.streamType,
+        streamType: inferPlaybackStreamType(params.streamUrl, params.streamType),
         title: params.item.episodeLabel
           ? `${params.item.title} · ${formatEpisodeBadgeLabel(params.item.episodeLabel)}`
           : params.item.title,
@@ -1717,7 +1718,7 @@ export default function App() {
       openHistoryStreamInPlayer({
         item,
         streamUrl: item.streamUrl,
-        streamType: item.streamType || 'hls',
+        streamType: inferPlaybackStreamType(item.streamUrl, item.streamType),
         initialSeekSeconds: seekSec,
         attemptedFallback: false,
         originRect: options?.originRect ?? null,
@@ -1876,9 +1877,7 @@ export default function App() {
 
         const best = pickBestStream(sniffRes.streams || []);
         if (best) {
-          const stType = (best.streamType === 'mp4' || best.streamType === 'dash'
-            ? best.streamType
-            : 'hls') as 'hls' | 'mp4' | 'dash';
+          const stType = inferPlaybackStreamType(best.streamUrl, best.streamType);
           const analysis = learnStreamLinkProfile({
             streamUrl: best.streamUrl,
             siteUrl: item.siteUrl || pageUrl,
@@ -1996,10 +1995,7 @@ export default function App() {
           }))
         );
         if (bestFromBrowser) {
-          const stType = (bestFromBrowser.streamType === 'mp4' ||
-          bestFromBrowser.streamType === 'dash'
-            ? bestFromBrowser.streamType
-            : 'hls') as 'hls' | 'mp4' | 'dash';
+          const stType = inferPlaybackStreamType(bestFromBrowser.streamUrl, bestFromBrowser.streamType);
           const browserAnalysis = learnStreamLinkProfile({
             streamUrl: bestFromBrowser.streamUrl,
             siteUrl: item.siteUrl || pageUrl,
@@ -2076,9 +2072,7 @@ export default function App() {
           if (clearIfStale()) return;
           const bestPost = pickBestStream(postSniff.streams || []);
           if (bestPost) {
-            const stType = (bestPost.streamType === 'mp4' || bestPost.streamType === 'dash'
-              ? bestPost.streamType
-              : 'hls') as 'hls' | 'mp4' | 'dash';
+            const stType = inferPlaybackStreamType(bestPost.streamUrl, bestPost.streamType);
             const updatedItem: WatchHistoryItem = {
               ...item,
               posterUrl: effectivePosterUrl,

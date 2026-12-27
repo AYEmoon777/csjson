@@ -146,6 +146,42 @@ export function extractSafeStreamHost(rawUrl?: string): string | undefined {
   }
 }
 
+/**
+ * Infers the effective playback container type from both declared type and URL pattern.
+ * Fixes cases where sniffed/saved direct binary downloads (e.g. PikPak `/download/?fid=...`,
+ * `.mp4`, `.m4v`, `.webm`, `.mov`) were defaulted to `hls`.
+ */
+export function inferPlaybackStreamType(
+  rawUrl?: string,
+  declaredType?: string | null
+): 'hls' | 'mp4' | 'dash' {
+  const url = (rawUrl || '').trim();
+  const normalizedDeclared = typeof declaredType === 'string' ? declaredType.trim().toLowerCase() : '';
+
+  const urlLooksDash = /\.mpd(?:[/?#]|$)/i.test(url);
+  if (urlLooksDash || normalizedDeclared === 'dash') {
+    return 'dash';
+  }
+
+  const urlLooksHls =
+    /(?:\.m3u8|\/hls\d*\/|\/m3u8\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt|[?&](?:mime|type|format)=?(?:m3u8|hls))(?:[/?#&=]|$)/i.test(
+      url
+    );
+  const urlLooksDirectBinary =
+    !urlLooksHls &&
+    /(?:\.(?:mp4|m4v|webm|mov|mkv)(?:[/?#]|$)|\/download(?:\/|\?)|\/file\/|[?&]fid=|[?&](?:mime|type|format)=?(?:mp4|webm|video)(?:[&#]|$))/i.test(
+      url
+    );
+
+  if (urlLooksDirectBinary) {
+    return 'mp4';
+  }
+  if (normalizedDeclared === 'mp4') {
+    return urlLooksHls ? 'hls' : 'mp4';
+  }
+  return 'hls';
+}
+
 export function getStreamLinkTypeLabel(type?: StreamLinkType): string {
   if (type === 'static_direct') return '长期直链';
   if (type === 'header_or_cookie') return '需头/Cookie';
