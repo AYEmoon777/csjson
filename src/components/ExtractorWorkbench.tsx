@@ -508,8 +508,27 @@ export function ExtractorWorkbench({
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
+  const [searchInputPulse, setSearchInputPulse] = useState(false);
+  const searchPulseTimerRef = useRef<number | null>(null);
   const scrollToWorkbenchTop = () => {
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+  const scrollToSearchInput = () => {
+    const el = document.getElementById('workbench-primary-search-input') as HTMLInputElement | null;
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => {
+        el.focus({ preventScroll: true });
+      }, 320);
+      setSearchInputPulse(true);
+      if (searchPulseTimerRef.current !== null) {
+        window.clearTimeout(searchPulseTimerRef.current);
+      }
+      searchPulseTimerRef.current = window.setTimeout(() => {
+        setSearchInputPulse(false);
+        searchPulseTimerRef.current = null;
+      }, 1300);
+    }
   };
   const scrollToPlaybackLogs = () => {
     const el = document.getElementById('workbench-playback-logs-card');
@@ -520,12 +539,20 @@ export function ExtractorWorkbench({
     }
   };
   useEffect(() => {
+    return () => {
+      if (searchPulseTimerRef.current !== null) {
+        window.clearTimeout(searchPulseTimerRef.current);
+      }
+    };
+  }, []);
+  useEffect(() => {
     return verifyPoolRef.current.subscribe(setVerifyQueueSnap);
   }, []);
   const [mediaProxyToken, setMediaProxyToken] = useState<string | undefined>(undefined);
   const [appliedPlaybackPatch, setAppliedPlaybackPatch] = useState(false);
   const [copiedRouteIdx, setCopiedRouteIdx] = useState<number | null>(null);
   const [copiedDetailUrl, setCopiedDetailUrl] = useState(false);
+  const [copiedTestedDetailUrl, setCopiedTestedDetailUrl] = useState(false);
   const [selectedRouteTabIdx, setSelectedRouteTabIdx] = useState<number>(0);
   const [unlockedDetailUrls, setUnlockedDetailUrls] = useState<Record<string, boolean>>({});
   const [sortSearchByLatency, setSortSearchByLatency] = useState<boolean>(false);
@@ -1394,6 +1421,16 @@ export function ExtractorWorkbench({
     if (ok) {
       setCopiedDetailUrl(true);
       setTimeout(() => setCopiedDetailUrl(false), 1800);
+    }
+  }
+
+  async function handleCopyTestedDetailUrl(rawUrl: string) {
+    const val = rawUrl.trim();
+    if (!val) return;
+    const ok = await copyTextSafe(val);
+    if (ok) {
+      setCopiedTestedDetailUrl(true);
+      setTimeout(() => setCopiedTestedDetailUrl(false), 1800);
     }
   }
 
@@ -5872,6 +5909,7 @@ export function ExtractorWorkbench({
                     <div className="flex flex-col sm:flex-row gap-2">
                       <div className="relative flex-1 min-w-0">
                         <input
+                          id="workbench-primary-search-input"
                           type="text"
                           value={searchTestQuery}
                           onChange={(e) => setSearchTestQuery(e.target.value)}
@@ -5882,9 +5920,11 @@ export function ExtractorWorkbench({
                             }
                           }}
                           placeholder="按片名搜多条影片（返回列表与封面）"
-                          className={`w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none ${
-                            searchTestQuery ? 'pr-7' : ''
-                          }`}
+                          className={`w-full rounded-md border bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none transition-all scroll-mt-24 ${
+                            searchInputPulse
+                              ? 'border-blue-500 ring-2 ring-blue-400/50'
+                              : 'border-slate-300'
+                          } ${searchTestQuery ? 'pr-7' : ''}`}
                         />
                         {searchTestQuery && (
                           <button
@@ -6864,28 +6904,33 @@ export function ExtractorWorkbench({
                             placeholder="可选：指定单部详情页 URL（会覆盖片名）"
                             className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
                           />
+                          <button
+                            type="button"
+                            data-testid="copy-detail-url-btn"
+                            disabled={!verifyDetailUrl.trim()}
+                            onClick={() => void handleCopyDetailUrl()}
+                            title={verifyDetailUrl.trim() ? '复制视频播放页地址' : '暂无可复制地址'}
+                            className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                              copiedDetailUrl
+                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                                : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                            }`}
+                          >
+                            {copiedDetailUrl ? (
+                              <Check className="h-3 w-3 shrink-0" />
+                            ) : (
+                              <Copy className="h-3 w-3 shrink-0" />
+                            )}
+                            <span>{copiedDetailUrl ? '已复制' : '复制'}</span>
+                          </button>
                           {verifyDetailUrl.trim() && (
-                            <>
-                              <button
-                                type="button"
-                                data-testid="copy-detail-url-btn"
-                                onClick={() => void handleCopyDetailUrl()}
-                                className={`shrink-0 rounded-md border px-2 py-1.5 text-[11px] font-medium transition-colors ${
-                                  copiedDetailUrl
-                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                                    : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                                }`}
-                              >
-                                {copiedDetailUrl ? '已复制' : '复制'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setVerifyDetailUrl('')}
-                                className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
-                              >
-                                清空
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              onClick={() => setVerifyDetailUrl('')}
+                              className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200 whitespace-nowrap"
+                            >
+                              清空
+                            </button>
                           )}
                         </div>
                       </div>
@@ -7285,8 +7330,32 @@ export function ExtractorWorkbench({
                                   </p>
                                 )}
 
-                                <div className="text-[10px] font-mono text-slate-400 break-all line-clamp-1">
-                                  {pv.testedDetailUrl}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <div
+                                    title="左右滑动查看完整播放页地址"
+                                    className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap rounded-md border border-slate-200/90 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-600 select-all"
+                                  >
+                                    {pv.testedDetailUrl}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    data-testid="copy-tested-detail-url-btn"
+                                    disabled={!pv.testedDetailUrl?.trim()}
+                                    onClick={() => void handleCopyTestedDetailUrl(pv.testedDetailUrl || '')}
+                                    title="复制视频播放页地址"
+                                    className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                                      copiedTestedDetailUrl
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                                        : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                                    }`}
+                                  >
+                                    {copiedTestedDetailUrl ? (
+                                      <Check className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <Copy className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span>{copiedTestedDetailUrl ? '已复制' : '复制'}</span>
+                                  </button>
                                 </div>
 
                                 {/* Compact facts shown beside poster on wider screens when metadata is present */}
@@ -8788,14 +8857,23 @@ export function ExtractorWorkbench({
                 onClick={scrollToWorkbenchTop}
                 title="回到页首"
                 aria-label="回到页首"
-                className={`flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors ${
-                  playbackVerifyLogs.length > 0 && !isNearPlaybackLogs
-                    ? 'rounded-t-xl'
-                    : 'rounded-xl'
-                }`}
+                className="first:rounded-t-xl last:rounded-b-xl flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors"
               >
                 <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="text-[9.5px] font-medium leading-tight mt-0.5">顶部</span>
+              </button>
+            )}
+            {selectedSite && (
+              <button
+                type="button"
+                data-testid="quick-nav-search-btn"
+                onClick={scrollToSearchInput}
+                title="定位到搜索输入框"
+                aria-label="定位到搜索输入框"
+                className="first:rounded-t-xl last:rounded-b-xl flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors"
+              >
+                <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="text-[9.5px] font-medium leading-tight mt-0.5">搜索</span>
               </button>
             )}
             {playbackVerifyLogs.length > 0 && !isNearPlaybackLogs && (
@@ -8804,9 +8882,7 @@ export function ExtractorWorkbench({
                 onClick={scrollToPlaybackLogs}
                 title="定位到实测日志"
                 aria-label="定位到实测日志"
-                className={`relative flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors ${
-                  showQuickJumpDock ? 'rounded-b-xl' : 'rounded-xl'
-                }`}
+                className="relative first:rounded-t-xl last:rounded-b-xl flex flex-col items-center justify-center w-10 py-1.5 text-slate-700 hover:bg-slate-50 hover:text-blue-600 active:bg-slate-100 transition-colors"
               >
                 <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
                 <span className="text-[9.5px] font-medium leading-tight mt-0.5">日志</span>

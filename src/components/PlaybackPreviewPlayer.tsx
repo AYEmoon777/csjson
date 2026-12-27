@@ -6,6 +6,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
@@ -170,6 +171,13 @@ interface PlaybackPreviewPlayerProps {
   onPlaybackError?: (errorMessage: string) => void;
   onReSniff?: () => void;
   onOpenEmbed?: () => void;
+  pendingMode?: boolean;
+  pendingPhase?: 'sniffing' | 'verifying' | 'error';
+  pendingStatusText?: string;
+  pendingPosterUrl?: string;
+  pendingPosterNode?: ReactNode;
+  onPendingRetry?: () => void;
+  onPendingOpenBrowser?: () => void;
   onClose: () => void;
 }
 
@@ -245,6 +253,13 @@ export const PlaybackPreviewPlayer = forwardRef<
     onPlaybackError,
     onReSniff,
     onOpenEmbed,
+    pendingMode = false,
+    pendingPhase = 'sniffing',
+    pendingStatusText,
+    pendingPosterUrl,
+    pendingPosterNode,
+    onPendingRetry,
+    onPendingOpenBrowser,
     onClose,
   },
   ref
@@ -448,6 +463,9 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [edgeScrubbing, setEdgeScrubbing] = useState(false);
   const ytOriginRectRef = useRef(youtubeOriginRect);
   ytOriginRectRef.current = youtubeOriginRect;
+  const pendingModeRef = useRef(pendingMode);
+  pendingModeRef.current = pendingMode;
+  const prevPendingModeRef = useRef(pendingMode);
   const ytEnterAnimRafRef = useRef<number | null>(null);
   const controlsHideTimerRef = useRef<number | null>(null);
   const controlsVisibleRef = useRef(false);
@@ -513,9 +531,9 @@ export const PlaybackPreviewPlayer = forwardRef<
   // above React's overlay controls, swallow taps, or get stuck at the bottom before layout settles.
   // The system-wide "置顶悬浮" button still launches FloatingPipService in overlay mode seamlessly.
   const useSingleNativeEngine =
-    !youtubeMode && nativeSeamlessDockAvailable && nativeOverlayPerm === true;
+    !pendingMode && !youtubeMode && nativeSeamlessDockAvailable && nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
-    nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
+    !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
 
@@ -647,6 +665,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   }, []);
 
   const revealControlsBriefly = useCallback((durationMs = 2800) => {
+    if (pendingModeRef.current) return;
     controlsVisibleRef.current = true;
     setControlsVisible(true);
     if (controlsHideTimerRef.current !== null) {
@@ -674,6 +693,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   }, []);
 
   const toggleControlsVisibility = useCallback(() => {
+    if (pendingModeRef.current) return;
     setControlsVisible((prev) => {
       const next = !prev;
       controlsVisibleRef.current = next;
@@ -1832,7 +1852,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
   useEffect(() => {
-    if (useSingleNativeEngine) return;
+    if (useSingleNativeEngine || pendingMode) return;
     const video = videoRef.current;
     if (!video || !src) return;
     if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
@@ -2032,7 +2052,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, retryNonce, useProxy]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, pendingMode, retryNonce, useProxy]);
 
   const appliedSeekKeyRef = useRef<string | null>(null);
   useEffect(() => {
@@ -2369,7 +2389,8 @@ export const PlaybackPreviewPlayer = forwardRef<
   }, [youtubeMode, youtubeMinimized, youtubeTopOffset, isFullscreen]);
 
   // Reset entrance state cleanly ONLY when a new video starts (youtubeEnterNonce changes), NEVER when expanding from mini!
-  useEffect(() => {
+  // Uses useLayoutEffect so the shared-rect flight starts on the very first paint with zero top-slot flash.
+  useLayoutEffect(() => {
     if (!youtubeMode || !youtubeEnterNonce || youtubeMinimized) return;
     if (lastHandledEnterNonceRef.current === youtubeEnterNonce) return;
     lastHandledEnterNonceRef.current = youtubeEnterNonce;
@@ -2377,6 +2398,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     ytProgressRef.current = 0;
     portraitProgressRef.current = 0;
     setIsFloating(false);
+    if (pendingModeRef.current) {
+      hideControlsNow();
+    }
     applyYoutubeBaseLayout();
 
     const origin = ytOriginRectRef.current;
@@ -2419,7 +2443,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       const startedAt = performance.now();
 
       cardRef.current.style.willChange = 'transform, opacity';
-      cardRef.current.style.opacity = '0.94';
+      cardRef.current.style.opacity = '0.96';
       applyGpuBoxTransform({ x: startX, y: startY, width: startW, height: startH, borderRadius: 12 });
       ytCompanionStyleRef.current?.({
         translateY: 32,
@@ -2441,7 +2465,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         const br = 12 * (1 - eased);
         applyGpuBoxTransform({ x: cx, y: cy, width: cw, height: ch, borderRadius: br });
         if (cardRef.current) {
-          cardRef.current.style.opacity = (0.94 + 0.06 * eased).toFixed(3);
+          cardRef.current.style.opacity = (0.96 + 0.04 * eased).toFixed(3);
         }
         const compT = Math.max(0, Math.min(1, (rawT - 0.14) / 0.86));
         const compEased = 1 - Math.pow(1 - compT, 2.6);
@@ -2466,7 +2490,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         }
       };
       ytEnterAnimRafRef.current = window.requestAnimationFrame(step);
-      revealControlsBriefly(2600);
+      if (!pendingModeRef.current) {
+        revealControlsBriefly(2600);
+      }
       return () => {
         if (ytEnterAnimRafRef.current !== null) {
           window.cancelAnimationFrame(ytEnterAnimRafRef.current);
@@ -2481,10 +2507,23 @@ export const PlaybackPreviewPlayer = forwardRef<
     setYtEntering(true);
     applyYoutubeFrame(0);
     // Briefly reveal the bright-white controls (play/pause, close, fullscreen) on video start
-    revealControlsBriefly(2600);
+    if (!pendingModeRef.current) {
+      revealControlsBriefly(2600);
+    }
     const t = window.setTimeout(() => setYtEntering(false), 260);
     return () => window.clearTimeout(t);
-  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame, applyGpuBoxTransform, resolveYoutubeTopOffset, revealControlsBriefly]);
+  }, [youtubeMode, youtubeEnterNonce, youtubeMinimized, applyYoutubeBaseLayout, applyYoutubeFrame, applyGpuBoxTransform, resolveYoutubeTopOffset, revealControlsBriefly, hideControlsNow]);
+
+  // Smoothly reveal controls right when an instant pending cover resolves into a live stream
+  useEffect(() => {
+    const wasPending = prevPendingModeRef.current;
+    prevPendingModeRef.current = pendingMode;
+    if (pendingMode) {
+      hideControlsNow();
+    } else if (wasPending && !isFloating && !errorMsg) {
+      revealControlsBriefly(2400);
+    }
+  }, [pendingMode, isFloating, errorMsg, hideControlsNow, revealControlsBriefly]);
 
   // Sync progress line smoothly on mount / source change using pure GPU scaleX
   useEffect(() => {
@@ -4797,14 +4836,150 @@ export const PlaybackPreviewPlayer = forwardRef<
             )}
 
             {/* Loading spinner for Web <video> */}
-            {!useSingleNativeEngine && status === 'loading' && !errorMsg && (
+            {!pendingMode && !useSingleNativeEngine && status === 'loading' && !errorMsg && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
                 <Loader2 className="h-7 w-7 text-white/85 animate-spin drop-shadow-[0_1px_6px_rgba(0,0,0,0.65)]" />
               </div>
             )}
 
+            {/* Instant seamless cover stage rendered from frame 0 while stream is being captured/verified */}
+            {pendingMode && (
+              <div
+                data-testid="player-pending-stage"
+                className="absolute inset-0 z-25 overflow-hidden bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 flex items-center justify-center"
+              >
+                {pendingPosterNode ? (
+                  <>
+                    <div className="pointer-events-none absolute inset-0 scale-110 blur-xl opacity-40 overflow-hidden">
+                      {pendingPosterNode}
+                    </div>
+                    <div className="pointer-events-none relative h-full w-full flex items-center justify-center">
+                      {pendingPosterNode}
+                    </div>
+                  </>
+                ) : pendingPosterUrl ? (
+                  <>
+                    <img
+                      src={pendingPosterUrl}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover scale-110 blur-xl opacity-40"
+                    />
+                    <img
+                      src={pendingPosterUrl}
+                      alt={title}
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none relative h-full w-full object-contain"
+                    />
+                  </>
+                ) : null}
+
+                {/* Subtle dark scrim so status & controls stay crisp over bright covers */}
+                <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/45 via-black/35 to-black/60" />
+
+                {/* Top corner close button (and minimize button in docked mode) */}
+                {!isYtTransitioning && (
+                  <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between px-2.5 pt-2">
+                    <div>
+                      {youtubeMode && !isFloating && !isFullscreen && (
+                        <button
+                          type="button"
+                          data-no-yt-drag="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            animateYoutubeTo(1);
+                          }}
+                          aria-label="收起为右下角小窗"
+                          title="收起为右下角小窗"
+                          className="pointer-events-auto h-8 w-8 inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/65 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                        >
+                          <ChevronDown className="h-5 w-5" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-no-yt-drag="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onClose();
+                      }}
+                      aria-label="关闭播放器"
+                      title="关闭播放器"
+                      className="pointer-events-auto h-8 w-8 inline-flex items-center justify-center rounded-full bg-black/45 text-white/95 hover:bg-black/65 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
+
+                {/* Centered slim loading indicator or inline error actions */}
+                {pendingPhase === 'error' ? (
+                  <div
+                    data-no-yt-drag="true"
+                    className="relative z-10 mx-4 max-w-sm rounded-xl bg-slate-950/85 border border-amber-400/35 px-3.5 py-2.5 text-center text-white shadow-xl backdrop-blur-sm space-y-2"
+                  >
+                    <div className="flex items-center justify-center gap-1.5 text-amber-300 text-xs font-medium">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span className="leading-snug">
+                        {pendingStatusText || '未能捕获视频流，请重试或打开验证'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-center gap-2">
+                      {onPendingRetry && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPendingRetry();
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-blue-600 hover:bg-blue-500 active:scale-95 px-2.5 py-1 text-[11px] font-medium text-white transition-all"
+                        >
+                          <RotateCw className="h-3 w-3" />
+                          重试抓流
+                        </button>
+                      )}
+                      {onPendingOpenBrowser && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onPendingOpenBrowser();
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 active:scale-95 border border-white/20 px-2.5 py-1 text-[11px] font-medium text-white transition-all"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                          打开验证
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="pointer-events-none relative z-10 flex flex-col items-center gap-2 px-4 text-center">
+                    <div className="inline-flex items-center gap-2 rounded-full bg-black/55 backdrop-blur-sm border border-white/12 px-3.5 py-1.5 text-white/95 shadow-lg">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-300 shrink-0" />
+                      <span className="text-[11.5px] font-medium tracking-[0.01em] whitespace-nowrap">
+                        {pendingStatusText ||
+                          (pendingPhase === 'verifying'
+                            ? '正在打开内置浏览器过验证...'
+                            : '正在后台静默捕获视频流...')}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Indeterminate shimmer line flush along bottom edge (exact same 2.5px footprint as live seekbar) */}
+                {pendingPhase !== 'error' && (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] overflow-hidden bg-white/20 z-10">
+                    <div className="h-full w-[38%] bg-gradient-to-r from-transparent via-blue-400 to-transparent animate-sf-edge-shimmer" />
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Persistent bright-white mini floating corner controls (hidden during transition so icons never jump) */}
-            {isFloating && !isYtTransitioning && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
+            {!pendingMode && isFloating && !isYtTransitioning && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
                 data-testid="mini-persistent-controls"
                 className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-1.5"
@@ -4873,7 +5048,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             )}
 
             {/* Auto-hiding bright-white minimalist overlay controls (hidden cleanly with zero transition during resize) */}
-            {!errorMsg && !isPhoneOverlayActive && !isSystemPip && (
+            {!pendingMode && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
                 aria-hidden={!controlsVisible || isYtTransitioning}
                 data-testid="player-overlay-controls"
@@ -5328,7 +5503,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             )}
 
             {/* Always-on full-width bottom-edge interactive seek/scrub progress bar (docked) or passive hairline (mini) */}
-            {!isFullscreen && !errorMsg && (() => {
+            {!pendingMode && !isFullscreen && !errorMsg && (() => {
               const isInteractiveEdge = youtubeMode && !isFloating;
               const liveDurSec = useSingleNativeEngine
                 ? nativeDurMs / 1000

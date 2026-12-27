@@ -18,6 +18,7 @@ import { BackupRestoreModal } from './components/BackupRestoreModal';
 import { ProxySettingsModal } from './components/ProxySettingsModal';
 import { HistoryBottomSheet } from './components/HistoryBottomSheet';
 import { VideoTitleInfoCard } from './components/VideoTitleInfoCard';
+import { SmartPosterImage } from './components/SmartPosterImage';
 import {
   WatchHistoryView,
   type WatchHistoryResumeStatus,
@@ -224,6 +225,9 @@ export default function App() {
     siteId?: string;
     episodeLabel?: string;
     lineName?: string;
+    pendingMode?: boolean;
+    pendingPhase?: 'sniffing' | 'verifying' | 'error';
+    pendingMessage?: string;
   } | null>(null);
   const [globalPlayerReady, setGlobalPlayerReady] = useState(false);
   useEffect(() => {
@@ -1532,46 +1536,54 @@ export default function App() {
     void prefetchPosterForHistoryItem(params.item);
     setHistoryDrawerOpen(false);
     const session = getEphemeralHostSession(params.item.detailUrl || params.item.siteUrl || params.streamUrl);
-    setHistoryPlayerState({
-      historyId: params.item.id,
-      item: params.item,
-      originTab: activeTab,
-      src: params.streamUrl,
-      rawUrl: params.streamUrl,
-      streamType: params.streamType,
-      title: params.item.episodeLabel
-        ? `${params.item.title} · ${formatEpisodeBadgeLabel(params.item.episodeLabel)}`
-        : params.item.title,
-      requestHeaders: {
-        ...(params.referer || params.item.referer
-          ? { referer: params.referer || params.item.referer }
-          : {}),
-        ...(params.origin || params.item.origin
-          ? { origin: params.origin || params.item.origin }
-          : {}),
-        ...(params.userAgent || session?.userAgent || params.item.userAgent
-          ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
-          : {}),
-        ...(params.cookie || session?.cookies
-          ? { cookie: params.cookie || session?.cookies }
-          : {}),
-      },
-      embedUrl: params.item.embedUrl,
-      pageUrl: getResumeTargetPageUrl(params.item) || undefined,
-      useProxy: params.item.useProxy !== false,
-      initialSeekSeconds: params.initialSeekSeconds,
-      attemptedFallback: params.attemptedFallback,
-      manualExpandedOnOtherTab: false,
-      pinnedFloating: false,
-      youtubeMode: true,
-      youtubeMinimized: false,
-      youtubeEnterNonce: Date.now(),
-      youtubeOriginRect: params.originRect ?? null,
-      seriesCatalog: getSeriesCatalogForItem(params.item),
-      activeDetailUrl: params.item.detailUrl || getResumeTargetPageUrl(params.item) || undefined,
-      siteId: params.item.siteId,
-      episodeLabel: params.item.episodeLabel,
-      lineName: params.item.lineName,
+    setHistoryPlayerState((prev) => {
+      const reusePendingSlot = Boolean(
+        prev && prev.youtubeMode && prev.historyId === params.item.id && prev.pendingMode
+      );
+      return {
+        historyId: params.item.id,
+        item: params.item,
+        originTab: reusePendingSlot ? prev!.originTab : activeTab,
+        src: params.streamUrl,
+        rawUrl: params.streamUrl,
+        streamType: params.streamType,
+        title: params.item.episodeLabel
+          ? `${params.item.title} · ${formatEpisodeBadgeLabel(params.item.episodeLabel)}`
+          : params.item.title,
+        requestHeaders: {
+          ...(params.referer || params.item.referer
+            ? { referer: params.referer || params.item.referer }
+            : {}),
+          ...(params.origin || params.item.origin
+            ? { origin: params.origin || params.item.origin }
+            : {}),
+          ...(params.userAgent || session?.userAgent || params.item.userAgent
+            ? { userAgent: params.userAgent || session?.userAgent || params.item.userAgent }
+            : {}),
+          ...(params.cookie || session?.cookies
+            ? { cookie: params.cookie || session?.cookies }
+            : {}),
+        },
+        embedUrl: params.item.embedUrl,
+        pageUrl: getResumeTargetPageUrl(params.item) || undefined,
+        useProxy: params.item.useProxy !== false,
+        initialSeekSeconds: params.initialSeekSeconds,
+        attemptedFallback: params.attemptedFallback,
+        manualExpandedOnOtherTab: false,
+        pinnedFloating: reusePendingSlot ? Boolean(prev!.pinnedFloating) : false,
+        youtubeMode: true,
+        youtubeMinimized: reusePendingSlot ? Boolean(prev!.youtubeMinimized) : false,
+        youtubeEnterNonce: reusePendingSlot ? prev!.youtubeEnterNonce : Date.now(),
+        youtubeOriginRect: reusePendingSlot ? null : (params.originRect ?? null),
+        seriesCatalog: getSeriesCatalogForItem(params.item),
+        activeDetailUrl: params.item.detailUrl || getResumeTargetPageUrl(params.item) || undefined,
+        siteId: params.item.siteId,
+        episodeLabel: params.item.episodeLabel,
+        lineName: params.item.lineName,
+        pendingMode: false,
+        pendingPhase: undefined,
+        pendingMessage: undefined,
+      };
     });
     if (!getSeriesCatalogForItem(params.item)?.isSeries) {
       ensureSeriesCatalogForItem(params.item);
@@ -1691,9 +1703,79 @@ export default function App() {
       return;
     }
 
+    // Immediately dock the tapped history card into the top player slot with shared-rect flight
+    // BEFORE waiting for background sniffing or browser verification!
+    const outgoingId = historyPlayerState?.historyId || historyPlayerState?.item?.id;
+    const outgoingItem =
+      (outgoingId ? watchHistory.find((h) => h.id === outgoingId) : undefined) ||
+      historyPlayerState?.item;
+    if (outgoingItem) {
+      void prefetchPosterForHistoryItem(outgoingItem);
+    }
+    void prefetchPosterForHistoryItem(item);
+    setHistoryDrawerOpen(false);
+    const initialPhase: 'sniffing' | 'verifying' =
+      canSilentSniff && !item.requiresChallenge ? 'sniffing' : 'verifying';
+    const initialMsg =
+      initialPhase === 'sniffing'
+        ? '正在后台静默捕获视频流...'
+        : '正在打开内置浏览器过验证并自动返回...';
+    const enterNonce = Date.now();
+    setHistoryPlayerState((prev) => {
+      const keepSameDockedSlot = Boolean(
+        prev && prev.youtubeMode && prev.historyId === item.id && !options?.originRect
+      );
+      return {
+        historyId: item.id,
+        item,
+        originTab: keepSameDockedSlot ? prev!.originTab : activeTab,
+        src: '',
+        rawUrl: '',
+        streamType: item.streamType || 'hls',
+        title: item.episodeLabel
+          ? `${item.title} · ${formatEpisodeBadgeLabel(item.episodeLabel)}`
+          : item.title,
+        embedUrl: item.embedUrl,
+        pageUrl,
+        useProxy: useProxyFlag,
+        initialSeekSeconds: seekSec,
+        attemptedFallback: false,
+        manualExpandedOnOtherTab: false,
+        pinnedFloating: keepSameDockedSlot ? Boolean(prev!.pinnedFloating) : false,
+        youtubeMode: true,
+        youtubeMinimized: keepSameDockedSlot ? Boolean(prev!.youtubeMinimized) : false,
+        youtubeEnterNonce: keepSameDockedSlot ? prev!.youtubeEnterNonce : enterNonce,
+        youtubeOriginRect: keepSameDockedSlot ? null : (options?.originRect ?? null),
+        seriesCatalog: getSeriesCatalogForItem(item),
+        activeDetailUrl: item.detailUrl || pageUrl || undefined,
+        siteId: item.siteId,
+        episodeLabel: item.episodeLabel,
+        lineName: item.lineName,
+        pendingMode: true,
+        pendingPhase: initialPhase,
+        pendingMessage: initialMsg,
+      };
+    });
+    if (!getSeriesCatalogForItem(item)?.isSeries) {
+      ensureSeriesCatalogForItem(item);
+    }
+
+    const updatePendingStatus = (
+      phase: 'sniffing' | 'verifying' | 'error',
+      message: string
+    ) => {
+      setHistoryPlayerState((prev) =>
+        prev && prev.historyId === item.id && prev.pendingMode
+          ? { ...prev, pendingPhase: phase, pendingMessage: message }
+          : prev
+      );
+    };
+
     try {
       // Phase 1: Try silent background stream capture first (zero popup if no human check needed)
+      let ranPhase1Sniff = false;
       if (canSilentSniff && !item.requiresChallenge) {
+        ranPhase1Sniff = true;
         setHistoryResumeStatus({
           itemId: item.id,
           phase: 'sniffing',
@@ -1762,6 +1844,12 @@ export default function App() {
           phase: 'verifying',
           message: '正在打开内置浏览器过验证并自动返回...',
         });
+        updatePendingStatus('verifying', '正在打开内置浏览器过验证并自动返回...');
+        // Let the shared-rect flight finish visibly into the top-docked slot before launching native BrowserActivity
+        if (!ranPhase1Sniff && options?.originRect) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 280));
+          if (clearIfStale()) return;
+        }
         const brRes = await openNativeBrowser({
           url: pageUrl,
           ua: 'mobile',
@@ -1858,6 +1946,7 @@ export default function App() {
             phase: 'sniffing',
             message: '验证已通过，正在静默捕获最新视频流...',
           });
+          updatePendingStatus('sniffing', '验证已通过，正在静默捕获最新视频流...');
           const postSniff = await sniffNativePlayback(pageUrl, {
             ua: 'mobile',
             cookie: brRes.cookies,
@@ -1917,6 +2006,7 @@ export default function App() {
           phase: 'verifying',
           message: '正在自动通过人机验证...',
         });
+        updatePendingStatus('verifying', '正在自动通过人机验证...');
         await solveNativeChallenge({
           url: pageUrl,
           ua: 'mobile',
@@ -1926,6 +2016,8 @@ export default function App() {
         if (clearIfStale()) return;
       }
 
+      const failMsg = '未能捕获视频流，可重试抓流或打开验证';
+      updatePendingStatus('error', failMsg);
       setHistoryResumeStatus({
         itemId: item.id,
         phase: 'error',
@@ -1936,10 +2028,12 @@ export default function App() {
       }, 3600);
     } catch (err) {
       if (clearIfStale()) return;
+      const errMsg = err instanceof Error ? err.message : '自动抓流失败，请重试';
+      updatePendingStatus('error', errMsg);
       setHistoryResumeStatus({
         itemId: item.id,
         phase: 'error',
-        message: err instanceof Error ? err.message : '自动抓流失败，请重试',
+        message: errMsg,
       });
       window.setTimeout(() => {
         setHistoryResumeStatus((cur) => (cur?.itemId === item.id ? null : cur));
@@ -2451,7 +2545,6 @@ export default function App() {
                     const targetItem = historyPlayerState.item;
                     const savedSeek = historyPlayerState.initialSeekSeconds;
                     const wasPreview = isLikelyAdOrPreviewStreamUrl(historyPlayerState.rawUrl);
-                    setHistoryPlayerState(null);
                     showNotice(
                       wasPreview
                         ? '检测到预告片段地址，正在自动重新抓取正片流...'
@@ -2468,7 +2561,6 @@ export default function App() {
                     ? () => {
                         const targetItem = historyPlayerState.item!;
                         const savedSeek = historyPlayerState.initialSeekSeconds;
-                        setHistoryPlayerState(null);
                         showNotice('正在重新抓取最新正片视频流...');
                         void handleResumeWatchHistory(
                           { ...targetItem, currentTimeSeconds: savedSeek },
@@ -2487,7 +2579,56 @@ export default function App() {
                     void handleOpenHistoryInBrowser(targetUrl, historyPlayerState.useProxy);
                   }
                 }}
-                onClose={() => setHistoryPlayerState(null)}
+                pendingMode={Boolean(historyPlayerState.pendingMode)}
+                pendingPhase={historyPlayerState.pendingPhase}
+                pendingStatusText={historyPlayerState.pendingMessage}
+                pendingPosterUrl={historyPlayerState.item?.posterUrl}
+                pendingPosterNode={
+                  historyPlayerState.pendingMode && historyPlayerState.item ? (
+                    <SmartPosterImage
+                      src={historyPlayerState.item.posterUrl}
+                      detailUrl={historyPlayerState.item.detailUrl || historyPlayerState.pageUrl}
+                      alt={historyPlayerState.title}
+                      siteUrl={historyPlayerState.item.siteUrl}
+                      useProxy={historyPlayerState.useProxy}
+                      showLabel={false}
+                      className="h-full w-full object-contain pointer-events-none select-none"
+                      fallbackClassName="flex h-full w-full items-center justify-center bg-transparent text-slate-600"
+                    />
+                  ) : undefined
+                }
+                onPendingRetry={
+                  historyPlayerState.item
+                    ? () => {
+                        const targetItem = historyPlayerState.item!;
+                        const savedSeek = historyPlayerState.initialSeekSeconds;
+                        void handleResumeWatchHistory(
+                          { ...targetItem, currentTimeSeconds: savedSeek },
+                          { skipDirect: true, forceRefresh: true }
+                        );
+                      }
+                    : undefined
+                }
+                onPendingOpenBrowser={() => {
+                  const targetUrl =
+                    historyPlayerState.pageUrl ||
+                    (historyPlayerState.item
+                      ? getResumeTargetPageUrl(historyPlayerState.item)
+                      : null);
+                  if (targetUrl) {
+                    void handleOpenHistoryInBrowser(targetUrl, historyPlayerState.useProxy);
+                  }
+                }}
+                onClose={() => {
+                  if (
+                    historyPlayerState.pendingMode ||
+                    (activeHistoryId && historyResumeStatus?.itemId === activeHistoryId)
+                  ) {
+                    historyResumeTokenRef.current += 1;
+                    setHistoryResumeStatus(null);
+                  }
+                  setHistoryPlayerState(null);
+                }}
               />
             </div>
           );
