@@ -1578,9 +1578,23 @@ public class NativeBrowserPlugin extends Plugin {
                 if (idx >= 0 && idx < 20) safe.put("iframeIdx", idx);
                 String srcHost = hint.optString("srcHost", "").trim().toLowerCase(Locale.ROOT);
                 if (!srcHost.isEmpty() && srcHost.length() <= 120) safe.put("srcHost", srcHost);
+                String sel = hint.optString("selector", "").trim();
+                if (!sel.isEmpty() && sel.length() <= 240) safe.put("selector", sel);
             } else if ("selector".equals(kind)) {
                 String sel = hint.optString("selector", "").trim();
-                if (!sel.isEmpty() && sel.length() <= 180) safe.put("selector", sel);
+                if (!sel.isEmpty() && sel.length() <= 240) safe.put("selector", sel);
+            }
+            String pathSel = hint.optString("pathSelector", "").trim();
+            if (!pathSel.isEmpty() && pathSel.length() <= 320) safe.put("pathSelector", pathSel);
+            double docX = hint.optDouble("docX", -1.0);
+            double docY = hint.optDouble("docY", -1.0);
+            double docW = hint.optDouble("docW", -1.0);
+            double docH = hint.optDouble("docH", -1.0);
+            if (docX >= 0.0 && docY >= 0.0) {
+                safe.put("docX", Math.round(docX * 10.0) / 10.0);
+                safe.put("docY", Math.round(docY * 10.0) / 10.0);
+                if (docW > 0.0) safe.put("docW", Math.round(docW));
+                if (docH > 0.0) safe.put("docH", Math.round(docH));
             }
             safe.put("updatedAt", System.currentTimeMillis());
 
@@ -2026,61 +2040,88 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    if(ds&&ds.indexOf('{')>=0){try{scanObj(JSON.parse(ds),0,baseHref);}catch(e){}}"
                 + "  }}catch(e){}"
                 + "  if(cfDetected)return;"
-                + "  var clickedThisTick=0;"
-                + "  try{var playEls=doc.querySelectorAll(primaryPlaySel);"
-                + "  for(var i=0;i<playEls.length&&i<20&&clickedThisTick<3;i++){"
-                + "    var pe=playEls[i];"
-                + "    var pCs=win.getComputedStyle(pe);if(pCs.display==='none'||pCs.visibility==='hidden')continue;"
-                + "    var pTxt=((pe.textContent||'')+' '+(pe.getAttribute&&pe.getAttribute('aria-label')||'')+' '+(pe.getAttribute&&pe.getAttribute('title')||'')).toLowerCase();"
-                + "    if(/trailer|preview|download|login|register|signup|share|comment|like|report|pause|暂停/i.test(pTxt))continue;"
-                + "    if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
-                + "      pe.__sfClicked=true;clickedThisTick++;"
-                + "      fireClick(pe,win);"
-                + "      if(!window.__sfSavedLocked){try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}}"
-                + "    }"
-                + "  }}catch(e){}"
-                + "  if(clickedThisTick===0&&window.__sfClickStage>=3){"
-                + "    try{var srcEls=doc.querySelectorAll(fallbackSourceSel);"
-                + "    for(var si=0;si<srcEls.length&&si<12&&clickedThisTick<2;si++){"
-                + "      var se=srcEls[si];var sCs=win.getComputedStyle(se);if(sCs.display==='none'||sCs.visibility==='hidden')continue;"
-                + "      var sNume=(se.getAttribute&&se.getAttribute('data-nume'))||'';"
-                + "      var sTxt=((se.textContent||'')+' '+(se.getAttribute&&se.getAttribute('aria-label')||'')).toLowerCase();"
-                + "      if(/trailer|preview|download|login|register|signup|share|comment|like|report/i.test(sNume+' '+sTxt))continue;"
-                + "      if(!se.__sfClicked){se.__sfClicked=true;clickedThisTick++;fireClick(se,win);}"
+                + "  if(!window.__sfSavedLocked){"
+                + "    var clickedThisTick=0;"
+                + "    try{var playEls=doc.querySelectorAll(primaryPlaySel);"
+                + "    for(var i=0;i<playEls.length&&i<20&&clickedThisTick<3;i++){"
+                + "      var pe=playEls[i];"
+                + "      var pCs=win.getComputedStyle(pe);if(pCs.display==='none'||pCs.visibility==='hidden')continue;"
+                + "      var pTxt=((pe.textContent||'')+' '+(pe.getAttribute&&pe.getAttribute('aria-label')||'')+' '+(pe.getAttribute&&pe.getAttribute('title')||'')).toLowerCase();"
+                + "      if(/trailer|preview|download|login|register|signup|share|comment|like|report|pause|暂停/i.test(pTxt))continue;"
+                + "      if(!pe.__sfClicked||(allowRetryClick&&clickedThisTick===0)){"
+                + "        pe.__sfClicked=true;clickedThisTick++;"
+                + "        fireClick(pe,win);"
+                + "        try{var pr=pe.getBoundingClientRect();if(pr.width>14&&pr.height>14){window.__sfTapTarget=toNormTap(offX+pr.left+pr.width/2,offY+pr.top+pr.height/2,'dom_play','');}}catch(e){}"
+                + "      }"
                 + "    }}catch(e){}"
-                + "  }"
-                + "  if(clickedThisTick===0){"
-                + "    try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
-                + "  }"
-                + "  try{var rawVids=Array.prototype.slice.call(doc.querySelectorAll('video'));var realVids=[];for(var vi=0;vi<rawVids.length&&vi<12;vi++){var rv=rawVids[vi];if(isLikelyAdVideoEl(rv,win))continue;var rvr=rv.getBoundingClientRect();realVids.push({el:rv,area:Math.max(0,rvr.width)*Math.max(0,rvr.height)});}realVids.sort(function(a,b){return b.area-a.area;});for(var rvi=0;rvi<realVids.length&&rvi<3;rvi++){var vd=realVids[rvi].el;vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>120&&vr.height>80&&!window.__sfSavedLocked){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
-                + "  if(!window.__sfTapTarget){"
-                + "    var bestBox=doc.querySelector(boxSel);"
-                + "    if(bestBox){"
-                + "      try{if(bestBox.scrollIntoView)bestBox.scrollIntoView({block:'center',inline:'center'});var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
-                + "        window.__sfTapTarget=toNormTap(offX+br.left+br.width/2,offY+br.top+br.height/2,'player_box','');"
-                + "        if(clickedThisTick===0&&(!win.__sfCenterTapped||allowRetryClick)){win.__sfCenterTapped=true;fireClick(bestBox,win);}"
+                + "    if(clickedThisTick===0&&window.__sfClickStage>=3){"
+                + "      try{var srcEls=doc.querySelectorAll(fallbackSourceSel);"
+                + "      for(var si=0;si<srcEls.length&&si<12&&clickedThisTick<2;si++){"
+                + "        var se=srcEls[si];var sCs=win.getComputedStyle(se);if(sCs.display==='none'||sCs.visibility==='hidden')continue;"
+                + "        var sNume=(se.getAttribute&&se.getAttribute('data-nume'))||'';"
+                + "        var sTxt=((se.textContent||'')+' '+(se.getAttribute&&se.getAttribute('aria-label')||'')).toLowerCase();"
+                + "        if(/trailer|preview|download|login|register|signup|share|comment|like|report/i.test(sNume+' '+sTxt))continue;"
+                + "        if(!se.__sfClicked){se.__sfClicked=true;clickedThisTick++;fireClick(se,win);}"
                 + "      }}catch(e){}"
+                + "    }"
+                + "    if(clickedThisTick===0){"
+                + "      try{var bgDivs=doc.querySelectorAll('div,a,button,span');for(var bi=0;bi<bgDivs.length&&bi<160;bi++){var bd=bgDivs[bi];if(bd.__sfBgClicked&&!allowRetryClick)continue;var bcs=win.getComputedStyle(bd);if(bcs.display==='none'||bcs.visibility==='hidden')continue;if(!/play\\.(?:png|svg|webp|gif)/i.test(bcs.backgroundImage||''))continue;try{if(bd.scrollIntoView)bd.scrollIntoView({block:'center',inline:'center'});}catch(e){}var br2=bd.getBoundingClientRect();if(br2.width<36||br2.height<36)continue;bd.__sfBgClicked=true;clickedThisTick++;fireClick(bd,win);window.__sfTapTarget=toNormTap(offX+br2.left+br2.width/2,offY+br2.top+br2.height/2,'bg_play','');break;}}catch(e){}"
+                + "    }"
+                + "    try{var rawVids=Array.prototype.slice.call(doc.querySelectorAll('video'));var realVids=[];for(var vi=0;vi<rawVids.length&&vi<12;vi++){var rv=rawVids[vi];if(isLikelyAdVideoEl(rv,win))continue;var rvr=rv.getBoundingClientRect();realVids.push({el:rv,area:Math.max(0,rvr.width)*Math.max(0,rvr.height)});}realVids.sort(function(a,b){return b.area-a.area;});for(var rvi=0;rvi<realVids.length&&rvi<3;rvi++){var vd=realVids[rvi].el;vd.muted=true;vd.volume=0;if(vd.paused&&typeof vd.play==='function'){var pr2=vd.play();if(pr2&&typeof pr2.catch==='function')pr2.catch(function(){});}if((!vd.__sfClicked||allowRetryClick)&&clickedThisTick<3){vd.__sfClicked=true;clickedThisTick++;try{if(vd.scrollIntoView)vd.scrollIntoView({block:'center',inline:'center'});var vr=vd.getBoundingClientRect();if(vr.width>120&&vr.height>80){window.__sfTapTarget=toNormTap(offX+vr.left+vr.width/2,offY+vr.top+vr.height/2,'video','');}fireClick(vd,win);}catch(e){}}}}catch(e){}"
+                + "    if(!window.__sfTapTarget){"
+                + "      var bestBox=doc.querySelector(boxSel);"
+                + "      if(bestBox){"
+                + "        try{if(bestBox.scrollIntoView)bestBox.scrollIntoView({block:'center',inline:'center'});var br=bestBox.getBoundingClientRect();if(br.width>120&&br.height>80){"
+                + "          window.__sfTapTarget=toNormTap(offX+br.left+br.width/2,offY+br.top+br.height/2,'player_box','');"
+                + "          if(clickedThisTick===0&&(!win.__sfCenterTapped||allowRetryClick)){win.__sfCenterTapped=true;fireClick(bestBox,win);}"
+                + "        }}catch(e){}"
+                + "      }"
                 + "    }"
                 + "  }"
                 + "}"
                 + "function resolveSavedGestureTap(){"
                 + "  var g=window.__sfSavedGesture;if(!g||cfDetected)return null;"
+                + "  if(window.__sfAllowAutoOverride)return null;"
                 + "  var rx=(typeof g.relX==='number'&&g.relX>=0&&g.relX<=1)?g.relX:0.5;"
                 + "  var ry=(typeof g.relY==='number'&&g.relY>=0&&g.relY<=1)?g.relY:0.5;"
-                + "  if(g.kind==='selector'&&g.selector){"
-                + "    try{var el=document.querySelector(g.selector);if(el){var cs=window.getComputedStyle(el);if(cs.display!=='none'&&cs.visibility!=='hidden'){try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();if(r.width>12&&r.height>12){fireClick(el,window);return toNormTap(r.left+r.width*rx,r.top+r.height*ry,'saved_selector',g.selector);}}}}catch(e){}"
+                + "  if(g.kind==='selector'&&(g.selector||g.pathSelector)){"
+                + "    var el=null;"
+                + "    try{if(g.selector)el=document.querySelector(g.selector);}catch(e){}"
+                + "    if(!el&&g.pathSelector){try{el=document.querySelector(g.pathSelector);}catch(e){}}"
+                + "    if(el){try{var cs=window.getComputedStyle(el);if(cs.display!=='none'&&cs.visibility!=='hidden'){try{if(el.scrollIntoView)el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var r=el.getBoundingClientRect();if(r.width>12&&r.height>12){if(window.__sfScrollSettled){fireClick(el,window);}return toNormTap(r.left+r.width*rx,r.top+r.height*ry,'saved_selector',g.selector||g.pathSelector);}}}catch(e){}}"
                 + "  }"
                 + "  if(g.kind==='iframe'){"
-                + "    try{var vis=[];var ifs=document.querySelectorAll('iframe');for(var i=0;i<ifs.length;i++){var fr=ifs[i];var fsrc=fr.getAttribute('src')||'';if(embedSkip.test(fsrc))continue;var r=fr.getBoundingClientRect();if(r.width>=120&&r.height>=80)vis.push({el:fr,src:fsrc,area:r.width*r.height});}"
-                + "    var chosen=null;"
-                + "    if(g.srcHost){for(var j=0;j<vis.length;j++){try{var h=new URL(vis[j].src,location.href).host.toLowerCase();if(h===g.srcHost||h.indexOf(g.srcHost)>=0){chosen=vis[j].el;break;}}catch(e){}}}"
-                + "    if(!chosen&&typeof g.iframeIdx==='number'&&g.iframeIdx>=0&&g.iframeIdx<vis.length)chosen=vis[g.iframeIdx].el;"
-                + "    if(!chosen&&vis.length>0){vis.sort(function(a,b){return b.area-a.area;});chosen=vis[0].el;}"
-                + "    if(chosen){try{if(chosen.scrollIntoView)chosen.scrollIntoView({block:'center',inline:'center'});}catch(e){}var cr=chosen.getBoundingClientRect();if(cr.width>=100&&cr.height>=70){return toNormTap(cr.left+cr.width*rx,cr.top+cr.height*ry,'saved_iframe',g.srcHost||('iframe#'+(g.iframeIdx||0)));}}"
+                + "    try{"
+                + "      var chosen=null;"
+                + "      if(g.selector){try{var csIf=document.querySelector(g.selector);if(csIf&&csIf.tagName==='IFRAME')chosen=csIf;}catch(e){}}"
+                + "      if(!chosen&&g.pathSelector){try{var cpIf=document.querySelector(g.pathSelector);if(cpIf&&cpIf.tagName==='IFRAME')chosen=cpIf;}catch(e){}}"
+                + "      var vis=[];var ifs=document.querySelectorAll('iframe');for(var i=0;i<ifs.length;i++){var fr=ifs[i];var fsrc=fr.getAttribute('src')||fr.getAttribute('data-src')||'';if(embedSkip.test(fsrc))continue;var r=fr.getBoundingClientRect();if(r.width>=120&&r.height>=80)vis.push({el:fr,src:fsrc,area:r.width*r.height});}"
+                + "      if(!chosen&&g.srcHost){for(var j=0;j<vis.length;j++){try{var h=new URL(vis[j].src,location.href).host.toLowerCase();if(h===g.srcHost||h.indexOf(g.srcHost)>=0){chosen=vis[j].el;break;}}catch(e){}}}"
+                + "      if(!chosen&&typeof g.iframeIdx==='number'&&g.iframeIdx>=0&&g.iframeIdx<vis.length)chosen=vis[g.iframeIdx].el;"
+                + "      if(!chosen&&vis.length>0){vis.sort(function(a,b){return b.area-a.area;});chosen=vis[0].el;}"
+                + "      if(chosen){try{if(chosen.scrollIntoView)chosen.scrollIntoView({block:'center',inline:'center'});}catch(e){}var cr=chosen.getBoundingClientRect();if(cr.width>=100&&cr.height>=70){return toNormTap(cr.left+cr.width*rx,cr.top+cr.height*ry,'saved_iframe',g.srcHost||('iframe#'+(g.iframeIdx||0)));}}"
                 + "    }catch(e){}"
                 + "  }"
-                + "  if(window.__sfClickStage>=3&&typeof g.nx==='number'&&typeof g.ny==='number'&&g.nx>0.01&&g.nx<0.99&&g.ny>0.01&&g.ny<0.99){"
-                + "    return{nx:g.nx,ny:g.ny,kind:'saved_viewport',label:'viewport'};"
+                + "  if((g.kind==='doc'||g.kind==='selector'||g.kind==='iframe')&&typeof g.docY==='number'&&g.docY>0&&typeof g.docX==='number'&&g.docX>0){"
+                + "    try{"
+                + "      var vv=window.visualViewport;"
+                + "      var vw=Math.max(1,(vv&&vv.width)||window.innerWidth||document.documentElement.clientWidth||360);"
+                + "      var vh=Math.max(1,(vv&&vv.height)||window.innerHeight||document.documentElement.clientHeight||640);"
+                + "      var ox=(vv&&typeof vv.offsetLeft==='number')?vv.offsetLeft:0;"
+                + "      var oy=(vv&&typeof vv.offsetTop==='number')?vv.offsetTop:0;"
+                + "      var curDocW=Math.max(vw,(document.documentElement&&document.documentElement.scrollWidth)||0,(document.body&&document.body.scrollWidth)||0);"
+                + "      var scaleX=(typeof g.docW==='number'&&g.docW>100&&curDocW>100)?(curDocW/g.docW):1;"
+                + "      var targetX=g.docX*scaleX,targetY=g.docY;"
+                + "      var wantX=Math.max(0,targetX-vw*0.5),wantY=Math.max(0,targetY-vh*0.45);"
+                + "      if(!window.__sfScrollSettled){try{window.scrollTo(wantX,wantY);}catch(e){}}"
+                + "      var sx=window.scrollX||window.pageXOffset||(document.documentElement&&document.documentElement.scrollLeft)||0;"
+                + "      var sy=window.scrollY||window.pageYOffset||(document.documentElement&&document.documentElement.scrollTop)||0;"
+                + "      var cx=ox+(targetX-sx),cy=oy+(targetY-sy);"
+                + "      if(cx>=4&&cx<=vw-4&&cy>=4&&cy<=vh-4){"
+                + "        if(window.__sfScrollSettled){try{var hitEl=document.elementFromPoint(cx,cy);if(hitEl&&hitEl!==document.body&&hitEl!==document.documentElement){fireClick(hitEl,window);}}catch(e){}}"
+                + "        return toNormTap(cx,cy,'saved_doc','Y:'+Math.round(targetY)+'px');"
+                + "      }"
+                + "    }catch(e){}"
                 + "  }"
                 + "  return null;"
                 + "}"
@@ -2090,13 +2131,16 @@ public class NativeBrowserPlugin extends Plugin {
                 + "scanUrlParamsForStream(location.href,'WebView 页面参数直链',location.href);"
                 + "window.__sfHasSavedGesture=Boolean(window.__sfSavedGesture);"
                 + "var savedTap=resolveSavedGestureTap();"
-                + "window.__sfSavedLocked=Boolean(savedTap&&(savedTap.kind==='saved_iframe'||savedTap.kind==='saved_selector'));"
+                + "window.__sfSavedLocked=Boolean(savedTap&&(savedTap.kind==='saved_iframe'||savedTap.kind==='saved_selector'||savedTap.kind==='saved_doc'));"
                 + "if(savedTap){"
                 + "  if(window.__sfSavedLocked&&!window.__sfScrollSettled){window.__sfScrollSettled=true;}"
                 + "  else{window.__sfTapTarget=savedTap;}"
                 + "}"
                 + "probeDoc(document,window,location.href,0,0,allowRetry);"
-                + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
+                + "try{var allIfrs=document.querySelectorAll('iframe');var scoredIfrs=[];for(var fi=0;fi<allIfrs.length&&fi<12;fi++){var fr=allIfrs[fi];var fsrc=(fr.getAttribute('src')||fr.getAttribute('data-src')||'');if(embedSkip.test(fsrc))continue;var frRect=fr.getBoundingClientRect();var handled=false;try{if(fr.contentDocument&&fr.contentWindow){var fUrl=fr.contentWindow.location.href||fsrc||location.href;if(fUrl!=='about:blank'){probeDoc(fr.contentDocument,fr.contentWindow,fUrl,frRect.left,frRect.top,allowRetry);handled=true;}}}catch(e){}if(fsrc&&/^https?:\\/\\//i.test(fsrc))scanUrlParamsForStream(fsrc,'WebView Iframe 参数直链',location.href);if(!handled&&frRect.width>=120&&frRect.height>=80){scoredIfrs.push({el:fr,area:frRect.width*frRect.height,src:fsrc});}}if(scoredIfrs.length>0){scoredIfrs.sort(function(a,b){return b.area-a.area;});var bestFr=scoredIfrs[0];if(!window.__sfSavedLocked&&!window.__sfTapTarget){try{if(bestFr.el.scrollIntoView)bestFr.el.scrollIntoView({block:'center',inline:'center'});}catch(e){}var bfr=bestFr.el.getBoundingClientRect();if(bfr.width>=120&&bfr.height>=80){window.__sfTapTarget=toNormTap(bfr.left+bfr.width/2,bfr.top+bfr.height/2,'cross_origin_iframe','');}}for(var sfi=scoredIfrs.length-1;sfi>=0;sfi--){var su=scoredIfrs[sfi].src;if(su&&/^https?:\\/\\//i.test(su)){var eIdx=window.__sfCapturedEmbeds.indexOf(su);if(eIdx>0)window.__sfCapturedEmbeds.splice(eIdx,1);if(eIdx!==0)window.__sfCapturedEmbeds.unshift(su);}}}}catch(e){}"
+                + "if(!window.__sfTapTarget&&window.__sfClickStage>=5&&window.__sfSavedGesture&&window.__sfSavedGesture.kind==='viewport'&&typeof window.__sfSavedGesture.nx==='number'&&typeof window.__sfSavedGesture.ny==='number'&&window.__sfSavedGesture.nx>0.01&&window.__sfSavedGesture.nx<0.99&&window.__sfSavedGesture.ny>0.01&&window.__sfSavedGesture.ny<0.99){"
+                + "  window.__sfTapTarget={nx:window.__sfSavedGesture.nx,ny:window.__sfSavedGesture.ny,kind:'saved_viewport',label:'viewport'};"
+                + "}"
                 + "}catch(e){}"
                 + "})()";
 
@@ -2136,10 +2180,13 @@ public class NativeBrowserPlugin extends Plugin {
                 final List<String> logs = Collections.synchronizedList(new ArrayList<String>());
                 if (savedGestureHint != null) {
                     String gKind = savedGestureHint.optString("kind", "viewport");
-                    String gTarget = savedGestureHint.optString("srcHost", savedGestureHint.optString("selector", "viewport"));
-                    logs.add("已读取本站记忆手势（" + gKind + " · " + gTarget + " · "
-                            + Math.round(savedGestureHint.optDouble("nx", 0.5) * 100) + "%,"
-                            + Math.round(savedGestureHint.optDouble("ny", 0.5) * 100) + "%）");
+                    String gTarget = savedGestureHint.optString("srcHost", "");
+                    if (gTarget.isEmpty()) gTarget = savedGestureHint.optString("selector", "");
+                    if (gTarget.isEmpty() && savedGestureHint.has("docY")) {
+                        gTarget = "Y:" + Math.round(savedGestureHint.optDouble("docY", 0.0)) + "px";
+                    }
+                    if (gTarget.isEmpty()) gTarget = "viewport";
+                    logs.add("已读取本站记忆手势（" + gKind + " · " + gTarget + "）");
                 } else {
                     logs.add("本站尚无记忆播放手势（首次在内置浏览器点击播放正片后自动记住）");
                 }
@@ -2510,7 +2557,8 @@ public class NativeBrowserPlugin extends Plugin {
                             return;
                         }
                         wv.evaluateJavascript(
-                                "(function(){" + sniffBootstrapJs + ";"
+                                "(function(){window.__sfAllowAutoOverride=" + (realTapCountRef[0] >= 2 ? "true" : "false") + ";"
+                                        + sniffBootstrapJs + ";"
                                         + "var s=window.__sfCapturedStreams||[];window.__sfCapturedStreams=[];"
                                         + "var a=window.__sfCapturedApis||[];window.__sfCapturedApis=[];"
                                         + "var e=window.__sfCapturedEmbeds||[];window.__sfCapturedEmbeds=[];"
@@ -2632,7 +2680,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                             tapX = (float) (nx * curW);
                                                             tapY = (float) (ny * curH);
                                                         }
-                                                    } else if (savedGestureHint != null && realTapCountRef[0] >= 1) {
+                                                    } else if (savedGestureHint != null && realTapCountRef[0] >= 2) {
                                                         tapX = curW * 0.5f;
                                                         tapY = curH * (realTapCountRef[0] % 2 == 1 ? 0.36f : 0.48f);
                                                         tapKind = "center_fallback";
@@ -2658,7 +2706,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                             }
                                                             if (!savedTapToastShownRef[0]) {
                                                                 savedTapToastShownRef[0] = true;
-                                                                final String tapTip = "已调用记忆手势模拟点击（" + pctX + "%," + pctY + "%）";
+                                                                final String tapTip = "已按记忆位置模拟点击（" + kindDisplay + (tapLabel.isEmpty() ? "" : " · " + tapLabel) + "）";
                                                                 mainHandler.post(new Runnable() {
                                                                     @Override
                                                                     public void run() {
@@ -2668,6 +2716,8 @@ public class NativeBrowserPlugin extends Plugin {
                                                                     }
                                                                 });
                                                             }
+                                                        } else if (savedGestureHint != null) {
+                                                            logs.add("记忆手势转自动探测 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
                                                         } else {
                                                             logs.add("无记忆手势 · 后台自动探测 #" + realTapCountRef[0] + "（" + kindDisplay + " · " + pctX + "%," + pctY + "%）");
                                                         }

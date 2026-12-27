@@ -493,12 +493,18 @@ public class InAppBrowserActivity extends Activity {
         } else if (verifyOnly) {
             TextView banner = new TextView(this);
             banner.setText(autoCloseOnStream
-                    ? "本站已提取 · 仅验证模式（已锁定提取按钮）；通过验证并点播正片后将自动返回"
+                    ? "仅验证模式 · 点播正片将自动记住位置并返回"
                     : "本站已提取 · 仅验证模式（已锁定提取按钮，保护已锁定搜索目录与主页）");
             banner.setTextSize(12f);
             banner.setTextColor(Color.parseColor("#1E40AF"));
             banner.setBackgroundColor(Color.parseColor("#EFF6FF"));
-            banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            if (autoCloseOnStream) {
+                banner.setSingleLine(true);
+                banner.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                banner.setPadding(dp(10), dp(4), dp(10), dp(4));
+            } else {
+                banner.setPadding(dp(12), dp(6), dp(12), dp(6));
+            }
             root.addView(banner, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
@@ -702,7 +708,7 @@ public class InAppBrowserActivity extends Activity {
                         String curUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
                         showTapRippleAt(event.getX(), event.getY());
                         showTapFeedbackChip(
-                                "已记录点击位置（" + Math.round(nx * 100) + "%," + Math.round(ny * 100) + "%），捕获正片后生效",
+                                "已记录点击，正在锁定页面元素与文档坐标…",
                                 "#0C4A6E",
                                 "#38BDF8",
                                 2800L
@@ -782,28 +788,32 @@ public class InAppBrowserActivity extends Activity {
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
 
         if (verifyOnly) {
-            Button copyBtn = createActionBtn("复制源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
-            copyBtn.setEnabled(false);
-            copyBtn.setAlpha(0.75f);
-            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
-            copyParams.setMargins(0, 0, dp(6), 0);
-            actionRow.addView(copyBtn, copyParams);
+            if (!autoCloseOnStream) {
+                Button copyBtn = createActionBtn("复制源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
+                copyBtn.setEnabled(false);
+                copyBtn.setAlpha(0.75f);
+                LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+                copyParams.setMargins(0, 0, dp(6), 0);
+                actionRow.addView(copyBtn, copyParams);
 
-            Button fillBtn = createActionBtn("回填源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
-            fillBtn.setEnabled(false);
-            fillBtn.setAlpha(0.75f);
-            LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
-            fillParams.setMargins(0, 0, dp(6), 0);
-            actionRow.addView(fillBtn, fillParams);
+                Button fillBtn = createActionBtn("回填源码", Color.parseColor("#F1F5F9"), Color.parseColor("#94A3B8"), Color.parseColor("#E2E8F0"));
+                fillBtn.setEnabled(false);
+                fillBtn.setAlpha(0.75f);
+                LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(34), 1f);
+                fillParams.setMargins(0, 0, dp(6), 0);
+                actionRow.addView(fillBtn, fillParams);
 
-            Button extractBtn = createActionBtn("一键提取(已锁)", Color.parseColor("#E2E8F0"), Color.parseColor("#64748B"), Color.parseColor("#CBD5E1"));
-            extractBtn.setEnabled(false);
-            extractBtn.setAlpha(0.8f);
-            LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(34), 1.3f);
-            actionRow.addView(extractBtn, extractParams);
+                Button extractBtn = createActionBtn("一键提取(已锁)", Color.parseColor("#E2E8F0"), Color.parseColor("#64748B"), Color.parseColor("#CBD5E1"));
+                extractBtn.setEnabled(false);
+                extractBtn.setAlpha(0.8f);
+                LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(34), 1.3f);
+                actionRow.addView(extractBtn, extractParams);
 
-            bottomBar.addView(actionRow, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                bottomBar.addView(actionRow, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            } else {
+                bottomBar.setPadding(dp(10), dp(6), dp(10), dp(8));
+            }
 
             verifyDoneBtn = createActionBtn("完成验证并返回", Color.parseColor("#059669"), Color.WHITE, Color.TRANSPARENT);
             verifyDoneBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -815,7 +825,7 @@ public class InAppBrowserActivity extends Activity {
             });
             LinearLayout.LayoutParams doneParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-            doneParams.setMargins(0, dp(8), 0, 0);
+            doneParams.setMargins(0, autoCloseOnStream ? 0 : dp(8), 0, 0);
             bottomBar.addView(verifyDoneBtn, doneParams);
         } else {
             Button copyBtn = createActionBtn("复制源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
@@ -1662,10 +1672,51 @@ public class InAppBrowserActivity extends Activity {
                 + "var ox=(vv&&typeof vv.offsetLeft==='number')?vv.offsetLeft:0;"
                 + "var oy=(vv&&typeof vv.offsetTop==='number')?vv.offsetTop:0;"
                 + "var cx=ox+" + nx + "*vw,cy=oy+" + ny + "*vh;"
-                + "var el=document.elementFromPoint(cx,cy);if(!el)return null;"
+                + "var sx=window.scrollX||window.pageXOffset||(document.documentElement&&document.documentElement.scrollLeft)||0;"
+                + "var sy=window.scrollY||window.pageYOffset||(document.documentElement&&document.documentElement.scrollTop)||0;"
+                + "var docW=Math.max(vw,(document.documentElement&&document.documentElement.scrollWidth)||0,(document.body&&document.body.scrollWidth)||0);"
+                + "var docH=Math.max(vh,(document.documentElement&&document.documentElement.scrollHeight)||0,(document.body&&document.body.scrollHeight)||0);"
+                + "var docX=Math.round((sx+cx)*10)/10;"
+                + "var docY=Math.round((sy+cy)*10)/10;"
+                + "var el=document.elementFromPoint(cx,cy);"
+                + "var getCls=function(n){if(!n)return '';if(typeof n.className==='string')return n.className;if(n.className&&typeof n.className.baseVal==='string')return n.className.baseVal;return '';};"
                 + "var isBadId=function(id){return !id||id.length>40||/\\d{5,}|^[0-9]|[^a-zA-Z0-9_-]/.test(id);};"
+                + "var buildUniqueSel=function(node){"
+                + "  if(!node||node.nodeType!==1)return '';"
+                + "  var t=(node.tagName||'').toLowerCase();"
+                + "  if(!t||t==='html'||t==='body')return '';"
+                + "  var s='';"
+                + "  if(!isBadId(node.id)){s='#'+node.id;}"
+                + "  else if(node.getAttribute&&node.getAttribute('data-plyr')){s='[data-plyr=\"'+node.getAttribute('data-plyr')+'\"]';}"
+                + "  else{"
+                + "    var rc=getCls(node).trim();"
+                + "    if(rc){var parts=rc.split(/\\s+/).filter(function(c){return c&&c.length<32&&!/^[0-9]/.test(c)&&!/[^a-zA-Z0-9_-]/.test(c)&&!/\\d{5,}/.test(c);}).slice(0,2);if(parts.length>0)s=t+'.'+parts.join('.');}"
+                + "  }"
+                + "  if(!s)return '';"
+                + "  try{if(document.querySelectorAll(s).length===1&&document.querySelector(s)===node)return s;}catch(e){}"
+                + "  return '';"
+                + "};"
+                + "var buildPathSel=function(node){"
+                + "  if(!node||node.nodeType!==1)return '';"
+                + "  var segs=[];var c=node;"
+                + "  for(var k=0;k<7&&c&&c.nodeType===1;k++){"
+                + "    var t=(c.tagName||'').toLowerCase();"
+                + "    if(!t||t==='html')break;"
+                + "    if(!isBadId(c.id)){segs.unshift('#'+c.id);break;}"
+                + "    if(t==='body'){segs.unshift('body');break;}"
+                + "    var idx=1,sib=c.previousElementSibling;"
+                + "    while(sib){if((sib.tagName||'').toLowerCase()===t)idx++;sib=sib.previousElementSibling;}"
+                + "    segs.unshift(t+':nth-of-type('+idx+')');"
+                + "    c=c.parentElement;"
+                + "  }"
+                + "  if(segs.length===0)return '';"
+                + "  var path=segs.join('>');"
+                + "  try{if(document.querySelector(path)===node)return path;}catch(e){}"
+                + "  return '';"
+                + "};"
+                + "if(!el)return JSON.stringify({kind:'doc',docX:docX,docY:docY,docW:docW,docH:docH,nx:" + nx + ",ny:" + ny + "});"
                 + "var cur=el;"
-                + "for(var d=0;d<6&&cur;d++){"
+                + "for(var d=0;d<8&&cur;d++){"
                 + "  if(cur.tagName==='IFRAME'){"
                 + "    var ir=cur.getBoundingClientRect();"
                 + "    if(ir.width>=120&&ir.height>=80){"
@@ -1675,7 +1726,8 @@ public class InAppBrowserActivity extends Activity {
                 + "      try{var s=cur.getAttribute('src')||cur.getAttribute('data-src')||'';if(s)host=new URL(s,location.href).host.toLowerCase();}catch(e){}"
                 + "      var rx=Math.max(0.05,Math.min(0.95,(cx-ir.left)/ir.width));"
                 + "      var ry=Math.max(0.05,Math.min(0.95,(cy-ir.top)/ir.height));"
-                + "      return JSON.stringify({kind:'iframe',iframeIdx:idx,srcHost:host,relX:rx,relY:ry,nx:" + nx + ",ny:" + ny + "});"
+                + "      var isel=buildUniqueSel(cur);var ipath=buildPathSel(cur);"
+                + "      return JSON.stringify({kind:'iframe',iframeIdx:idx,srcHost:host,selector:isel,pathSelector:ipath,relX:rx,relY:ry,docX:docX,docY:docY,docW:docW,docH:docH,nx:" + nx + ",ny:" + ny + "});"
                 + "    }"
                 + "  }"
                 + "  cur=cur.parentElement;"
@@ -1683,29 +1735,41 @@ public class InAppBrowserActivity extends Activity {
                 + "var tag=(el.tagName||'').toLowerCase();"
                 + "if(tag==='input'||tag==='textarea'||tag==='select'||tag==='option')return JSON.stringify({skipNoise:true});"
                 + "var anc=el;var inChromeNav=false;var looksPlayCtrl=false;"
-                + "for(var nd=0;nd<6&&anc;nd++){"
+                + "for(var nd=0;nd<7&&anc;nd++){"
                 + "  var nt=(anc.tagName||'').toLowerCase();"
-                + "  var nc=typeof anc.className==='string'?anc.className:'';"
+                + "  var nc=getCls(anc);"
                 + "  var ni=anc.id||'';"
-                + "  if(/play|video|player|dplayer|artplayer|plyr|vjs|jw/i.test(nc+' '+ni)){looksPlayCtrl=true;}"
+                + "  if(/play|video|player|dplayer|artplayer|plyr|vjs|jw|macplayer|start/i.test(nc+' '+ni)){looksPlayCtrl=true;}"
                 + "  if(nt==='header'||nt==='nav'||nt==='footer'){inChromeNav=true;}"
                 + "  anc=anc.parentElement;"
                 + "}"
                 + "if(inChromeNav&&!looksPlayCtrl)return JSON.stringify({skipNoise:true});"
-                + "if(tag==='html'||tag==='body')return null;"
-                + "var r=el.getBoundingClientRect();"
-                + "if(r.width<16||r.height<16)return null;"
-                + "var sel='';"
-                + "if(!isBadId(el.id)){sel='#'+el.id;}"
-                + "else if(el.getAttribute&&el.getAttribute('data-plyr')){sel='[data-plyr=\"'+el.getAttribute('data-plyr')+'\"]';}"
-                + "else if(typeof el.className==='string'&&el.className.trim()){"
-                + "  var parts=el.className.trim().split(/\\s+/).filter(function(c){return c&&c.length<32&&!/^[0-9]/.test(c)&&!/[^a-zA-Z0-9_-]/.test(c)&&!/\\d{5,}/.test(c);}).slice(0,2);"
-                + "  if(parts.length>0)sel=tag+'.'+parts.join('.');}"
-                + "if(sel){try{if(document.querySelector(sel)!==el)sel='';}catch(e){sel='';}}"
-                + "if(!sel)return null;"
-                + "var erx=Math.max(0.05,Math.min(0.95,(cx-r.left)/r.width));"
-                + "var ery=Math.max(0.05,Math.min(0.95,(cy-r.top)/r.height));"
-                + "return JSON.stringify({kind:'selector',selector:sel,relX:erx,relY:ery,nx:" + nx + ",ny:" + ny + "});"
+                + "var bestPlay=null,bestAny=null;var walk=el;"
+                + "for(var w=0;w<7&&walk;w++){"
+                + "  var wt=(walk.tagName||'').toLowerCase();"
+                + "  if(!wt||wt==='html'||wt==='body')break;"
+                + "  var wr=walk.getBoundingClientRect();"
+                + "  if(wr.width>=16&&wr.height>=16){"
+                + "    var wc=getCls(walk),wi=walk.id||'';"
+                + "    var isSvg=(wt==='svg'||wt==='path'||wt==='circle'||wt==='polygon'||wt==='rect'||wt==='g');"
+                + "    var isInter=wt==='button'||wt==='a'||wt==='video'||(walk.getAttribute&&(walk.getAttribute('role')==='button'||walk.getAttribute('onclick')||walk.getAttribute('data-plyr')))||/play|player|start|dplayer|art-|plyr|vjs-|jw-|macplayer/i.test(wc+' '+wi);"
+                + "    var uSel=buildUniqueSel(walk);"
+                + "    var pSel=isSvg?'':buildPathSel(walk);"
+                + "    if(uSel||pSel){"
+                + "      if(!bestAny)bestAny={el:walk,uSel:uSel,pSel:pSel,rect:wr};"
+                + "      if(isInter&&!bestPlay){bestPlay={el:walk,uSel:uSel,pSel:pSel,rect:wr};break;}"
+                + "    }"
+                + "  }"
+                + "  walk=walk.parentElement;"
+                + "}"
+                + "var chosen=bestPlay||bestAny;"
+                + "if(chosen){"
+                + "  var cr=chosen.rect;"
+                + "  var erx=Math.max(0.05,Math.min(0.95,(cx-cr.left)/cr.width));"
+                + "  var ery=Math.max(0.05,Math.min(0.95,(cy-cr.top)/cr.height));"
+                + "  return JSON.stringify({kind:'selector',selector:chosen.uSel||chosen.pSel,pathSelector:chosen.pSel||'',relX:erx,relY:ery,docX:docX,docY:docY,docW:docW,docH:docH,nx:" + nx + ",ny:" + ny + "});"
+                + "}"
+                + "return JSON.stringify({kind:'doc',docX:docX,docY:docY,docW:docW,docH:docH,nx:" + nx + ",ny:" + ny + "});"
                 + "}catch(e){return null;}"
                 + "})()";
         webView.evaluateJavascript(js, new ValueCallback<String>() {
@@ -1730,8 +1794,12 @@ public class InAppBrowserActivity extends Activity {
                         );
                         return;
                     }
+                    String prevKind = pendingTapHint != null ? pendingTapHint.optString("kind", "") : "";
                     pendingTapHint = obj;
-                    if (hasFullMediaStreamCaptured() && !gestureSavedForCurrentCapture) {
+                    if (hasFullMediaStreamCaptured() && (!gestureSavedForCurrentCapture || "viewport".equals(prevKind))) {
+                        if ("viewport".equals(prevKind)) {
+                            gestureSavedForCurrentCapture = false;
+                        }
                         maybePersistLearnedTapHint();
                     } else if (!gestureSavedForCurrentCapture) {
                         showTapFeedbackChip(
@@ -1779,14 +1847,22 @@ public class InAppBrowserActivity extends Activity {
         int py = (int) Math.round(hint.optDouble("ny", 0.5) * 100.0);
         if ("iframe".equals(kind)) {
             String srcHost = hint.optString("srcHost", "").trim();
-            return "内嵌播放器" + (srcHost.isEmpty() ? "" : "(" + srcHost + ")") + " " + px + "%," + py + "%";
+            return "内嵌播放器" + (srcHost.isEmpty() ? "" : "(" + srcHost + ")");
         }
         if ("selector".equals(kind)) {
             String sel = hint.optString("selector", "").trim();
+            if (sel.isEmpty()) sel = hint.optString("pathSelector", "").trim();
             if (sel.length() > 26) sel = sel.substring(0, 26) + "…";
-            return "按钮" + (sel.isEmpty() ? "" : "(" + sel + ")") + " " + px + "%," + py + "%";
+            return "页面元素" + (sel.isEmpty() ? "" : "(" + sel + ")");
         }
-        return "坐标 " + px + "%," + py + "%";
+        if ("doc".equals(kind)) {
+            double docY = hint.optDouble("docY", -1.0);
+            if (docY > 0.0) {
+                return "文档位置(Y:" + Math.round(docY) + "px)";
+            }
+            return "文档位置 " + px + "%," + py + "%";
+        }
+        return "视口坐标 " + px + "%," + py + "%";
     }
 
     private void showTapRippleAt(final float x, final float y) {

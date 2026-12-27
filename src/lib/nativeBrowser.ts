@@ -72,7 +72,7 @@ export interface HostSessionStatus {
 
 export interface SavedPlayerGesture {
   domain: string;
-  kind: 'iframe' | 'selector' | 'viewport' | string;
+  kind: 'iframe' | 'selector' | 'doc' | 'viewport' | string;
   nx: number;
   ny: number;
   relX?: number;
@@ -80,6 +80,11 @@ export interface SavedPlayerGesture {
   iframeIdx?: number;
   srcHost?: string;
   selector?: string;
+  pathSelector?: string;
+  docX?: number;
+  docY?: number;
+  docW?: number;
+  docH?: number;
   updatedAt: number;
 }
 
@@ -880,14 +885,17 @@ export function formatSavedPlayerGestureLabel(gesture: SavedPlayerGesture): stri
   const py = Math.round((Number.isFinite(gesture.ny) ? gesture.ny : 0.5) * 100);
   if (gesture.kind === 'iframe') {
     const host = (gesture.srcHost || '').trim();
-    return `内嵌播放器${host ? `(${host})` : ''} · ${px}%,${py}%`;
+    return `内嵌播放器${host ? `(${host})` : ''}`;
   }
   if (gesture.kind === 'selector') {
-    const sel = (gesture.selector || '').trim();
+    const sel = (gesture.selector || gesture.pathSelector || '').trim();
     const shortSel = sel.length > 24 ? `${sel.slice(0, 24)}…` : sel;
-    return `按钮${shortSel ? `(${shortSel})` : ''} · ${px}%,${py}%`;
+    return `页面元素${shortSel ? `(${shortSel})` : ''}`;
   }
-  return `页面坐标 · ${px}%,${py}%`;
+  if (gesture.kind === 'doc' && typeof gesture.docY === 'number' && Number.isFinite(gesture.docY) && gesture.docY > 0) {
+    return `文档坐标(Y:${Math.round(gesture.docY)}px)`;
+  }
+  return `视口坐标 · ${px}%,${py}%`;
 }
 
 export async function listNativePlayerGestures(): Promise<SavedPlayerGesture[]> {
@@ -908,6 +916,11 @@ export async function listNativePlayerGestures(): Promise<SavedPlayerGesture[]> 
         ...(typeof item.iframeIdx === 'number' ? { iframeIdx: item.iframeIdx } : {}),
         ...(item.srcHost ? { srcHost: item.srcHost } : {}),
         ...(item.selector ? { selector: item.selector } : {}),
+        ...(item.pathSelector ? { pathSelector: item.pathSelector } : {}),
+        ...(typeof item.docX === 'number' ? { docX: item.docX } : {}),
+        ...(typeof item.docY === 'number' ? { docY: item.docY } : {}),
+        ...(typeof item.docW === 'number' ? { docW: item.docW } : {}),
+        ...(typeof item.docH === 'number' ? { docH: item.docH } : {}),
         updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : 0,
       }));
   } catch {
