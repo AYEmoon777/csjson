@@ -461,6 +461,12 @@ export const PlaybackPreviewPlayer = forwardRef<
     lastCommitAt: number;
   } | null>(null);
   const [edgeScrubbing, setEdgeScrubbing] = useState(false);
+  const [isSpeedBoost2x, setIsSpeedBoost2x] = useState(false);
+  const isSpeedBoost2xRef = useRef(false);
+  const speedBoostTimerRef = useRef<number | null>(null);
+  const prevPlaybackRateRef = useRef<number>(1);
+  const pausedBeforeBoostRef = useRef<boolean>(false);
+  const controlsBeforeBoostRef = useRef<boolean>(false);
   const ytOriginRectRef = useRef(youtubeOriginRect);
   ytOriginRectRef.current = youtubeOriginRect;
   const pendingModeRef = useRef(pendingMode);
@@ -693,7 +699,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   }, []);
 
   const toggleControlsVisibility = useCallback(() => {
-    if (pendingModeRef.current) return;
+    if (pendingModeRef.current || isSpeedBoost2xRef.current) return;
     setControlsVisible((prev) => {
       const next = !prev;
       controlsVisibleRef.current = next;
@@ -764,6 +770,94 @@ export const PlaybackPreviewPlayer = forwardRef<
   );
 
   // Accumulates consecutive +-10s taps and commits ONE smooth jump once tapping pauses
+  const clearSpeedBoostTimer = useCallback(() => {
+    if (speedBoostTimerRef.current !== null) {
+      window.clearTimeout(speedBoostTimerRef.current);
+      speedBoostTimerRef.current = null;
+    }
+  }, []);
+
+  const stopSpeedBoost2x = useCallback(() => {
+    clearSpeedBoostTimer();
+    if (!isSpeedBoost2xRef.current) return;
+    isSpeedBoost2xRef.current = false;
+    setIsSpeedBoost2x(false);
+    const video = videoRef.current;
+    if (video) {
+      const restoreRate = prevPlaybackRateRef.current;
+      video.playbackRate = Number.isFinite(restoreRate) && restoreRate > 0 ? restoreRate : 1;
+      if (pausedBeforeBoostRef.current) {
+        video.pause();
+      }
+    }
+    pausedBeforeBoostRef.current = false;
+    if (controlsBeforeBoostRef.current) {
+      controlsBeforeBoostRef.current = false;
+      revealControlsBriefly(2800);
+    }
+    window.setTimeout(() => {
+      ytVideoSuppressClickRef.current = false;
+    }, 140);
+  }, [clearSpeedBoostTimer, revealControlsBriefly]);
+
+  const startSpeedBoost2x = useCallback(() => {
+    if (
+      isSpeedBoost2xRef.current ||
+      pendingModeRef.current ||
+      isDraggingRef.current ||
+      !ytModeRef.current ||
+      isFloating ||
+      isFullscreen
+    ) {
+      return;
+    }
+    const video = videoRef.current;
+    if (!video || errorMsg) return;
+    prevPlaybackRateRef.current =
+      Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
+    pausedBeforeBoostRef.current = video.paused;
+    controlsBeforeBoostRef.current = controlsVisibleRef.current;
+    if (controlsHideTimerRef.current !== null) {
+      window.clearTimeout(controlsHideTimerRef.current);
+      controlsHideTimerRef.current = null;
+    }
+    clearPendingTapTimers();
+    isSpeedBoost2xRef.current = true;
+    ytVideoSuppressClickRef.current = true;
+    setIsSpeedBoost2x(true);
+    try {
+      video.playbackRate = 2;
+    } catch {
+      // ignore unsupported rate error
+    }
+    if (video.paused && status === 'ready') {
+      void video.play().catch(() => {});
+    }
+    try {
+      navigator.vibrate?.(12);
+    } catch {
+      // ignore unsupported vibrate
+    }
+  }, [isFloating, isFullscreen, errorMsg, status, clearPendingTapTimers]);
+
+  // Safety cleanup for long-press 2x speed on blur, backgrounding, mode switch, or unmount
+  useEffect(() => {
+    if (!youtubeMode || isFloating || isFullscreen || pendingMode || errorMsg) {
+      stopSpeedBoost2x();
+    }
+  }, [youtubeMode, isFloating, isFullscreen, pendingMode, errorMsg, stopSpeedBoost2x]);
+
+  useEffect(() => {
+    const onAbort = () => stopSpeedBoost2x();
+    window.addEventListener('blur', onAbort);
+    document.addEventListener('visibilitychange', onAbort);
+    return () => {
+      window.removeEventListener('blur', onAbort);
+      document.removeEventListener('visibilitychange', onAbort);
+      stopSpeedBoost2x();
+    };
+  }, [stopSpeedBoost2x]);
+
   const queueStepSeek = useCallback(
     (deltaSec: 10 | -10) => {
       const side: 'left' | 'right' = deltaSec > 0 ? 'right' : 'left';
@@ -4439,7 +4533,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       return;
     }
 
-    // 3. TOP-DOCKED YouTube mode pull-down -> right-edge proportional GPU shrink to bottom-right mini
+    // 3. TOP-DOCKED YouTube mode: hold anywhere -> x2 speed boost; pull down anywhere -> shrink to mini
     if (!youtubeMode) return;
     ytDragRef.current = {
       pointerId,
@@ -4455,15 +4549,33 @@ export const PlaybackPreviewPlayer = forwardRef<
     if (!ytBaseRectRef.current) {
       applyYoutubeBaseLayout();
     }
+    // Arm YouTube-style long-press 2x boost only when playing docked with no pending/error overlay
+    clearSpeedBoostTimer();
+    const canArmSpeedBoost =
+      youtubeMode && !isFloating && !isFullscreen && !pendingMode && !errorMsg && !useSingleNativeEngine;
+    if (canArmSpeedBoost) {
+      speedBoostTimerRef.current = window.setTimeout(() => {
+        speedBoostTimerRef.current = null;
+        if (ytDragRef.current && !ytDragRef.current.active && !isDraggingRef.current) {
+          startSpeedBoost2x();
+        }
+      }, 320);
+    }
     attachWindowDrag(
       pointerId,
       (ev) => {
         const ytDrag = ytDragRef.current;
         if (!ytDrag) return;
+        // While 2x speed boost is active, keep finger locked on hold without starting a minimize drag
+        if (isSpeedBoost2xRef.current) return;
         const dx = ev.clientX - ytDrag.startX;
         const dy = ev.clientY - ytDrag.startY;
+        if (Math.hypot(dx, dy) > 10) {
+          clearSpeedBoostTimer();
+        }
         if (!ytDrag.active) {
           if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.95) {
+            clearSpeedBoostTimer();
             ytDrag.active = true;
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
@@ -4503,10 +4615,15 @@ export const PlaybackPreviewPlayer = forwardRef<
         applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
       },
       () => {
+        clearSpeedBoostTimer();
+        const wasBoosted = isSpeedBoost2xRef.current;
+        if (wasBoosted) {
+          stopSpeedBoost2x();
+        }
         const ytDrag = ytDragRef.current;
         ytDragRef.current = null;
         isDraggingRef.current = false;
-        if (!ytDrag) return;
+        if (wasBoosted || !ytDrag) return;
         if (!ytDrag.active) {
           if (performance.now() - startTime < 360) {
             handleVideoZoneTap(startX);
@@ -4799,11 +4916,16 @@ export const PlaybackPreviewPlayer = forwardRef<
               onTouchMove={handleVideoTouchMove}
               onTouchEnd={handleVideoTouchEnd}
               onTouchCancel={handleVideoTouchEnd}
+              onContextMenu={(e) => {
+                if (youtubeMode && !isFloating && !isFullscreen && !pendingMode) {
+                  e.preventDefault();
+                }
+              }}
               className={
                 isFullscreen
                   ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none'
                   : youtubeMode
-                    ? `relative w-full h-full bg-black overflow-hidden select-none touch-none ${
+                    ? `relative w-full h-full bg-black overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
                       }`
                     : `relative w-full aspect-video bg-black overflow-hidden select-none touch-none ${
@@ -4835,8 +4957,23 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
+            {/* YouTube-style top-center x2 speed boost indicator (only visible element during long-press) */}
+            {isSpeedBoost2x && !isFullscreen && !isFloating && !pendingMode && !errorMsg && (
+              <div
+                data-testid="yt-speed-boost-pill"
+                className="pointer-events-none absolute top-2.5 inset-x-0 z-40 flex justify-center"
+              >
+                <div className="animate-sf-seek-pop inline-flex items-center gap-1.5 rounded-full bg-black/62 backdrop-blur-[4px] border border-white/15 px-3.5 py-1 text-white shadow-[0_4px_16px_rgba(0,0,0,0.45)]">
+                  <span className="text-[13px] font-bold font-mono tabular-nums tracking-[0.02em] leading-none">
+                    x2
+                  </span>
+                  <FastForward className="h-3.5 w-3.5 text-white animate-sf-speed-nudge shrink-0" />
+                </div>
+              </div>
+            )}
+
             {/* Loading spinner for Web <video> */}
-            {!pendingMode && !useSingleNativeEngine && status === 'loading' && !errorMsg && (
+            {!isSpeedBoost2x && !pendingMode && !useSingleNativeEngine && status === 'loading' && !errorMsg && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
                 <Loader2 className="h-7 w-7 text-white/85 animate-spin drop-shadow-[0_1px_6px_rgba(0,0,0,0.65)]" />
               </div>
@@ -5020,7 +5157,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             )}
 
             {/* Left / Right double-tap & button +-10s seek visual feedback */}
-            {seekFeedback && !isFloating && !errorMsg && (
+            {!isSpeedBoost2x && seekFeedback && !isFloating && !errorMsg && (
               <div
                 data-testid="seek-step-feedback"
                 className={`pointer-events-none absolute inset-y-0 z-[25] w-[38%] flex items-center justify-center ${
@@ -5050,7 +5187,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             {/* Auto-hiding bright-white minimalist overlay controls (hidden cleanly with zero transition during resize) */}
             {!pendingMode && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
-                aria-hidden={!controlsVisible || isYtTransitioning}
+                aria-hidden={!controlsVisible || isYtTransitioning || isSpeedBoost2x}
                 data-testid="player-overlay-controls"
                 onClick={(e) => {
                   if (ytVideoSuppressClickRef.current) return;
@@ -5061,9 +5198,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                 className={`absolute inset-0 z-20 flex flex-col justify-between touch-none ${
                   isYtTransitioning
                     ? 'opacity-0 pointer-events-none transition-none'
-                    : controlsVisible
-                      ? 'transition-opacity duration-200 ease-out opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
-                      : 'transition-opacity duration-200 ease-out opacity-0 pointer-events-none'
+                    : isSpeedBoost2x
+                      ? 'opacity-0 pointer-events-none transition-opacity duration-120 ease-out'
+                      : controlsVisible
+                        ? 'transition-opacity duration-200 ease-out opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
+                        : 'transition-opacity duration-200 ease-out opacity-0 pointer-events-none'
                 }`}
               >
                 {/* Top edge minimalist bright-white icons (hidden in mini mode where persistent corners live) */}
@@ -5633,8 +5772,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                     window.addEventListener('pointercancel', finish, { passive: true });
                   }}
                   onClick={(e) => e.stopPropagation()}
-                  className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none ${
-                    canEdgeScrub ? 'cursor-pointer' : 'pointer-events-none'
+                  className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none transition-opacity duration-120 ${
+                    isSpeedBoost2x
+                      ? 'opacity-0 pointer-events-none'
+                      : canEdgeScrub
+                        ? 'cursor-pointer opacity-100'
+                        : 'pointer-events-none opacity-100'
                   }`}
                 >
                   {/* Floating time preview pill while scrubbing the bottom edge */}
@@ -5671,7 +5814,8 @@ export const PlaybackPreviewPlayer = forwardRef<
             })()}
 
             {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay with 60fps KTV karaoke highlight */}
-            {!useSingleNativeEngine &&
+            {!isSpeedBoost2x &&
+              !useSingleNativeEngine &&
               subtitleEnabled &&
               !isPhoneOverlayActive &&
               !isSystemPip &&
@@ -5784,7 +5928,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             )}
 
             {/* Live width & locked ratio readout during pinch zoom */}
-            {resizeIndicator && (
+            {!isSpeedBoost2x && resizeIndicator && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-30">
                 <span className="rounded-md bg-black/75 px-2 py-1 text-[11px] font-mono text-white shadow-lg">
                   {resizeIndicator}

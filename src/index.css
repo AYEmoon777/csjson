@@ -125,6 +125,21 @@
   animation: sf-edge-shimmer 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+@keyframes sf-speed-nudge {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.9;
+  }
+  50% {
+    transform: translate3d(2px, 0, 0);
+    opacity: 1;
+  }
+}
+
+.animate-sf-speed-nudge {
+  animation: sf-speed-nudge 680ms ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
