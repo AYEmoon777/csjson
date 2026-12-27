@@ -11,6 +11,12 @@ import type {
 } from '../types/cloudstream.ts';
 import { stripEphemeralAntiBotCookies } from './nativeBrowser.ts';
 import { extractNonUniversalIgnoredStreamHosts } from './autoDecrypt.ts';
+import {
+  mergeSiteStreamLinkProfile,
+  mergeSyncedStreamLinkProfiles,
+  sanitizeSiteStreamLinkProfile,
+  type StreamLinkAnalysis,
+} from './streamLinkProfile.ts';
 
 export const SITE_MEMORY_STORAGE_KEY = 'cloudstream_forge_site_memory_v1';
 
@@ -403,6 +409,7 @@ export function buildMemoryRecordFromSite(
     ...(ignoredStreamHosts.length > 0 ? { ignoredStreamHosts } : {}),
     bestStreamType: pv.bestStreamType,
     requiresReferer,
+    ...(existing?.streamLinkProfile ? { streamLinkProfile: existing.streamLinkProfile } : {}),
     solutionSummary,
     testedTitle: pv.testedTitle || existing?.testedTitle,
     testedDetailUrl: pv.testedDetailUrl || existing?.testedDetailUrl,
@@ -451,6 +458,51 @@ export function upsertSiteMemoryRecord(
   if (!built) return { records, saved: null };
   const next = [built, ...records.filter((r) => r.domain !== host.domain)];
   return { records: next, saved: built };
+}
+
+/**
+ * Updates (or lightly records on) the matching site's memory template with a newly observed
+ * playback stream link analysis (type, signature param keys, CDN host, TTL, preferred strategy).
+ * Never persists raw URLs, tokens, or cookies.
+ */
+export function recordStreamLinkProfileInMemory(
+  records: SiteMemoryRecord[],
+  siteUrl: string | undefined,
+  analysis: StreamLinkAnalysis,
+  nowIso = new Date().toISOString()
+): SiteMemoryRecord[] {
+  const host = normalizeSiteHost(siteUrl || '');
+  if (!host) return records;
+  const idx = records.findIndex(
+    (r) => r.domain === host.domain || r.rootDomain === host.rootDomain
+  );
+  if (idx < 0) return records;
+  const existing = records[idx];
+  const merged = mergeSiteStreamLinkProfile(existing.streamLinkProfile, analysis, nowIso);
+  const prev = existing.streamLinkProfile;
+  // Avoid unnecessary state churn when identical metadata repeats in quick succession
+  if (
+    prev &&
+    prev.primaryType === merged.primaryType &&
+    prev.preferredStrategy === merged.preferredStrategy &&
+    prev.typicalTtlSeconds === merged.typicalTtlSeconds &&
+    (prev.signatureKeys || []).join(',') === (merged.signatureKeys || []).join(',') &&
+    (prev.sampleCdnHosts || []).join(',') === (merged.sampleCdnHosts || []).join(',') &&
+    prev.requiresReferer === merged.requiresReferer &&
+    prev.requiresCookie === merged.requiresCookie &&
+    prev.reason === merged.reason &&
+    nowIso.slice(0, 13) === (prev.lastUpdatedAt || '').slice(0, 13)
+  ) {
+    return records;
+  }
+  const updated: SiteMemoryRecord = {
+    ...existing,
+    streamLinkProfile: merged,
+    requiresReferer: existing.requiresReferer ?? merged.requiresReferer,
+  };
+  const next = records.slice();
+  next[idx] = updated;
+  return next;
 }
 
 /**
@@ -906,6 +958,9 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
     ...(ignoredStreamHosts.length > 0 ? { ignoredStreamHosts } : {}),
     ...(bestStreamType ? { bestStreamType } : {}),
     ...(typeof obj.requiresReferer === 'boolean' ? { requiresReferer: obj.requiresReferer } : {}),
+    ...(sanitizeSiteStreamLinkProfile(obj.streamLinkProfile)
+      ? { streamLinkProfile: sanitizeSiteStreamLinkProfile(obj.streamLinkProfile) }
+      : {}),
     solutionSummary,
     ...(typeof obj.testedTitle === 'string' && obj.testedTitle.trim()
       ? { testedTitle: obj.testedTitle.trim().slice(0, 200) }
@@ -1031,10 +1086,15 @@ export function mergeSiteMemoryRecords(
     const mergedIgnoredHosts = Array.from(
       new Set([...(prev.ignoredStreamHosts || []), ...(inc.ignoredStreamHosts || [])])
     ).slice(0, 6);
+    const mergedStreamLinkProfile = mergeSyncedStreamLinkProfiles(
+      prev.streamLinkProfile,
+      inc.streamLinkProfile
+    );
     byDomain.set(inc.domain, {
       ...older,
       ...newer,
       ...(mergedIgnoredHosts.length > 0 ? { ignoredStreamHosts: mergedIgnoredHosts } : {}),
+      ...(mergedStreamLinkProfile ? { streamLinkProfile: mergedStreamLinkProfile } : {}),
       searchVerified: mergedSearchVerified,
       playbackVerified: mergedPlaybackVerified,
       firstMemorizedAt:

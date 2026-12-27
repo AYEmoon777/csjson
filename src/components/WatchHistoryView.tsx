@@ -53,7 +53,8 @@ import {
   subscribeHostSessionChange,
 } from '../lib/nativeBrowser';
 import { formatEpisodeBadgeLabel } from '../lib/seriesTemplate';
-import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
+import { findMatchingSiteMemory } from '../lib/siteMemory';
+import type { SeriesCatalog, SeriesEpisodeItem, SiteMemoryRecord } from '../types/cloudstream';
 import { SmartPosterImage } from './SmartPosterImage';
 import { VideoDetailDrawer } from './VideoDetailDrawer';
 
@@ -65,6 +66,7 @@ export interface WatchHistoryResumeStatus {
 
 interface WatchHistoryViewProps {
   items: WatchHistoryItem[];
+  siteMemoryRecords?: SiteMemoryRecord[];
   globalProxyEnabled?: boolean;
   activePlayingId?: string | null;
   activeInlineSlotId?: string | null;
@@ -570,6 +572,7 @@ function formatHostLabel(url?: string, fallbackName?: string): string {
 
 export function WatchHistoryView({
   items,
+  siteMemoryRecords,
   globalProxyEnabled = false,
   activePlayingId = null,
   activeInlineSlotId = null,
@@ -1472,6 +1475,14 @@ export function WatchHistoryView({
             title={expandedItem?.title || ''}
             item={expandedItem}
             allItems={items}
+            siteStreamProfile={
+              siteMemoryRecords && expandedItem
+                ? findMatchingSiteMemory(
+                    siteMemoryRecords,
+                    expandedItem.siteUrl || expandedItem.detailUrl || expandedItem.pageUrl || ''
+                  )?.record.streamLinkProfile
+                : undefined
+            }
             globalProxyEnabled={globalProxyEnabled}
             getAnchorTopPx={getDetailAnchorTopPx}
             onUpdateTags={onUpdateTags}

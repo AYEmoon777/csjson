@@ -159,12 +159,16 @@ export function computeCloudSyncDataHash(params: {
       m.searchVerified,
       m.playbackVerified,
       m.ignoredStreamHosts || [],
+      m.streamLinkProfile?.primaryType || '',
+      m.streamLinkProfile?.preferredStrategy || '',
+      m.streamLinkProfile?.signatureKeys || [],
     ]),
     history: params.watchHistory.map((h) => [
       h.id,
       Math.floor(h.currentTimeSeconds),
       h.lastWatchedAt,
       h.tags || [],
+      h.streamLinkType || '',
     ]),
     tagColorMap: params.tagColorMap || {},
   });

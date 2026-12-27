@@ -509,6 +509,31 @@ export interface RepoWorkspace {
   createdAt: string;
 }
 
+export type StreamLinkType = 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+
+export type StreamLinkStrategy =
+  | 'direct'
+  | 'direct_with_headers'
+  | 'silent_sniff'
+  | 'browser_verify';
+
+export interface SiteStreamLinkProfile {
+  primaryType: StreamLinkType;
+  preferredStrategy: StreamLinkStrategy;
+  /** Observed typical TTL in seconds when URL carries explicit expiry timestamp */
+  typicalTtlSeconds?: number;
+  /** Volatile query/path parameter names observed (keys only, never values or tokens) */
+  signatureKeys?: string[];
+  /** Representative CDN hostnames (max 4, hostname only, no query/tokens) */
+  sampleCdnHosts?: string[];
+  requiresReferer?: boolean;
+  requiresCookie?: boolean;
+  /** Concise plain-language summary of why this link was classified this way */
+  reason?: string;
+  observedCount: number;
+  lastUpdatedAt: string;
+}
+
 export interface SiteMemoryRecord {
   id: string;
   /** Exact lowercase hostname (e.g. "javgg.net" or "www.example.com") */
@@ -542,6 +567,8 @@ export interface SiteMemoryRecord {
   ignoredStreamHosts?: string[];
   bestStreamType?: 'hls' | 'mp4' | 'dash';
   requiresReferer?: boolean;
+  /** Learned playback direct-link type & fast replay strategy template for this site */
+  streamLinkProfile?: SiteStreamLinkProfile;
   /** Concise plain-language summary of the winning tool/method combination */
   solutionSummary: string;
   testedTitle?: string;

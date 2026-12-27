@@ -291,6 +291,8 @@ interface ExtractorWorkbenchProps {
   }) => void;
   activeGlobalStreamUrl?: string | null;
   activeGlobalStreamReady?: boolean;
+  activeGlobalDetailUrl?: string | null;
+  activeGlobalPlayerPending?: boolean;
 }
 
 type InputMode = 'auto' | 'url' | 'html';
@@ -341,8 +343,11 @@ export function ExtractorWorkbench({
   onOpenGlobalPlayer,
   activeGlobalStreamUrl = null,
   activeGlobalStreamReady = false,
+  activeGlobalDetailUrl = null,
+  activeGlobalPlayerPending = false,
 }: ExtractorWorkbenchProps) {
   const [inlinePreviewReadyUrl, setInlinePreviewReadyUrl] = useState<string | null>(null);
+  const [triggeringPreviewKey, setTriggeringPreviewKey] = useState<string | null>(null);
   const [newCatName, setNewCatName] = useState('');
   const [newCatPath, setNewCatPath] = useState('');
   const [proofreadNote, setProofreadNote] = useState<string | null>(null);
@@ -2687,22 +2692,34 @@ export function ExtractorWorkbench({
     }
   ) {
     const targetSite = overrides?.site || selectedSite;
-    let activeToken = overrides?.mediaProxyToken || mediaProxyToken;
-    if (!activeToken) {
-      activeToken = await ensureMediaProxySession(
-        pv.routes.map((r) => r.capturedHeaders || {}),
-        isSiteProxyEnabled(targetSite)
-      );
-      if (activeToken) {
-        setMediaProxyToken(activeToken);
-        if (targetSite && pv.testedDetailUrl) {
-          const key = cacheKeyFor(targetSite.id, pv.testedDetailUrl);
-          setVideoPlaybackCache((prev) =>
-            prev[key] ? { ...prev, [key]: { ...prev[key], mediaProxyToken: activeToken } } : prev
-          );
+    const isAlreadyPlayingThisRoute =
+      (Boolean(activeGlobalStreamUrl) && activeGlobalStreamUrl === route.streamUrl) ||
+      (Boolean(previewRoute?.rawUrl) && previewRoute?.rawUrl === route.streamUrl);
+    if (isAlreadyPlayingThisRoute && initialSeekSeconds === undefined) {
+      return;
+    }
+    const triggerKey = route.streamUrl;
+    if (triggeringPreviewKey === triggerKey && initialSeekSeconds === undefined) {
+      return;
+    }
+    setTriggeringPreviewKey(triggerKey);
+    try {
+      let activeToken = overrides?.mediaProxyToken || mediaProxyToken;
+      if (!activeToken) {
+        activeToken = await ensureMediaProxySession(
+          pv.routes.map((r) => r.capturedHeaders || {}),
+          isSiteProxyEnabled(targetSite)
+        );
+        if (activeToken) {
+          setMediaProxyToken(activeToken);
+          if (targetSite && pv.testedDetailUrl) {
+            const key = cacheKeyFor(targetSite.id, pv.testedDetailUrl);
+            setVideoPlaybackCache((prev) =>
+              prev[key] ? { ...prev, [key]: { ...prev[key], mediaProxyToken: activeToken } } : prev
+            );
+          }
         }
       }
-    }
     const pageUrl = pv.testedDetailUrl || route.embedUrl || targetSite?.mainUrl || undefined;
     const normalizedHeaders: CapturedStreamHeaders | undefined = pageUrl
       ? {
@@ -2771,53 +2788,98 @@ export function ExtractorWorkbench({
           episodeLabel: activeEpLabel,
         })
       : undefined;
-    const historyId = onRecordWatchHistory?.({
-      title: pv.testedTitle || targetSite?.name || '未命名影片',
-      siteId: targetSite?.id,
-      siteName: targetSite?.name,
-      siteUrl: targetSite?.mainUrl,
-      detailUrl: pv.testedDetailUrl,
-      pageUrl,
-      embedUrl: route.embedUrl,
-      posterUrl: posterUrl || pv.testedMetadata?.posterUrl,
-      streamUrl: route.streamUrl,
-      streamType: route.streamType,
-      serverLabel: route.serverLabel,
-      referer: normalizedHeaders?.referer,
-      origin: normalizedHeaders?.origin,
-      userAgent: normalizedHeaders?.userAgent,
-      resolutionLabel: specLabel,
-      captureMethod: primaryMethod,
-      episodeLabel: activeEpLabel,
-      lineName: effectiveLineName,
-      isSeries,
-      seriesKey: computedSeriesKey,
-      useProxy: isSiteProxyEnabled(targetSite),
-      requiresChallenge: Boolean(pv.challengeExpired),
-      lastSource:
-        route.source === 'browser-sniff' || pv.usedBrowserSniff ? 'silent_sniff' : 'direct',
-      currentTimeSeconds:
-        typeof initialSeekSeconds === 'number' && initialSeekSeconds > 0
-          ? initialSeekSeconds
-          : undefined,
-      durationSeconds:
-        typeof route.durationSeconds === 'number' && route.durationSeconds > 0
-          ? route.durationSeconds
-          : undefined,
-      incrementWatchCount: true,
-      ...(targetSite &&
-      (sliceStoreRef.current[
-        buildSliceKey(targetSite.id, pv.testedDetailUrl || '', route.streamUrl)
-      ]?.items.length || 0) > 0
-        ? { slicedAt: new Date().toISOString() }
-        : {}),
-    });
-    const streamSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
-    const playerTitle = `${pv.testedTitle || targetSite?.name || '影片'} · ${route.serverLabel}`;
-    const useProxyFlag = isSiteProxyEnabled(targetSite);
-    if (onOpenGlobalPlayer) {
-      setPreviewRoute(null);
-      onOpenGlobalPlayer({
+      const matchedForResume = findWatchHistoryMatch(watchHistoryRef.current, {
+        detailUrl: pv.testedDetailUrl,
+        pageUrl,
+        streamUrl: route.streamUrl,
+        siteId: targetSite?.id,
+        siteUrl: targetSite?.mainUrl,
+        title: pv.testedTitle || targetSite?.name,
+        seriesKey: computedSeriesKey,
+      });
+      const isSameEpisodeForResume =
+        !isSeries ||
+        !matchedForResume?.episodeLabel ||
+        !activeEpLabel ||
+        matchedForResume.episodeLabel === activeEpLabel;
+      const savedHistorySeekSec =
+        matchedForResume &&
+        isSameEpisodeForResume &&
+        !matchedForResume.completed &&
+        matchedForResume.currentTimeSeconds >= 2
+          ? matchedForResume.currentTimeSeconds
+          : 0;
+      const effectiveInitialSeekSeconds =
+        typeof initialSeekSeconds === 'number' && Number.isFinite(initialSeekSeconds)
+          ? Math.max(0, initialSeekSeconds)
+          : savedHistorySeekSec;
+
+      const historyId = onRecordWatchHistory?.({
+        title: pv.testedTitle || targetSite?.name || '未命名影片',
+        siteId: targetSite?.id,
+        siteName: targetSite?.name,
+        siteUrl: targetSite?.mainUrl,
+        detailUrl: pv.testedDetailUrl,
+        pageUrl,
+        embedUrl: route.embedUrl,
+        posterUrl: posterUrl || pv.testedMetadata?.posterUrl,
+        streamUrl: route.streamUrl,
+        streamType: route.streamType,
+        serverLabel: route.serverLabel,
+        referer: normalizedHeaders?.referer,
+        origin: normalizedHeaders?.origin,
+        userAgent: normalizedHeaders?.userAgent,
+        resolutionLabel: specLabel,
+        captureMethod: primaryMethod,
+        episodeLabel: activeEpLabel,
+        lineName: effectiveLineName,
+        isSeries,
+        seriesKey: computedSeriesKey,
+        useProxy: isSiteProxyEnabled(targetSite),
+        requiresChallenge: Boolean(pv.challengeExpired),
+        lastSource:
+          route.source === 'browser-sniff' || pv.usedBrowserSniff ? 'silent_sniff' : 'direct',
+        currentTimeSeconds:
+          effectiveInitialSeekSeconds > 0 ? effectiveInitialSeekSeconds : undefined,
+        durationSeconds:
+          typeof route.durationSeconds === 'number' && route.durationSeconds > 0
+            ? route.durationSeconds
+            : undefined,
+        incrementWatchCount: true,
+        ...(targetSite &&
+        (sliceStoreRef.current[
+          buildSliceKey(targetSite.id, pv.testedDetailUrl || '', route.streamUrl)
+        ]?.items.length || 0) > 0
+          ? { slicedAt: new Date().toISOString() }
+          : {}),
+      });
+      const streamSrc = buildMediaProxyUrl(route.streamUrl, activeToken, originalRouteIdx);
+      const playerTitle = `${pv.testedTitle || targetSite?.name || '影片'} · ${route.serverLabel}`;
+      const useProxyFlag = isSiteProxyEnabled(targetSite);
+      if (onOpenGlobalPlayer) {
+        setPreviewRoute(null);
+        onOpenGlobalPlayer({
+          src: streamSrc,
+          rawUrl: route.streamUrl,
+          streamType: route.streamType,
+          title: playerTitle,
+          requestHeaders: normalizedHeaders,
+          embedUrl: route.embedUrl,
+          pageUrl,
+          useProxy: useProxyFlag,
+          initialSeekSeconds: effectiveInitialSeekSeconds > 0 ? effectiveInitialSeekSeconds : undefined,
+          historyId,
+          seriesCatalog: isSeries && seriesCtx ? seriesCtx : undefined,
+          activeDetailUrl: pv.testedDetailUrl,
+          siteId: targetSite?.id,
+          episodeLabel: activeEpLabel,
+          lineName: effectiveLineName,
+          seriesKey: computedSeriesKey,
+        });
+        return;
+      }
+      setInlinePreviewReadyUrl(null);
+      setPreviewRoute({
         src: streamSrc,
         rawUrl: route.streamUrl,
         streamType: route.streamType,
@@ -2825,30 +2887,12 @@ export function ExtractorWorkbench({
         requestHeaders: normalizedHeaders,
         embedUrl: route.embedUrl,
         pageUrl,
-        useProxy: useProxyFlag,
-        initialSeekSeconds,
+        initialSeekSeconds: effectiveInitialSeekSeconds > 0 ? effectiveInitialSeekSeconds : undefined,
         historyId,
-        seriesCatalog: isSeries && seriesCtx ? seriesCtx : undefined,
-        activeDetailUrl: pv.testedDetailUrl,
-        siteId: targetSite?.id,
-        episodeLabel: activeEpLabel,
-        lineName: effectiveLineName,
-        seriesKey: computedSeriesKey,
       });
-      return;
+    } finally {
+      setTriggeringPreviewKey((cur) => (cur === triggerKey ? null : cur));
     }
-    setInlinePreviewReadyUrl(null);
-    setPreviewRoute({
-      src: streamSrc,
-      rawUrl: route.streamUrl,
-      streamType: route.streamType,
-      title: playerTitle,
-      requestHeaders: normalizedHeaders,
-      embedUrl: route.embedUrl,
-      pageUrl,
-      initialSeekSeconds,
-      historyId,
-    });
   }
 
   const handleOpenPreviewRef = useRef(handleOpenPreview);
@@ -7814,15 +7858,33 @@ export function ExtractorWorkbench({
                               visibleRoutesWithIdx.length - 1
                             );
                             const { route, originalIdx } = visibleRoutesWithIdx[safeTabIdx];
+                            const isSameGlobalDetail =
+                              Boolean(activeGlobalDetailUrl) &&
+                              Boolean(pv.testedDetailUrl) &&
+                              activeGlobalDetailUrl === pv.testedDetailUrl;
                             const isActiveGlobalPlaying =
                               Boolean(activeGlobalStreamUrl) &&
                               activeGlobalStreamUrl === route.streamUrl &&
                               Boolean(activeGlobalStreamReady);
+                            const isActiveGlobalTriggered =
+                              Boolean(activeGlobalPlayerPending) &&
+                              ((Boolean(activeGlobalStreamUrl) &&
+                                activeGlobalStreamUrl === route.streamUrl) ||
+                                (!activeGlobalStreamUrl && isSameGlobalDetail));
                             const isActiveInlinePlaying =
                               Boolean(previewRoute?.rawUrl) &&
                               previewRoute?.rawUrl === route.streamUrl &&
                               inlinePreviewReadyUrl === route.streamUrl;
+                            const isActiveInlineTriggered =
+                              Boolean(previewRoute?.rawUrl) &&
+                              previewRoute?.rawUrl === route.streamUrl &&
+                              inlinePreviewReadyUrl !== route.streamUrl;
+                            const isTriggeringThisRoute =
+                              triggeringPreviewKey === route.streamUrl ||
+                              isActiveGlobalTriggered ||
+                              isActiveInlineTriggered;
                             const isActivePlaying = isActiveGlobalPlaying || isActiveInlinePlaying;
+                            const isPreviewBtnLocked = isActivePlaying || isTriggeringThisRoute;
                             const isDisguised = isDisguisedStreamRoute(route);
                             const isRouteProbing = Boolean(probingRouteUrls[route.streamUrl]);
                             const isAnyProbing = visibleRoutesWithIdx.some(
@@ -8044,29 +8106,41 @@ export function ExtractorWorkbench({
                                     {(route.playable || route.source === 'browser-sniff') && (
                                       <button
                                         type="button"
-                                        disabled={isActivePlaying}
-                                        aria-disabled={isActivePlaying}
+                                        disabled={isPreviewBtnLocked}
+                                        aria-disabled={isPreviewBtnLocked}
                                         title={
                                           isActivePlaying
                                             ? '当前线路正在播放中，切换其他线路或关闭播放器后可重新试播'
-                                            : '预览试播当前线路'
+                                            : isTriggeringThisRoute
+                                              ? '当前视频已触发播放/正在加载，请勿重复点击'
+                                              : '预览试播当前线路'
                                         }
                                         onClick={() => {
-                                          if (isActivePlaying) return;
+                                          if (isPreviewBtnLocked) return;
                                           void handleOpenPreview(pv, route, originalIdx);
                                         }}
                                         className={`inline-flex items-center gap-0.5 sm:gap-1 rounded px-1.5 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium transition-colors whitespace-nowrap ${
                                           isActivePlaying
                                             ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 cursor-not-allowed'
-                                            : 'bg-blue-600 text-white hover:bg-blue-700'
+                                            : isTriggeringThisRoute
+                                              ? 'border border-blue-200 bg-blue-50 text-blue-700 cursor-not-allowed opacity-90'
+                                              : 'bg-blue-600 text-white hover:bg-blue-700'
                                         }`}
                                       >
                                         {isActivePlaying ? (
                                           <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
+                                        ) : isTriggeringThisRoute ? (
+                                          <Loader2 className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0 animate-spin" />
                                         ) : (
                                           <Play className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                         )}
-                                        <span>{isActivePlaying ? '正在播放' : '预览试播'}</span>
+                                        <span>
+                                          {isActivePlaying
+                                            ? '正在播放'
+                                            : isTriggeringThisRoute
+                                              ? '播放启动中'
+                                              : '预览试播'}
+                                        </span>
                                       </button>
                                     )}
                                     <button

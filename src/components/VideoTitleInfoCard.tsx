@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
 import type { WatchHistoryItem } from '../lib/watchHistory';
 import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
-import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
+import { findMatchingSiteMemory } from '../lib/siteMemory';
+import type { SeriesCatalog, SeriesEpisodeItem, SiteMemoryRecord } from '../types/cloudstream';
 import { VideoDetailDrawer } from './VideoDetailDrawer';
 
 interface VideoTitleInfoCardProps {
   title: string;
   item?: WatchHistoryItem;
   allItems: WatchHistoryItem[];
+  siteMemoryRecords?: SiteMemoryRecord[];
   globalProxyEnabled?: boolean;
   isActiveDocked?: boolean;
   seriesCatalog?: SeriesCatalog;
@@ -42,6 +44,7 @@ export function VideoTitleInfoCard({
   title,
   item,
   allItems,
+  siteMemoryRecords,
   globalProxyEnabled = false,
   isActiveDocked = true,
   seriesCatalog,
@@ -205,6 +208,14 @@ export function VideoTitleInfoCard({
         title={displayTitle}
         item={item}
         allItems={allItems}
+        siteStreamProfile={
+          siteMemoryRecords && item
+            ? findMatchingSiteMemory(
+                siteMemoryRecords,
+                item.siteUrl || item.detailUrl || item.pageUrl || ''
+              )?.record.streamLinkProfile
+            : undefined
+        }
         globalProxyEnabled={globalProxyEnabled}
         seriesCatalog={seriesCatalog}
         activeEpisodeUrl={activeEpisodeUrl}

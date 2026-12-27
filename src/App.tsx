@@ -89,7 +89,6 @@ import {
   saveTagColorMap,
   saveWatchHistory,
   serializeWatchHistoryExport,
-  shouldAutoResumeViaSniff,
   updateWatchHistoryTags,
   updateWatchProgress,
   upsertWatchHistory,
@@ -123,12 +122,19 @@ import {
   isSitePlayableVerified,
   loadSiteMemoryRecords,
   normalizeSiteHost,
+  recordStreamLinkProfileInMemory,
   removeSiteMemoryRecord,
   saveSiteMemoryRecords,
   syncSiteSearchStatusToMemory,
   syncWorkspaceSitesToMemory,
   upsertSiteMemoryRecord,
 } from './lib/siteMemory';
+import {
+  analyzeStreamLink,
+  chooseFastRecoveryPhase,
+  formatExpiryStatus,
+  isStreamLinkKnownExpired,
+} from './lib/streamLinkProfile';
 import {
   createWorkspace,
   loadInitialWorkspaces,
@@ -1248,10 +1254,58 @@ export default function App() {
     }
   }
 
+  function learnStreamLinkProfile(params: {
+    streamUrl?: string;
+    siteUrl?: string;
+    referer?: string;
+    origin?: string;
+    cookie?: string;
+    requiresChallenge?: boolean;
+    captureMethod?: string;
+    lastSource?: 'direct' | 'silent_sniff' | 'browser_verify';
+  }) {
+    if (!params.streamUrl || !/^https?:\/\//i.test(params.streamUrl)) return null;
+    const analysis = analyzeStreamLink({
+      streamUrl: params.streamUrl,
+      referer: params.referer,
+      origin: params.origin,
+      hasCookie: Boolean(params.cookie),
+      requiresChallenge: params.requiresChallenge,
+      captureMethod: params.captureMethod,
+      lastSource: params.lastSource,
+    });
+    if (params.siteUrl) {
+      setSiteMemoryRecords((prev) =>
+        recordStreamLinkProfileInMemory(prev, params.siteUrl, analysis)
+      );
+    }
+    return analysis;
+  }
+
   function handleRecordWatchHistory(input: WatchHistoryUpsertInput): string {
     const createdId = input.id || buildWatchHistoryKey(input);
+    const analysis = learnStreamLinkProfile({
+      streamUrl: input.streamUrl,
+      siteUrl: input.siteUrl || input.detailUrl || input.pageUrl,
+      referer: input.referer,
+      origin: input.origin,
+      requiresChallenge: input.requiresChallenge,
+      captureMethod: input.captureMethod,
+      lastSource: input.lastSource,
+    });
     setWatchHistory((prev) => {
-      const res = upsertWatchHistory(prev, { ...input, id: createdId });
+      const res = upsertWatchHistory(prev, {
+        ...input,
+        id: createdId,
+        ...(analysis
+          ? {
+              streamLinkType: analysis.type,
+              streamLinkReason: analysis.reason,
+              streamExpiresAt: analysis.expiresAt,
+              streamHost: analysis.streamHost,
+            }
+          : {}),
+      });
       return res.items;
     });
     // Eagerly bind/persist the cover right as playback starts so switching away later never drops it
@@ -1270,7 +1324,13 @@ export default function App() {
     id: string,
     currentTimeSeconds: number,
     durationSeconds?: number,
-    extras?: { resolutionLabel?: string }
+    extras?: {
+      resolutionLabel?: string;
+      streamLinkType?: 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+      streamLinkReason?: string;
+      streamExpiresAt?: string;
+      streamHost?: string;
+    }
   ) {
     setWatchHistory((prev) =>
       updateWatchProgress(prev, id, currentTimeSeconds, durationSeconds, extras)
@@ -1625,20 +1685,25 @@ export default function App() {
     const seekSec = options?.fromStart || item.completed ? 0 : Math.max(0, item.currentTimeSeconds);
     const useProxyFlag = item.useProxy !== undefined ? item.useProxy : true;
     const pageUrl = getResumeTargetPageUrl(item);
-    const siteIgnoredHosts =
-      findMatchingSiteMemory(siteMemoryRecords, item.siteUrl || pageUrl || '')?.record
-        .ignoredStreamHosts;
+    const siteMemoryHit = findMatchingSiteMemory(siteMemoryRecords, item.siteUrl || pageUrl || '');
+    const siteIgnoredHosts = siteMemoryHit?.record.ignoredStreamHosts;
+    const siteStreamProfile = siteMemoryHit?.record.streamLinkProfile;
 
-    // Fast direct play when we have a fresh, non-preview stream URL and caller didn't force refresh
+    // Skip wasting time trying a bound direct URL that carries an explicit expiry timestamp in the past.
+    const knownExpired = isStreamLinkKnownExpired(item);
+
+    // Always try a non-expired bound direct stream URL first with saved Referer/Origin/UA + any live session cookie.
+    // Only fall back to silent sniffing / verification if missing, known expired, caller forces refresh,
+    // or playback actually fails (e.g. rotated token / cf_clearance cookie).
     const shouldTryDirect =
       !options?.forceRefresh &&
       !options?.skipDirect &&
+      !knownExpired &&
       Boolean(
         item.streamUrl &&
           /^https?:\/\//i.test(item.streamUrl) &&
           !isLikelyAdOrPreviewStreamUrl(item.streamUrl, siteIgnoredHosts)
-      ) &&
-      !shouldAutoResumeViaSniff(item);
+      );
 
     if (shouldTryDirect && item.streamUrl) {
       setWatchHistory((prev) =>
@@ -1661,6 +1726,15 @@ export default function App() {
         showNotice(`正在从 ${formatHistoryTime(seekSec)} 继续播放`);
       }
       return;
+    }
+
+    if (knownExpired && !options?.forceRefresh && !options?.skipDirect) {
+      const expInfo = formatExpiryStatus(item.streamExpiresAt);
+      showNotice(
+        expInfo
+          ? `检测到直链${expInfo.label}，已跳过无效加载并自动按站点模板快速重抓`
+          : '检测到签名直链已到期，已按站点模板快速重抓'
+      );
     }
 
     if (!pageUrl) {
@@ -1714,12 +1788,21 @@ export default function App() {
     }
     void prefetchPosterForHistoryItem(item);
     setHistoryDrawerOpen(false);
-    const initialPhase: 'sniffing' | 'verifying' =
-      canSilentSniff && !item.requiresChallenge ? 'sniffing' : 'verifying';
+    const initialPhase: 'sniffing' | 'verifying' = chooseFastRecoveryPhase({
+      itemRequiresChallenge: item.requiresChallenge,
+      itemLinkType: item.streamLinkType,
+      siteProfile: siteStreamProfile,
+      canSilentSniff,
+      canOpenBrowser,
+    });
     const initialMsg =
       initialPhase === 'sniffing'
-        ? '正在后台静默捕获视频流...'
-        : '正在打开内置浏览器过验证并自动返回...';
+        ? siteStreamProfile
+          ? '已命中站点记忆模板，正在后台静默速抓新直链...'
+          : '正在后台静默捕获视频流...'
+        : siteStreamProfile?.requiresCookie
+          ? '已命中站点记忆模板（需过盾 Cookie），正在打开验证页...'
+          : '正在打开内置浏览器过验证并自动返回...';
     const enterNonce = Date.now();
     setHistoryPlayerState((prev) => {
       const keepSameDockedSlot = Boolean(
@@ -1772,9 +1855,9 @@ export default function App() {
     };
 
     try {
-      // Phase 1: Try silent background stream capture first (zero popup if no human check needed)
+      // Phase 1: Try silent background stream capture first (skip directly to browser verify when site template requires cookies)
       let ranPhase1Sniff = false;
-      if (canSilentSniff && !item.requiresChallenge) {
+      if (initialPhase === 'sniffing' && canSilentSniff) {
         ranPhase1Sniff = true;
         setHistoryResumeStatus({
           itemId: item.id,
@@ -1796,6 +1879,16 @@ export default function App() {
           const stType = (best.streamType === 'mp4' || best.streamType === 'dash'
             ? best.streamType
             : 'hls') as 'hls' | 'mp4' | 'dash';
+          const analysis = learnStreamLinkProfile({
+            streamUrl: best.streamUrl,
+            siteUrl: item.siteUrl || pageUrl,
+            referer: best.referer || item.referer,
+            origin: best.origin || item.origin,
+            cookie: best.cookie,
+            requiresChallenge: false,
+            captureMethod: 'browser-network-sniff',
+            lastSource: 'silent_sniff',
+          });
           const updatedItem: WatchHistoryItem = {
             ...item,
             streamUrl: best.streamUrl,
@@ -1806,6 +1899,14 @@ export default function App() {
             captureMethod: 'browser-network-sniff',
             lastSource: 'silent_sniff',
             requiresChallenge: false,
+            ...(analysis
+              ? {
+                  streamLinkType: analysis.type,
+                  streamLinkReason: analysis.reason,
+                  streamExpiresAt: analysis.expiresAt,
+                  streamHost: analysis.streamHost,
+                }
+              : {}),
           };
           setWatchHistory((prev) =>
             upsertWatchHistory(prev, {
@@ -1899,6 +2000,16 @@ export default function App() {
           bestFromBrowser.streamType === 'dash'
             ? bestFromBrowser.streamType
             : 'hls') as 'hls' | 'mp4' | 'dash';
+          const browserAnalysis = learnStreamLinkProfile({
+            streamUrl: bestFromBrowser.streamUrl,
+            siteUrl: item.siteUrl || pageUrl,
+            referer: bestFromBrowser.referer || item.referer,
+            origin: bestFromBrowser.origin || item.origin,
+            cookie: bestFromBrowser.cookie,
+            requiresChallenge: true,
+            captureMethod: 'browser-verify-sniff',
+            lastSource: 'browser_verify',
+          });
           const updatedItem: WatchHistoryItem = {
             ...item,
             posterUrl: effectivePosterUrl,
@@ -1910,6 +2021,14 @@ export default function App() {
             captureMethod: 'browser-verify-sniff',
             lastSource: 'browser_verify',
             requiresChallenge: true,
+            ...(browserAnalysis
+              ? {
+                  streamLinkType: browserAnalysis.type,
+                  streamLinkReason: browserAnalysis.reason,
+                  streamExpiresAt: browserAnalysis.expiresAt,
+                  streamHost: browserAnalysis.streamHost,
+                }
+              : {}),
           };
           setWatchHistory((prev) =>
             upsertWatchHistory(prev, {
@@ -2512,6 +2631,20 @@ export default function App() {
                 onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
                   setGlobalPlayerReady(true);
                   if (!activeHistoryId) return;
+                  const liveItemForLearn = historyPlayerState.item;
+                  const analysis = learnStreamLinkProfile({
+                    streamUrl: historyPlayerState.rawUrl,
+                    siteUrl:
+                      liveItemForLearn?.siteUrl ||
+                      liveItemForLearn?.detailUrl ||
+                      historyPlayerState.pageUrl,
+                    referer: historyPlayerState.requestHeaders?.referer || liveItemForLearn?.referer,
+                    origin: historyPlayerState.requestHeaders?.origin || liveItemForLearn?.origin,
+                    cookie: historyPlayerState.requestHeaders?.cookie,
+                    requiresChallenge: liveItemForLearn?.requiresChallenge,
+                    captureMethod: liveItemForLearn?.captureMethod,
+                    lastSource: liveItemForLearn?.lastSource,
+                  });
                   handleUpdateWatchProgress(
                     activeHistoryId,
                     historyPlayerState.initialSeekSeconds,
@@ -2519,6 +2652,14 @@ export default function App() {
                     {
                       resolutionLabel:
                         videoWidth && videoHeight ? `${videoWidth}×${videoHeight}` : undefined,
+                      ...(analysis
+                        ? {
+                            streamLinkType: analysis.type,
+                            streamLinkReason: analysis.reason,
+                            streamExpiresAt: analysis.expiresAt,
+                            streamHost: analysis.streamHost,
+                          }
+                        : {}),
                     }
                   );
                 }}
@@ -2664,6 +2805,12 @@ export default function App() {
             onOpenGlobalPlayer={handleOpenGlobalPlayer}
             activeGlobalStreamUrl={historyPlayerState?.rawUrl || null}
             activeGlobalStreamReady={globalPlayerReady}
+            activeGlobalDetailUrl={
+              historyPlayerState?.activeDetailUrl || historyPlayerState?.pageUrl || null
+            }
+            activeGlobalPlayerPending={Boolean(
+              historyPlayerState && (historyPlayerState.pendingMode || !globalPlayerReady)
+            )}
             historyCount={watchHistory.length}
             watchHistory={watchHistory}
             onMarkHistorySliced={handleMarkHistorySliced}
@@ -2709,6 +2856,7 @@ export default function App() {
                 title={historyPlayerState.title}
                 item={liveItem}
                 allItems={watchHistory}
+                siteMemoryRecords={siteMemoryRecords}
                 globalProxyEnabled={proxyConfig.enabled}
                 isActiveDocked={Boolean(
                   historyPlayerState.youtubeMode && !historyPlayerState.youtubeMinimized
@@ -2762,6 +2910,7 @@ export default function App() {
                   companionMode
                   excludeItemId={activeId}
                   items={watchHistory}
+                  siteMemoryRecords={siteMemoryRecords}
                   globalProxyEnabled={proxyConfig.enabled}
                   activePlayingId={activeId}
                   resumeStatus={historyResumeStatus}
@@ -2968,6 +3117,7 @@ export default function App() {
       >
         <WatchHistoryView
           items={watchHistory}
+          siteMemoryRecords={siteMemoryRecords}
           openRevision={historyDrawerOpenRev}
           globalProxyEnabled={proxyConfig.enabled}
           activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}

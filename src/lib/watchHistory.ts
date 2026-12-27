@@ -154,6 +154,10 @@ export interface WatchHistoryItem {
   useProxy?: boolean;
   requiresChallenge?: boolean;
   lastSource?: 'direct' | 'silent_sniff' | 'browser_verify';
+  streamLinkType?: 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+  streamLinkReason?: string;
+  streamExpiresAt?: string;
+  streamHost?: string;
   currentTimeSeconds: number;
   durationSeconds: number;
   progressRatio: number;
@@ -191,6 +195,10 @@ export interface WatchHistoryUpsertInput {
   useProxy?: boolean;
   requiresChallenge?: boolean;
   lastSource?: 'direct' | 'silent_sniff' | 'browser_verify';
+  streamLinkType?: 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+  streamLinkReason?: string;
+  streamExpiresAt?: string;
+  streamHost?: string;
   currentTimeSeconds?: number;
   durationSeconds?: number;
   incrementWatchCount?: boolean;
@@ -770,6 +778,18 @@ export function upsertWatchHistory(
     useProxy: input.useProxy ?? existing?.useProxy,
     requiresChallenge: input.requiresChallenge ?? existing?.requiresChallenge,
     lastSource: input.lastSource ?? existing?.lastSource,
+    ...(input.streamLinkType ?? existing?.streamLinkType
+      ? { streamLinkType: input.streamLinkType ?? existing?.streamLinkType }
+      : {}),
+    ...(sanitizeOptionalString(input.streamLinkReason) ?? existing?.streamLinkReason
+      ? { streamLinkReason: sanitizeOptionalString(input.streamLinkReason) ?? existing?.streamLinkReason }
+      : {}),
+    ...(sanitizeOptionalString(input.streamExpiresAt) ?? existing?.streamExpiresAt
+      ? { streamExpiresAt: sanitizeOptionalString(input.streamExpiresAt) ?? existing?.streamExpiresAt }
+      : {}),
+    ...(sanitizeOptionalString(input.streamHost) ?? existing?.streamHost
+      ? { streamHost: sanitizeOptionalString(input.streamHost) ?? existing?.streamHost }
+      : {}),
     currentTimeSeconds: metrics.currentTimeSeconds,
     durationSeconds: metrics.durationSeconds,
     progressRatio: metrics.progressRatio,
@@ -806,7 +826,14 @@ export function updateWatchProgress(
   id: string,
   currentTimeSeconds: number,
   durationSeconds?: number,
-  extras?: { resolutionLabel?: string; nowIso?: string }
+  extras?: {
+    resolutionLabel?: string;
+    streamLinkType?: 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+    streamLinkReason?: string;
+    streamExpiresAt?: string;
+    streamHost?: string;
+    nowIso?: string;
+  }
 ): WatchHistoryItem[] {
   const idx = items.findIndex((item) => item.id === id);
   if (idx < 0) return items;
@@ -819,13 +846,27 @@ export function updateWatchProgress(
       ? durationSeconds
       : 0;
 
+  const linkMetaPatch = {
+    ...(extras?.streamLinkType ? { streamLinkType: extras.streamLinkType } : {}),
+    ...(extras?.streamLinkReason ? { streamLinkReason: extras.streamLinkReason.slice(0, 140) } : {}),
+    ...(extras?.streamExpiresAt ? { streamExpiresAt: extras.streamExpiresAt } : {}),
+    ...(extras?.streamHost ? { streamHost: extras.streamHost.slice(0, 120) } : {}),
+  };
+  const linkMetaChanged = Boolean(
+    (extras?.streamLinkType && extras.streamLinkType !== current.streamLinkType) ||
+      (extras?.streamLinkReason && extras.streamLinkReason !== current.streamLinkReason) ||
+      (extras?.streamExpiresAt && extras.streamExpiresAt !== current.streamExpiresAt) ||
+      (extras?.streamHost && extras.streamHost !== current.streamHost)
+  );
+
   // Avoid wiping saved progress with transient 0s right after player mount/teardown
   if (validIncomingCur <= 0.5 && current.currentTimeSeconds >= 3) {
-    if (validIncomingDur > 0 && validIncomingDur !== current.durationSeconds) {
-      const updatedMetrics = computeProgressMetrics(current.currentTimeSeconds, validIncomingDur);
+    if ((validIncomingDur > 0 && validIncomingDur !== current.durationSeconds) || linkMetaChanged || (extras?.resolutionLabel && extras.resolutionLabel !== current.resolutionLabel)) {
+      const updatedMetrics = computeProgressMetrics(current.currentTimeSeconds, validIncomingDur > 0 ? validIncomingDur : current.durationSeconds);
       const patched: WatchHistoryItem = {
         ...current,
         ...updatedMetrics,
+        ...linkMetaPatch,
         ...(extras?.resolutionLabel ? { resolutionLabel: extras.resolutionLabel } : {}),
       };
       const copy = items.slice();
@@ -841,13 +882,20 @@ export function updateWatchProgress(
   const deltaDur = Math.abs(metrics.durationSeconds - current.durationSeconds);
   const resChanged = Boolean(extras?.resolutionLabel && extras.resolutionLabel !== current.resolutionLabel);
 
-  if (deltaCur < 0.8 && deltaDur < 0.8 && !resChanged && metrics.completed === current.completed) {
+  if (
+    deltaCur < 0.8 &&
+    deltaDur < 0.8 &&
+    !resChanged &&
+    !linkMetaChanged &&
+    metrics.completed === current.completed
+  ) {
     return items;
   }
 
   const updated: WatchHistoryItem = {
     ...current,
     ...metrics,
+    ...linkMetaPatch,
     ...(extras?.resolutionLabel ? { resolutionLabel: extras.resolutionLabel } : {}),
     lastWatchedAt: extras?.nowIso || new Date().toISOString(),
   };
@@ -1135,6 +1183,10 @@ export interface WatchHistoryExportItem {
   seriesKey?: string;
   useProxy?: boolean;
   requiresChallenge?: boolean;
+  streamLinkType?: 'static_direct' | 'header_or_cookie' | 'signed_expiring';
+  streamLinkReason?: string;
+  streamExpiresAt?: string;
+  streamHost?: string;
   currentTimeSeconds: number;
   durationSeconds: number;
   progressRatio: number;
@@ -1187,6 +1239,10 @@ export function buildWatchHistoryExportPayload(
       ...(item.seriesKey ? { seriesKey: item.seriesKey } : {}),
       ...(item.useProxy !== undefined ? { useProxy: item.useProxy } : {}),
       ...(item.requiresChallenge !== undefined ? { requiresChallenge: item.requiresChallenge } : {}),
+      ...(item.streamLinkType ? { streamLinkType: item.streamLinkType } : {}),
+      ...(item.streamLinkReason ? { streamLinkReason: item.streamLinkReason.slice(0, 140) } : {}),
+      ...(item.streamExpiresAt ? { streamExpiresAt: item.streamExpiresAt } : {}),
+      ...(item.streamHost ? { streamHost: item.streamHost.slice(0, 120) } : {}),
       currentTimeSeconds: metrics.currentTimeSeconds,
       durationSeconds: metrics.durationSeconds,
       progressRatio: metrics.progressRatio,
@@ -1266,6 +1322,18 @@ export function parseWatchHistoryImportText(rawText: string):
         useProxy: typeof raw.useProxy === 'boolean' ? raw.useProxy : undefined,
         requiresChallenge:
           typeof raw.requiresChallenge === 'boolean' ? raw.requiresChallenge : undefined,
+        streamLinkType:
+          raw.streamLinkType === 'static_direct' ||
+          raw.streamLinkType === 'header_or_cookie' ||
+          raw.streamLinkType === 'signed_expiring'
+            ? raw.streamLinkType
+            : undefined,
+        streamLinkReason: sanitizeOptionalString(raw.streamLinkReason)?.slice(0, 140),
+        streamExpiresAt:
+          typeof raw.streamExpiresAt === 'string' && !Number.isNaN(Date.parse(raw.streamExpiresAt))
+            ? raw.streamExpiresAt
+            : undefined,
+        streamHost: sanitizeOptionalString(raw.streamHost)?.slice(0, 120),
         currentTimeSeconds: metrics.currentTimeSeconds,
         durationSeconds: metrics.durationSeconds,
         progressRatio: metrics.progressRatio,
@@ -1317,6 +1385,10 @@ export function mergeWatchHistoryItems(
       // Preserve any already-resolved posterUrl or streamUrl on merge, and combine manual tags
       posterUrl: newer.posterUrl || older.posterUrl,
       streamUrl: newer.streamUrl || older.streamUrl,
+      streamLinkType: newer.streamLinkType || older.streamLinkType,
+      streamLinkReason: newer.streamLinkReason || older.streamLinkReason,
+      streamExpiresAt: newer.streamExpiresAt || older.streamExpiresAt,
+      streamHost: newer.streamHost || older.streamHost,
       tags: mergeUniqueTags(prev.tags, inc.tags),
       watchCount: Math.max(prev.watchCount, inc.watchCount),
     });

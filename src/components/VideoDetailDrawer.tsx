@@ -17,7 +17,17 @@ import {
 } from 'lucide-react';
 import { hasDrawerCrossedRegionCenter } from '../lib/pipGeometry';
 import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
-import type { SeriesCatalog, SeriesEpisodeItem } from '../types/cloudstream';
+import type {
+  SeriesCatalog,
+  SeriesEpisodeItem,
+  SiteStreamLinkProfile,
+} from '../types/cloudstream';
+import {
+  formatExpiryStatus,
+  formatTtlDuration,
+  getStreamLinkStrategyLabel,
+  getStreamLinkTypeLabel,
+} from '../lib/streamLinkProfile';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import {
   collectHistoryTags,
@@ -64,6 +74,8 @@ export interface VideoDetailDrawerProps {
     episode: SeriesEpisodeItem,
     sourceLabel: string
   ) => void | Promise<boolean>;
+  /** Optional site-level playback link memory template learned from this site's history */
+  siteStreamProfile?: SiteStreamLinkProfile;
 }
 
 function formatDateTimeShort(iso?: string): string {
@@ -149,6 +161,7 @@ export function VideoDetailDrawer({
   cachedEpisodeUrls,
   busyEpisodeUrls,
   onSelectEpisode,
+  siteStreamProfile,
 }: VideoDetailDrawerProps) {
   const [mounted, setMounted] = useState(open);
   const [anchorTopPx, setAnchorTopPx] = useState<number>(() => {
@@ -726,6 +739,57 @@ export function VideoDetailDrawer({
     return parts.join(' · ');
   })();
 
+  const effectiveLinkType = activeItem?.streamLinkType || siteStreamProfile?.primaryType;
+  const expiryStatus = formatExpiryStatus(activeItem?.streamExpiresAt);
+  const linkTypeBadgeText = (() => {
+    if (!effectiveLinkType) return '';
+    if (effectiveLinkType === 'signed_expiring' && expiryStatus?.expired) return '签名已过期';
+    return getStreamLinkTypeLabel(effectiveLinkType);
+  })();
+  const linkTypeBadgeClass = (() => {
+    if (effectiveLinkType === 'static_direct') return 'bg-emerald-50 text-emerald-700';
+    if (effectiveLinkType === 'header_or_cookie') return 'bg-sky-50 text-sky-700';
+    if (effectiveLinkType === 'signed_expiring') {
+      return expiryStatus?.expired
+        ? 'bg-rose-50 text-rose-700'
+        : 'bg-amber-50 text-amber-700';
+    }
+    return 'bg-slate-100 text-slate-600';
+  })();
+  const linkTypeSummary = (() => {
+    if (!effectiveLinkType) return '';
+    const parts: string[] = [getStreamLinkTypeLabel(effectiveLinkType)];
+    const reason = activeItem?.streamLinkReason || siteStreamProfile?.reason;
+    if (reason) parts.push(reason);
+    if (expiryStatus) parts.push(expiryStatus.label);
+    else if (siteStreamProfile?.typicalTtlSeconds) {
+      parts.push(`站点通常${formatTtlDuration(siteStreamProfile.typicalTtlSeconds)}`);
+    }
+    const cdnHost = activeItem?.streamHost || siteStreamProfile?.sampleCdnHosts?.[0];
+    if (cdnHost) parts.push(cdnHost);
+    return parts.join(' · ');
+  })();
+  const siteStrategySummary = (() => {
+    const strategy =
+      siteStreamProfile?.preferredStrategy ||
+      (effectiveLinkType === 'signed_expiring'
+        ? 'silent_sniff'
+        : effectiveLinkType === 'header_or_cookie'
+          ? 'direct_with_headers'
+          : effectiveLinkType === 'static_direct'
+            ? 'direct'
+            : undefined);
+    if (!strategy) return '';
+    const parts: string[] = [getStreamLinkStrategyLabel(strategy)];
+    if (siteStreamProfile) {
+      if (siteStreamProfile.signatureKeys && siteStreamProfile.signatureKeys.length > 0) {
+        parts.push(`参数 ${siteStreamProfile.signatureKeys.slice(0, 3).join('/')}`);
+      }
+      parts.push(`已记忆 ${siteStreamProfile.observedCount} 次（可同步 GitHub）`);
+    }
+    return parts.join(' · ');
+  })();
+
   const notesText = (activeItem?.notes || []).map((n) => n.trim()).filter(Boolean);
   const pageUrl = activeItem ? getResumeTargetPageUrl(activeItem) : '';
   const links: Array<{
@@ -839,6 +903,13 @@ export function VideoDetailDrawer({
                   {activeItem.streamType && (
                     <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono uppercase leading-none">
                       {activeItem.streamType}
+                    </span>
+                  )}
+                  {linkTypeBadgeText && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${linkTypeBadgeClass}`}
+                    >
+                      {linkTypeBadgeText}
                     </span>
                   )}
                   {globalProxyEnabled && activeItem.useProxy !== false && (
@@ -1022,6 +1093,18 @@ export function VideoDetailDrawer({
               <div className="flex items-start justify-between gap-2">
                 <span className="text-slate-500 shrink-0">解析方式</span>
                 <span className="text-slate-800 text-right">{captureSummary}</span>
+              </div>
+            )}
+            {linkTypeSummary && (
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-slate-500 shrink-0">直链类型</span>
+                <span className="text-slate-800 text-right break-words">{linkTypeSummary}</span>
+              </div>
+            )}
+            {siteStrategySummary && (
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-slate-500 shrink-0">重播策略</span>
+                <span className="text-slate-700 text-right break-words">{siteStrategySummary}</span>
               </div>
             )}
             {(lastWatchedFull || firstWatchedFull) && (

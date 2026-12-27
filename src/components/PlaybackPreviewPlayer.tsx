@@ -396,6 +396,11 @@ export const PlaybackPreviewPlayer = forwardRef<
   onPlaybackProgressRef.current = onPlaybackProgress;
   onPlaybackReadyRef.current = onPlaybackReady;
   onPlaybackErrorRef.current = onPlaybackError;
+  const initialSeekSecondsRef = useRef(initialSeekSeconds);
+  initialSeekSecondsRef.current = initialSeekSeconds;
+  const srcRef = useRef(src);
+  srcRef.current = src;
+  const appliedSeekKeyRef = useRef<string | null>(null);
   const tapSeekDebounceRef = useRef<number | null>(null);
   const webSubtitleTapRef = useRef<WebSubtitleTapController | null>(null);
   const subtitleFadeTimerRef = useRef<number | null>(null);
@@ -1956,17 +1961,45 @@ export const PlaybackPreviewPlayer = forwardRef<
       return;
     }
 
+    const rawSeedSeek = initialSeekSecondsRef.current;
+    const seedSeekSec =
+      typeof rawSeedSeek === 'number' && Number.isFinite(rawSeedSeek) && rawSeedSeek >= 2
+        ? rawSeedSeek
+        : 0;
+    const seedSeekKey = seedSeekSec > 0 ? `${src}::${rawSeedSeek}` : null;
+    appliedSeekKeyRef.current = null;
     setStatus('loading');
     setErrorMsg(null);
-    setWebPosSec(0);
+    setWebPosSec(seedSeekSec);
     setWebDurSec(0);
     setWebIsLive(false);
     setIsWebBuffering(false);
     setVideoDims({ w: 0, h: 0 });
     lastReportedDurSecRef.current = 0;
-    lastReportedPosSecRef.current = 0;
+    lastReportedPosSecRef.current = seedSeekSec;
     setUsingWebViewRelay(false);
     let hls: Hls | null = null;
+    const applySeedSeekBeforePlay = () => {
+      if (seedSeekSec <= 0 || !seedSeekKey) return;
+      if (appliedSeekKeyRef.current === seedSeekKey) return;
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
+      const target = dur
+        ? Math.min(Math.max(0, seedSeekSec), Math.max(0, dur - 0.25))
+        : seedSeekSec;
+      try {
+        if (Math.abs(video.currentTime - target) > 2.5) {
+          video.currentTime = target;
+        }
+        appliedSeekKeyRef.current = seedSeekKey;
+        setWebPosSec(target);
+        lastReportedPosSecRef.current = target;
+        if (dur) {
+          updateMiniProgressBarDom(Math.min(1, Math.max(0, target / dur)));
+        }
+      } catch {
+        // ignore seek error before metadata ready; appliedSeekKeyRef effect will retry
+      }
+    };
 
     const urlLooksHls =
       /(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
@@ -1987,6 +2020,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       hls = new Hls({
         enableWorker: false,
         lowLatencyMode: false,
+        startPosition: seedSeekSec > 0 ? seedSeekSec : -1,
         ...(CustomLoader
           ? {
               loader: CustomLoader as unknown as typeof Hls.DefaultConfig.loader,
@@ -2055,9 +2089,17 @@ export const PlaybackPreviewPlayer = forwardRef<
           setWebIsLive(false);
           setWebDurSec((prev) => (Math.abs(prev - total) >= 0.5 ? total : prev));
           lastReportedDurSecRef.current = total;
+          if (seedSeekSec > 0 && seedSeekKey && appliedSeekKeyRef.current !== seedSeekKey) {
+            const clamped = Math.min(seedSeekSec, Math.max(0, total - 0.25));
+            setWebPosSec(clamped);
+            updateMiniProgressBarDom(Math.min(1, Math.max(0, clamped / total)));
+          }
         }
       });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (seedSeekSec > 0) {
+          setWebPosSec(seedSeekSec);
+        }
         setStatus('ready');
         void video.play().catch(() => {});
       });
@@ -2088,7 +2130,16 @@ export const PlaybackPreviewPlayer = forwardRef<
             video.src = src;
             setStatus('loading');
             setErrorMsg(null);
-            void video.play().catch(() => {});
+            if (seedSeekSec > 0) {
+              const onFallbackCanPlay = () => {
+                applySeedSeekBeforePlay();
+                setStatus('ready');
+                void video.play().catch(() => {});
+              };
+              video.addEventListener('canplay', onFallbackCanPlay, { once: true });
+            } else {
+              void video.play().catch(() => {});
+            }
             return;
           }
           if (httpCode || reasonText) {
@@ -2109,6 +2160,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     ) {
       video.src = src;
       const onMeta = () => {
+        applySeedSeekBeforePlay();
         setStatus('ready');
         void video.play().catch(() => {});
       };
@@ -2125,6 +2177,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     } else {
       video.src = src;
       const onCanPlay = () => {
+        applySeedSeekBeforePlay();
         setStatus('ready');
         void video.play().catch(() => {});
       };
@@ -2151,7 +2204,6 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, pendingMode, retryNonce, useProxy]);
 
-  const appliedSeekKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (
       typeof initialSeekSeconds !== 'number' ||
@@ -2169,6 +2221,11 @@ export const PlaybackPreviewPlayer = forwardRef<
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined;
       const target = dur ? Math.min(Math.max(0, initialSeekSeconds), Math.max(0, dur - 0.25)) : initialSeekSeconds;
       try {
+        // Avoid redundant double-seek / rebuffer when hls.js startPosition or pre-play seek already landed cleanly
+        if (Math.abs(video.currentTime - target) <= 2.5) {
+          appliedSeekKeyRef.current = seekKey;
+          return;
+        }
         video.currentTime = target;
         appliedSeekKeyRef.current = seekKey;
         void video.play().catch(() => {});
@@ -2235,6 +2292,15 @@ export const PlaybackPreviewPlayer = forwardRef<
         setWebIsLive(false);
         setWebDurSec((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
         lastReportedDurSecRef.current = dur;
+        const pendingSeek = initialSeekSecondsRef.current;
+        if (
+          typeof pendingSeek === 'number' &&
+          Number.isFinite(pendingSeek) &&
+          pendingSeek >= 2 &&
+          appliedSeekKeyRef.current !== `${srcRef.current}::${pendingSeek}`
+        ) {
+          updateMiniProgressBarDom(Math.min(1, Math.max(0, pendingSeek / dur)));
+        }
       }
     };
     const reportProgress = (force = false) => {
@@ -2243,21 +2309,29 @@ export const PlaybackPreviewPlayer = forwardRef<
         setWebIsLive(true);
       }
       const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      const pendingSeek = initialSeekSecondsRef.current;
+      const awaitingInitialSeek =
+        typeof pendingSeek === 'number' &&
+        Number.isFinite(pendingSeek) &&
+        pendingSeek >= 2 &&
+        cur < 0.5 &&
+        appliedSeekKeyRef.current !== `${srcRef.current}::${pendingSeek}`;
+      const displayCur = awaitingInitialSeek ? (pendingSeek as number) : cur;
       if (dur > 0) {
         setWebIsLive(false);
-        updateMiniProgressBarDom(cur / dur);
+        updateMiniProgressBarDom(Math.min(1, Math.max(0, displayCur / dur)));
         setWebDurSec((prev) => (Math.abs(prev - dur) >= 0.5 ? dur : prev));
         lastReportedDurSecRef.current = dur;
       }
       // Avoid triggering React re-renders of the entire player tree while controls are hidden or dragging
       if (!webSeekingRef.current && controlsVisibleRef.current && !isDraggingRef.current) {
-        setWebPosSec(cur);
+        setWebPosSec(displayCur);
       }
-      if (cur > 0) lastReportedPosSecRef.current = cur;
+      if (!awaitingInitialSeek && cur > 0) lastReportedPosSecRef.current = cur;
       if (video.videoWidth > 0 && video.videoHeight > 0) {
         lastReportedDimsRef.current = { w: video.videoWidth, h: video.videoHeight };
       }
-      if (!onPlaybackProgressRef.current) return;
+      if (!onPlaybackProgressRef.current || awaitingInitialSeek) return;
       const now = Date.now();
       if (!force && now - lastReportAtMsRef.current < 2500) return;
       lastReportAtMsRef.current = now;

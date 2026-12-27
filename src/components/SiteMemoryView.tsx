@@ -13,6 +13,11 @@ import {
 import type { SiteMemoryRecord } from '../types/cloudstream';
 import { searchSiteMemoryRecords } from '../lib/siteMemory';
 import {
+  formatTtlDuration,
+  getStreamLinkStrategyLabel,
+  getStreamLinkTypeLabel,
+} from '../lib/streamLinkProfile';
+import {
   clearNativePlayerGesture,
   extractRegistrableDomain,
   formatSavedPlayerGestureLabel,
@@ -393,6 +398,7 @@ export function SiteMemoryView({
                     {(rec.searchUrlTemplate ||
                       rec.dynamicPlayer?.endpoint ||
                       rec.decryptionMethods.length > 0 ||
+                      rec.streamLinkProfile ||
                       (rec.ignoredStreamHosts && rec.ignoredStreamHosts.length > 0) ||
                       rec.testedTitle) && (
                       <div className="rounded-lg bg-slate-50/90 border border-slate-100 p-2.5 sm:p-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-[11px] sm:text-xs text-slate-600 min-w-0">
@@ -425,6 +431,44 @@ export function SiteMemoryView({
                             >
                               <span className="text-slate-700 pr-3">
                                 {rec.decryptionMethods.join(' → ')}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        {rec.streamLinkProfile && (
+                          <div className="flex items-center min-w-0 sm:col-span-2">
+                            <span className="text-slate-400 shrink-0">直链模板：</span>
+                            <div
+                              aria-label="左右滑动查看完整直链模板"
+                              className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap touch-auto overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                            >
+                              <span
+                                className={`font-medium pr-3 ${
+                                  rec.streamLinkProfile.primaryType === 'static_direct'
+                                    ? 'text-emerald-700'
+                                    : rec.streamLinkProfile.primaryType === 'signed_expiring'
+                                      ? 'text-amber-700'
+                                      : 'text-sky-700'
+                                }`}
+                              >
+                                {[
+                                  getStreamLinkTypeLabel(rec.streamLinkProfile.primaryType),
+                                  getStreamLinkStrategyLabel(rec.streamLinkProfile.preferredStrategy),
+                                  rec.streamLinkProfile.typicalTtlSeconds
+                                    ? formatTtlDuration(rec.streamLinkProfile.typicalTtlSeconds)
+                                    : '',
+                                  rec.streamLinkProfile.signatureKeys &&
+                                  rec.streamLinkProfile.signatureKeys.length > 0
+                                    ? `参数 ${rec.streamLinkProfile.signatureKeys.slice(0, 3).join('/')}`
+                                    : '',
+                                  rec.streamLinkProfile.sampleCdnHosts &&
+                                  rec.streamLinkProfile.sampleCdnHosts.length > 0
+                                    ? rec.streamLinkProfile.sampleCdnHosts[0]
+                                    : '',
+                                  `记忆 ${rec.streamLinkProfile.observedCount} 次`,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
                               </span>
                             </div>
                           </div>
