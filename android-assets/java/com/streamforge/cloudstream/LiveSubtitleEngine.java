@@ -507,12 +507,19 @@ public class LiveSubtitleEngine {
             @Override
             public void run() {
                 if (released) return;
-                boolean changed = !nextPref.equals(enginePreference)
+                boolean onlyTinyDecodeChanged =
+                        nextPref.equals(enginePreference)
+                                && nextProvider.equals(cloudProvider)
+                                && nextEndpoint.equals(cloudEndpoint)
+                                && nextLocalModel.equals(localModel)
+                                && nextSvPrecision.equals(senseVoicePrecision)
+                                && !nextTinyDecodeMode.equals(tinyAsrDecodeMode);
+                boolean changed = onlyTinyDecodeChanged
+                        || !nextPref.equals(enginePreference)
                         || !nextProvider.equals(cloudProvider)
                         || !nextEndpoint.equals(cloudEndpoint)
                         || !nextLocalModel.equals(localModel)
-                        || !nextSvPrecision.equals(senseVoicePrecision)
-                        || !nextTinyDecodeMode.equals(tinyAsrDecodeMode);
+                        || !nextSvPrecision.equals(senseVoicePrecision);
                 enginePreference = nextPref;
                 cloudProvider = nextProvider;
                 cloudEndpoint = nextEndpoint;
@@ -520,6 +527,20 @@ public class LiveSubtitleEngine {
                 senseVoicePrecision = nextSvPrecision;
                 tinyAsrDecodeMode = nextTinyDecodeMode;
                 tinyAsrRecognizer.setDecodeMode(nextTinyDecodeMode);
+                if (onlyTinyDecodeChanged && enabled
+                        && LOCAL_MODEL_TINYASR.equals(localModel)
+                        && ENGINE_SHERPA_LOCAL.equals(activeEngineId)
+                        && tinyAsrRecognizer.isInitialized()) {
+                    // Instant beam-width switch (1/2/4) without tearing down audio capture or reloading model
+                    String modeLabel = TinyAsrLocalRecognizer.getDecodeModeLabel(nextTinyDecodeMode);
+                    currentEngineLabel = "TinyASR INT4 · " + modeLabel;
+                    String arch = tinyAsrRecognizer.getActiveArch();
+                    int th = tinyAsrRecognizer.getActiveThreads();
+                    String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                    currentStatus = "TinyASR 离线监听中（" + modeLabel + hwTag + "）";
+                    dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                    return;
+                }
                 if (changed) {
                     Arrays.fill(freeTierCooldownUntilMs, 0L);
                 }
@@ -809,7 +830,10 @@ public class LiveSubtitleEngine {
                         return;
                     }
                     if (gen == sessionGeneration && enabled && !released) {
-                        currentStatus = "TinyASR 离线监听中（" + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode) + "）";
+                        String arch = tinyAsrRecognizer.getActiveArch();
+                        int th = tinyAsrRecognizer.getActiveThreads();
+                        String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                        currentStatus = "TinyASR 离线监听中（" + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode) + hwTag + "）";
                         dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
                     }
                 } else {
@@ -856,7 +880,10 @@ public class LiveSubtitleEngine {
                     String ja = useTiny
                             ? tinyAsrRecognizer.transcribe16kPcm16(chunk.pcm)
                             : sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
-                    if (!useTiny) {
+                    if (useTiny) {
+                        float rtf = tinyAsrRecognizer.getAvgRtf();
+                        heavyLocalMode = rtf > 0.55f;
+                    } else {
                         float rtf = sherpaRecognizer.getAvgRtf();
                         boolean isFp32Now = SherpaLocalRecognizer.PRECISION_FP32.equals(sherpaRecognizer.getInitializedPrecision());
                         // Dynamically switch to wider chunk batching when RTF > 0.55 so heavy scenes stay silky smooth

@@ -303,6 +303,10 @@ interface NativeBrowserPluginInterface {
     tinyAsrProgress?: number;
     tinyAsrStatus?: string;
     tinyAsrSizeBytes?: number;
+    tinyAsrArch?: string;
+    tinyAsrThreads?: number;
+    tinyAsrLastInferMs?: number;
+    tinyAsrLastAvgRtf?: number;
     activeProvider?: string;
     activeThreads?: number;
     lastInferMs?: number;
@@ -401,6 +405,7 @@ interface NativeBrowserPluginInterface {
     offsetY?: number;
     radiusDp?: number;
     visible: boolean;
+    alpha?: number;
   }) => Promise<{
     ok?: boolean;
   } | null>;
@@ -1632,6 +1637,10 @@ export interface NativeSubtitleModelState {
   tinyAsrProgress: number;
   tinyAsrStatus: string;
   tinyAsrSizeBytes: number;
+  tinyAsrArch?: string;
+  tinyAsrThreads?: number;
+  tinyAsrLastInferMs?: number;
+  tinyAsrLastAvgRtf?: number;
   activeProvider?: string;
   activeThreads?: number;
   lastInferMs?: number;
@@ -1649,6 +1658,7 @@ export interface NativeDockRect {
   offsetY?: number;
   radiusDp?: number;
   visible: boolean;
+  alpha?: number;
 }
 
 export interface NativeFloatingPipResult {
@@ -1898,6 +1908,24 @@ export async function manageNativeSubtitleModel(
         typeof res.tinyAsrSizeBytes === 'number' && Number.isFinite(res.tinyAsrSizeBytes)
           ? Math.max(0, Math.round(res.tinyAsrSizeBytes))
           : 0,
+      ...(typeof res.tinyAsrArch === 'string' && res.tinyAsrArch
+        ? { tinyAsrArch: res.tinyAsrArch }
+        : {}),
+      ...(typeof res.tinyAsrThreads === 'number' &&
+      Number.isFinite(res.tinyAsrThreads) &&
+      res.tinyAsrThreads > 0
+        ? { tinyAsrThreads: Math.round(res.tinyAsrThreads) }
+        : {}),
+      ...(typeof res.tinyAsrLastInferMs === 'number' &&
+      Number.isFinite(res.tinyAsrLastInferMs) &&
+      res.tinyAsrLastInferMs > 0
+        ? { tinyAsrLastInferMs: Math.round(res.tinyAsrLastInferMs) }
+        : {}),
+      ...(typeof res.tinyAsrLastAvgRtf === 'number' &&
+      Number.isFinite(res.tinyAsrLastAvgRtf) &&
+      res.tinyAsrLastAvgRtf > 0
+        ? { tinyAsrLastAvgRtf: res.tinyAsrLastAvgRtf }
+        : {}),
       ...(typeof res.activeProvider === 'string' && res.activeProvider
         ? { activeProvider: res.activeProvider }
         : {}),

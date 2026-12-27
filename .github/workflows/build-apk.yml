@@ -114,6 +114,127 @@ jobs:
           fi
           ls -lh "$AAR_PATH"
 
+      - name: Restore cached TinyASR native libraries (libtinyasr_jni.so)
+        id: tinyasr-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/tinyasr-jni
+          key: tinyasr-jni-v1-39021c53-${{ hashFiles('android-assets/native/tinyasr-jni/**') }}
+
+      - name: Build TinyASR native JNI libraries (arm64-v8a & armeabi-v7a)
+        run: |
+          set -euo pipefail
+          ARM64_SO=".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so"
+          ARM32_SO=".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so"
+          if [ -f "$ARM64_SO" ] && [ -f "$ARM32_SO" ] \
+             && [ "$(stat -c%s "$ARM64_SO" 2>/dev/null || echo 0)" -gt 100000 ] \
+             && [ "$(stat -c%s "$ARM32_SO" 2>/dev/null || echo 0)" -gt 100000 ]; then
+            echo "Reusing cached TinyASR native JNI libraries:"
+            ls -lh "$ARM64_SO" "$ARM32_SO"
+            exit 0
+          fi
+
+          # 1. Ensure Rust stable (>= 1.85 for Rust 2024 edition) + Android cross-compile targets
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+          # 2. Locate preinstalled Android NDK or install NDK r26d
+          NDK_DIR=""
+          NDK_SDK_LATEST=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          for candidate in \
+            "${ANDROID_NDK_LATEST_HOME:-}" \
+            "${ANDROID_NDK_HOME:-}" \
+            "${ANDROID_NDK_ROOT:-}" \
+            "$NDK_SDK_LATEST"; do
+            if [ -n "$candidate" ] && [ -d "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+              NDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ]; then
+            echo "Installing Android NDK 26.3.11579264..."
+            sdkmanager "ndk;26.3.11579264"
+            NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK: $NDK_DIR"
+
+          # 3. Fetch pinned upstream Telegram TinyASR Rust engine (zero external crate deps)
+          TINYASR_COMMIT="39021c5372df3d311c9968583c60331e03ab097b"
+          TINYASR_SRC="/tmp/tinyasr-src"
+          rm -rf "$TINYASR_SRC"
+          mkdir -p "$TINYASR_SRC"
+          git -C "$TINYASR_SRC" init -q
+          git -C "$TINYASR_SRC" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$TINYASR_SRC" fetch --depth 1 origin "$TINYASR_COMMIT"
+          git -C "$TINYASR_SRC" checkout -q FETCH_HEAD
+
+          mkdir -p .cache/tinyasr-jni/arm64-v8a .cache/tinyasr-jni/armeabi-v7a
+
+          # 4. Build arm64-v8a (AArch64 NEON + runtime dotprod/i8mm dispatch)
+          echo "Building TinyASR staticlib + JNI bridge for arm64-v8a..."
+          (
+            cd "$TINYASR_SRC"
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
+            cargo build --release --features c-api --target aarch64-linux-android
+          )
+          "$TOOLCHAIN/aarch64-linux-android24-clang" \
+            -std=gnu11 -shared -fPIC -O3 -Wall -Wextra \
+            -I"$TINYASR_SRC/include" \
+            android-assets/native/tinyasr-jni/tinyasr_jni.c \
+            "$TINYASR_SRC/target/aarch64-linux-android/release/libtinyasr.a" \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/tinyasr-jni/exports.map \
+            -llog -lm -ldl -lc \
+            -o "$ARM64_SO"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+
+          # 5. Build armeabi-v7a (ARMv7 NEON inline kernels)
+          echo "Building TinyASR staticlib + JNI bridge for armeabi-v7a..."
+          (
+            cd "$TINYASR_SRC"
+            RUSTFLAGS="-C target-feature=+neon" \
+            CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar" \
+            cargo build --release --features c-api --target armv7-linux-androideabi
+          )
+          "$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            -std=gnu11 -shared -fPIC -O3 -mfpu=neon -Wall -Wextra \
+            -I"$TINYASR_SRC/include" \
+            android-assets/native/tinyasr-jni/tinyasr_jni.c \
+            "$TINYASR_SRC/target/armv7-linux-androideabi/release/libtinyasr.a" \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/tinyasr-jni/exports.map \
+            -llog -lm -ldl -lc \
+            -o "$ARM32_SO"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM32_SO"
+
+          # 6. Verify exported JNI entry points on both ABIs
+          for so in "$ARM64_SO" "$ARM32_SO"; do
+            echo "Verifying JNI exports in $so:"
+            "$TOOLCHAIN/llvm-nm" -D --defined-only "$so" | grep "Java_com_streamforge_cloudstream_TinyAsrLocalRecognizer_"
+            for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
+              if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$so" | grep -q "Java_com_streamforge_cloudstream_TinyAsrLocalRecognizer_${sym}"; then
+                echo "::error::Missing JNI symbol ${sym} in ${so}"
+                exit 1
+              fi
+            done
+          done
+          ls -lh "$ARM64_SO" "$ARM32_SO"
+          rm -rf "$TINYASR_SRC"
+
       - name: Generate and sync Android Gradle project
         env:
           CI: 'true'
@@ -128,6 +249,16 @@ jobs:
             mkdir -p android/app/libs
             cp -f ".cache/sherpa-onnx-1.12.0.aar" "android/app/libs/sherpa-onnx.aar"
             echo "Bundled sherpa-onnx.aar into android/app/libs/"
+          fi
+          if [ -f ".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a
+            cp -f ".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so"
+            echo "Bundled arm64-v8a libtinyasr_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
+          fi
+          if [ -f ".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+            cp -f ".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so" "android/app/src/main/jniLibs/armeabi-v7a/libtinyasr_jni.so"
+            echo "Bundled armeabi-v7a libtinyasr_jni.so into android/app/src/main/jniLibs/armeabi-v7a/"
           fi
           if [ -d "android-assets/res" ]; then
             cp -rf android-assets/res/* android/app/src/main/res/

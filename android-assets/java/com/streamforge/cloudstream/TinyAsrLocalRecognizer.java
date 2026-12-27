@@ -2,6 +2,9 @@ package com.streamforge.cloudstream;
 
 import android.content.Context;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
@@ -51,8 +54,8 @@ public final class TinyAsrLocalRecognizer {
     private static final long MIN_MODEL_RAW_BYTES = 20L * 1024L * 1024L;
     private static final long MIN_VAD_GZ_BYTES = 200L * 1024L;
     private static final long MIN_VAD_RAW_BYTES = 200L * 1024L;
-    private static final long ESTIMATED_MODEL_GZ_BYTES = 40_684_000L;
-    private static final long ESTIMATED_VAD_GZ_BYTES = 1_800_000L;
+    private static final long ESTIMATED_MODEL_GZ_BYTES = 38_764_152L;
+    private static final long ESTIMATED_VAD_GZ_BYTES = 1_936_861L;
 
     private static final String[] MODEL_URLS = new String[]{
             "https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/main/models/ja.tzf.gz",
@@ -71,15 +74,23 @@ public final class TinyAsrLocalRecognizer {
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
     private static volatile Boolean sLibraryAvailableCache = null;
 
+    private static volatile String sLastRuntimeArch = "";
+    private static volatile int sLastActiveThreads = 0;
+    private static volatile long sLastInferMs = 0L;
+    private static volatile float sLastAvgRtf = 0f;
+
     private final Object nativeLock = new Object();
     private long nativeHandle = 0L;
-    private String initializedDecodeMode = DECODE_ACCURATE;
     private volatile String activeDecodeMode = DECODE_ACCURATE;
+    private volatile String activeArch = "";
+    private volatile int activeThreads = 0;
+    private volatile float avgRtf = 0f;
     private volatile String lastInitError = "";
 
-    // Optional JNI bridge entry points implemented by libtinyasr_jni.so when compiled via Rust/NDK.
+    // Native JNI bridge entry points implemented by libtinyasr_jni.so (dkaraush/tinyasr Rust core).
     private static native long nativeCreate(String modelPath, String vadPath, String decodeMode);
     private static native String nativeTranscribePcm16(long handle, float[] pcm16k, String decodeMode);
+    private static native String nativeGetRuntimeInfo(long handle);
     private static native void nativeRelease(long handle);
 
     public static String normalizeDecodeMode(String raw) {
@@ -497,6 +508,22 @@ public final class TinyAsrLocalRecognizer {
         return conn.getContentLength();
     }
 
+    public static String getLastRuntimeArch() {
+        return sLastRuntimeArch != null ? sLastRuntimeArch : "";
+    }
+
+    public static int getLastActiveThreads() {
+        return sLastActiveThreads;
+    }
+
+    public static long getLastInferMsStatic() {
+        return sLastInferMs;
+    }
+
+    public static float getLastAvgRtfStatic() {
+        return sLastAvgRtf;
+    }
+
     public void setDecodeMode(String decodeMode) {
         String next = normalizeDecodeMode(decodeMode);
         synchronized (nativeLock) {
@@ -506,6 +533,18 @@ public final class TinyAsrLocalRecognizer {
 
     public String getDecodeMode() {
         return activeDecodeMode;
+    }
+
+    public String getActiveArch() {
+        return activeArch != null ? activeArch : "";
+    }
+
+    public int getActiveThreads() {
+        return activeThreads;
+    }
+
+    public float getAvgRtf() {
+        return avgRtf;
     }
 
     public String getLastInitError() {
@@ -522,11 +561,9 @@ public final class TinyAsrLocalRecognizer {
         String mode = normalizeDecodeMode(decodeMode);
         synchronized (nativeLock) {
             activeDecodeMode = mode;
-            if (nativeHandle != 0L && mode.equals(initializedDecodeMode)) {
-                return true;
-            }
+            // Decode mode (beam width 1/2/4) is applied per transcription call — no model reload needed!
             if (nativeHandle != 0L) {
-                release();
+                return true;
             }
             lastInitError = "";
             if (!isLibraryAvailable()) {
@@ -548,7 +585,7 @@ public final class TinyAsrLocalRecognizer {
                     return false;
                 }
                 nativeHandle = h;
-                initializedDecodeMode = mode;
+                parseAndStoreRuntimeInfo(h);
                 return true;
             } catch (Throwable t) {
                 lastInitError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
@@ -556,6 +593,95 @@ public final class TinyAsrLocalRecognizer {
                 return false;
             }
         }
+    }
+
+    private void parseAndStoreRuntimeInfo(long handle) {
+        try {
+            String raw = nativeGetRuntimeInfo(handle);
+            if (raw == null || raw.isEmpty()) return;
+            String[] parts = raw.split("\\|");
+            if (parts.length >= 1 && !parts[0].isEmpty()) {
+                activeArch = parts[0];
+                sLastRuntimeArch = parts[0];
+            }
+            if (parts.length >= 2) {
+                try {
+                    int t = Integer.parseInt(parts[1]);
+                    if (t > 0) {
+                        activeThreads = t;
+                        sLastActiveThreads = t;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+            // Older/custom native builds without nativeGetRuntimeInfo still work cleanly
+        }
+    }
+
+    private static boolean isCjkOrKana(char c) {
+        return (c >= '\u3040' && c <= '\u30FF')   // Hiragana & Katakana
+                || (c >= '\u4E00' && c <= '\u9FFF') // CJK Unified Ideographs
+                || (c >= '\u3400' && c <= '\u4DBF') // CJK Extension A
+                || (c >= '\uFF00' && c <= '\uFFEF') // Fullwidth forms
+                || (c >= '\u3000' && c <= '\u303F'); // CJK punctuation
+    }
+
+    static String parseTinyAsrPiecesJson(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        if (!trimmed.startsWith("[")) {
+            return trimmed;
+        }
+        try {
+            JSONArray pieces = new JSONArray(trimmed);
+            StringBuilder sb = new StringBuilder();
+            for (int p = 0; p < pieces.length(); p++) {
+                Object item = pieces.opt(p);
+                if (item instanceof JSONArray) {
+                    appendWordsArray((JSONArray) item, sb);
+                } else if (item instanceof JSONObject) {
+                    appendSingleWord((JSONObject) item, sb);
+                }
+            }
+            String joined = sb.toString().trim();
+            while (joined.endsWith("...") || joined.endsWith("…")) {
+                if (joined.endsWith("...")) {
+                    joined = joined.substring(0, joined.length() - 3).trim();
+                } else {
+                    joined = joined.substring(0, joined.length() - 1).trim();
+                }
+            }
+            return joined;
+        } catch (Exception ignored) {
+            return trimmed;
+        }
+    }
+
+    private static void appendWordsArray(JSONArray words, StringBuilder sb) {
+        for (int i = 0; i < words.length(); i++) {
+            JSONObject w = words.optJSONObject(i);
+            if (w != null) {
+                appendSingleWord(w, sb);
+            }
+        }
+    }
+
+    private static void appendSingleWord(JSONObject w, StringBuilder sb) {
+        String text = w.optString("text", "");
+        if (text == null || text.isEmpty()) return;
+        String clean = text.replace("\r", " ").replace("\n", " ").trim();
+        if (clean.isEmpty()) return;
+        boolean join = w.optBoolean("join", false);
+        if (sb.length() > 0 && !join) {
+            char prev = sb.charAt(sb.length() - 1);
+            char next = clean.charAt(0);
+            if (!isCjkOrKana(prev) && !isCjkOrKana(next)) {
+                sb.append(' ');
+            }
+        }
+        sb.append(clean);
     }
 
     public String transcribe16kPcm16(byte[] pcm16Le) {
@@ -571,9 +697,17 @@ public final class TinyAsrLocalRecognizer {
 
         synchronized (nativeLock) {
             if (nativeHandle == 0L) return "";
+            long t0 = System.nanoTime();
             try {
                 String raw = nativeTranscribePcm16(nativeHandle, samples, activeDecodeMode);
-                return SherpaLocalRecognizer.stripSubtitlePunctuation(raw);
+                long inferMs = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
+                float audioMs = Math.max(200f, (sampleCount * 1000f) / 16000f);
+                float rtf = inferMs / audioMs;
+                avgRtf = avgRtf <= 0f ? rtf : (avgRtf * 0.65f + rtf * 0.35f);
+                sLastInferMs = inferMs;
+                sLastAvgRtf = avgRtf;
+                String assembled = parseTinyAsrPiecesJson(raw);
+                return SherpaLocalRecognizer.stripSubtitlePunctuation(assembled);
             } catch (Throwable ignored) {
                 return "";
             }

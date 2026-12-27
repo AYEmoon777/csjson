@@ -91,6 +91,15 @@ import {
 } from '../lib/nativeBrowser';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
+  buildWebViewDecodeErrorMessage,
+  formatContainerDisplayLabel,
+  formatHumanFileSize,
+  isWebViewUnsupportedContainer,
+  probeLoopbackStreamContainer,
+  shouldProactivelySniffStreamContainer,
+  type StreamContainerType,
+} from '../lib/streamContainer';
+import {
   applyRubberBandRect,
   clamp01,
   clampPipRect,
@@ -383,6 +392,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     tinyAsrProgress: 0,
     tinyAsrStatus: '',
     tinyAsrSizeBytes: 0,
+    tinyAsrArch: '',
+    tinyAsrThreads: 0,
+    tinyAsrLastInferMs: 0,
+    tinyAsrLastAvgRtf: 0,
     activeProvider: '',
     activeThreads: 0,
     lastInferMs: 0,
@@ -552,6 +565,25 @@ export const PlaybackPreviewPlayer = forwardRef<
   } | null>(null);
 
   const displayStreamUrl = rawUrl || src;
+  const [forceNativeExoFallback, setForceNativeExoFallback] = useState(false);
+  const [detectedContainer, setDetectedContainer] = useState<StreamContainerType>('unknown');
+  const [detectedFileSizeBytes, setDetectedFileSizeBytes] = useState<number | null>(null);
+  const nativeAutoFallbackTriedRef = useRef<string>('');
+  const pendingAutoExoAfterPermRef = useRef(false);
+  const prevFallbackUrlRef = useRef<string>(displayStreamUrl);
+
+  // Reset container detection & native ExoPlayer fallback whenever switching to a different stream URL
+  if (prevFallbackUrlRef.current !== displayStreamUrl) {
+    prevFallbackUrlRef.current = displayStreamUrl;
+    nativeAutoFallbackTriedRef.current = '';
+    pendingAutoExoAfterPermRef.current = false;
+  }
+  useEffect(() => {
+    setForceNativeExoFallback(false);
+    setDetectedContainer('unknown');
+    setDetectedFileSizeBytes(null);
+  }, [displayStreamUrl]);
+
   const nativeHttpAvailable = Boolean(getNativeHttpClient());
   const useCapacitorLoader =
     nativeHttpAvailable &&
@@ -576,26 +608,37 @@ export const PlaybackPreviewPlayer = forwardRef<
   const nativeFloatingPipAvailable = isNativeFloatingPipAvailable();
   const nativeSeamlessDockAvailable =
     isNativeSeamlessDockAvailable() && /^https?:\/\//i.test(displayStreamUrl);
-  // In youtubeMode (borderless docked/mini/fullscreen with swipe transitions), keep playback inside
-  // the unified WebView <video> engine so an OS-level TYPE_APPLICATION_OVERLAY window can never sit
-  // above React's overlay controls, swallow taps, or get stuck at the bottom before layout settles.
-  // The system-wide "置顶悬浮" button still launches FloatingPipService in overlay mode seamlessly.
+  // In youtubeMode, default to the unified WebView <video> engine for standard MP4/HLS streams,
+  // and automatically promote WebView-unsupported streams (e.g. PikPak category=transcoded MPEG-TS/HEVC,
+  // MKV, FLV, AVI, or HEVC-in-MP4 decode errors) to Media3 ExoPlayer via forceNativeExoFallback!
   const useSingleNativeEngine =
-    !pendingMode && !youtubeMode && nativeSeamlessDockAvailable && nativeOverlayPerm === true;
+    !pendingMode &&
+    (!youtubeMode || forceNativeExoFallback) &&
+    nativeSeamlessDockAvailable &&
+    nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
+
+  // When native ExoPlayer is docked on top of WebView, soften its alpha to 0.42 while controls/panels
+  // are visible so React's controls shine crisply through (and hide while loading/errored).
+  const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
+  dockVisualStateRef.current = {
+    visible: !errorMsg && !isPhoneOverlayActive && !pendingMode && status === 'ready',
+    alpha: controlsVisible || showSubtitlePanel ? 0.42 : 1,
+  };
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
 
   const computeDockRect = useCallback((): NativeDockRect => {
     const el = videoWrapRef.current;
+    const visState = dockVisualStateRef.current;
     if (!el || typeof window === 'undefined') {
-      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false };
+      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false, alpha: 0 };
     }
     const r = el.getBoundingClientRect();
     const fullH = Math.max(0, r.height);
     if (r.width <= 4 || fullH <= 4) {
-      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false };
+      return { x: 0, y: 0, width: 0, height: 0, fullHeight: 0, offsetY: 0, radiusDp: 0, visible: false, alpha: 0 };
     }
     const stickyTop = isFloating ? 0 : 0;
     const visTop = Math.max(stickyTop, r.top);
@@ -614,6 +657,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         offsetY: 0,
         radiusDp: 0,
         visible: false,
+        alpha: 0,
       };
     }
     return {
@@ -624,7 +668,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       fullHeight: Math.round(fullH),
       offsetY: Math.round(r.top - visTop),
       radiusDp: 0,
-      visible: true,
+      visible: visState.visible,
+      alpha: visState.visible ? visState.alpha : 0,
     };
   }, [isFloating]);
 
@@ -634,14 +679,21 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
         return;
       }
-      pendingNativeRectRef.current = rect;
+      const visState = dockVisualStateRef.current;
+      const mergedRect: NativeDockRect = {
+        ...rect,
+        visible: rect.visible && visState.visible,
+        alpha: rect.visible && visState.visible ? (rect.alpha ?? visState.alpha) : 0,
+      };
+      pendingNativeRectRef.current = mergedRect;
       if (nativeRectRafRef.current !== null) return;
       nativeRectRafRef.current = window.requestAnimationFrame(() => {
         nativeRectRafRef.current = null;
         const r = pendingNativeRectRef.current;
         pendingNativeRectRef.current = null;
         if (!r || !nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
-        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${r.visible ? 1 : 0}`;
+        const alphaKey = Math.round((r.alpha ?? 1) * 100);
+        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${r.visible ? 1 : 0},${alphaKey}`;
         if (key === lastSentDockKeyRef.current) return;
         lastSentDockKeyRef.current = key;
         updateNativeFloatingPipBounds(r);
@@ -656,7 +708,8 @@ export const PlaybackPreviewPlayer = forwardRef<
         return;
       }
       const rect = computeDockRect();
-      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.visible ? 1 : 0}`;
+      const alphaKey = Math.round((rect.alpha ?? 1) * 100);
+      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.visible ? 1 : 0},${alphaKey}`;
       if (!force && key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
       updateNativeFloatingPipBounds(rect);
@@ -1672,7 +1725,14 @@ export const PlaybackPreviewPlayer = forwardRef<
     const checkPerm = async () => {
       const st = await getNativeOverlayStatus();
       if (!cancelled) {
-        setNativeOverlayPerm(Boolean(st.canDrawOverlays));
+        const granted = Boolean(st.canDrawOverlays);
+        setNativeOverlayPerm(granted);
+        if (granted && pendingAutoExoAfterPermRef.current) {
+          pendingAutoExoAfterPermRef.current = false;
+          setOverlayHint(null);
+          setErrorMsg(null);
+          setForceNativeExoFallback(true);
+        }
       }
     };
     void checkPerm();
@@ -1989,23 +2049,44 @@ export const PlaybackPreviewPlayer = forwardRef<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, useProxy]);
 
-  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize (skipped in youtubeMode to avoid ResizeObserver feedback loops)
+  // Keep docked native ExoPlayer alpha & visibility synced immediately when controls/error/loading state changes
   useEffect(() => {
-    if (!useSingleNativeEngine || isPhoneOverlayActive || youtubeMode) return;
+    if (!useSingleNativeEngine || isPhoneOverlayActive) return;
+    pushDockedBoundsNow(true);
+  }, [
+    useSingleNativeEngine,
+    isPhoneOverlayActive,
+    controlsVisible,
+    showSubtitlePanel,
+    status,
+    errorMsg,
+    isFullscreen,
+    pushDockedBoundsNow,
+  ]);
+
+  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize (skip ResizeObserver in youtubeMode to avoid feedback loops)
+  useEffect(() => {
+    if (!useSingleNativeEngine || isPhoneOverlayActive) return;
     scheduleDockedBoundsSync();
     const onScrollOrResize = () => scheduleDockedBoundsSync();
-    window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
     window.addEventListener('resize', onScrollOrResize, { passive: true });
+    window.addEventListener('orientationchange', onScrollOrResize, { passive: true });
+    if (!youtubeMode) {
+      window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
+    }
     const ro =
-      typeof ResizeObserver !== 'undefined' && videoWrapRef.current
+      !youtubeMode && typeof ResizeObserver !== 'undefined' && videoWrapRef.current
         ? new ResizeObserver(() => scheduleDockedBoundsSync())
         : null;
     if (ro && videoWrapRef.current) {
       ro.observe(videoWrapRef.current);
     }
     return () => {
-      window.removeEventListener('scroll', onScrollOrResize, { capture: true } as EventListenerOptions);
+      if (!youtubeMode) {
+        window.removeEventListener('scroll', onScrollOrResize, { capture: true } as EventListenerOptions);
+      }
       window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('orientationchange', onScrollOrResize);
       ro?.disconnect();
       if (boundsRafRef.current !== null) {
         window.cancelAnimationFrame(boundsRafRef.current);
@@ -2068,17 +2149,21 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
     };
 
-    const formatNativeVideoError = (errCode?: number): string => {
-      if (errCode === 2) {
-        return '视频网络加载失败（代理通道或直链连接中断），请重试或切换线路';
+    const formatNativeVideoError = (errCode?: number, container: StreamContainerType = 'unknown'): string =>
+      buildWebViewDecodeErrorMessage(errCode, container, nativeFloatingPipAvailable);
+
+    const canAutoPromoteToExoNow = async (): Promise<boolean> => {
+      const attemptKey = `${displayStreamUrl}::${retryNonce}`;
+      if (!nativeSeamlessDockAvailable || nativeAutoFallbackTriedRef.current === attemptKey) {
+        return false;
       }
-      if (errCode === 3) {
-        return '视频解码失败（可能为不支持的编码格式，如 HEVC/AC3），请尝试外置播放器';
-      }
-      if (errCode === 4) {
-        return '内置播放器无法打开该视频流（链接可能已过期、需 Referer/Cookie 或编码不受支持），请重试或直开播放页';
-      }
-      return '内置播放器无法直接解码该视频地址（可能需要 Referer 或硬件解码），请使用下方直开/外置播放器';
+      if (nativeOverlayPerm === true) return true;
+      if (nativeOverlayPerm === false) return false;
+      const st = await getNativeOverlayStatus().catch(() => null);
+      if (cancelled) return false;
+      const granted = Boolean(st?.canDrawOverlays);
+      setNativeOverlayPerm(granted);
+      return granted;
     };
 
     const attachProgressiveSource = (targetUrl: string, allowAnonymousCors: boolean) => {
@@ -2096,8 +2181,36 @@ export const PlaybackPreviewPlayer = forwardRef<
       };
       const onErr = () => {
         if (cancelled) return;
-        setStatus('error');
-        setErrorMsg(formatNativeVideoError(video.error?.code));
+        const errCode = video.error?.code;
+        const attemptKey = `${displayStreamUrl}::${retryNonce}`;
+
+        const finishFailure = async () => {
+          let sniffed: StreamContainerType = 'unknown';
+          if (localMp4ProxyUrlRef.current && (errCode === 3 || errCode === 4)) {
+            const probe = await probeLoopbackStreamContainer(localMp4ProxyUrlRef.current, 2200);
+            if (cancelled) return;
+            if (probe) {
+              sniffed = probe.container;
+              if (probe.container !== 'unknown') {
+                setDetectedContainer(probe.container);
+              }
+              if (probe.totalSizeBytes) {
+                setDetectedFileSizeBytes(probe.totalSizeBytes);
+              }
+            }
+          }
+          if (cancelled) return;
+          if ((errCode === 3 || errCode === 4) && (await canAutoPromoteToExoNow())) {
+            nativeAutoFallbackTriedRef.current = attemptKey;
+            setErrorMsg(null);
+            setStatus('loading');
+            setForceNativeExoFallback(true);
+            return;
+          }
+          setStatus('error');
+          setErrorMsg(formatNativeVideoError(errCode, sniffed));
+        };
+        void finishFailure();
       };
       video.addEventListener('canplay', onCanPlay);
       video.addEventListener('error', onErr);
@@ -2105,6 +2218,40 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.removeEventListener('canplay', onCanPlay);
         video.removeEventListener('error', onErr);
       };
+    };
+
+    const attachProgressiveWithProbe = async (resolvedUrl: string, cors: boolean) => {
+      if (cancelled) return;
+      if (resolvedUrl.startsWith('http://127.0.0.1:')) {
+        localMp4ProxyUrlRef.current = resolvedUrl;
+      }
+      if (
+        resolvedUrl.startsWith('http://127.0.0.1:') &&
+        shouldProactivelySniffStreamContainer(displayStreamUrl)
+      ) {
+        const probe = await probeLoopbackStreamContainer(resolvedUrl, 3200);
+        if (cancelled) return;
+        if (probe) {
+          if (probe.container !== 'unknown') {
+            setDetectedContainer(probe.container);
+          }
+          if (probe.totalSizeBytes) {
+            setDetectedFileSizeBytes(probe.totalSizeBytes);
+          }
+          if (isWebViewUnsupportedContainer(probe.container)) {
+            const attemptKey = `${displayStreamUrl}::${retryNonce}`;
+            if (await canAutoPromoteToExoNow()) {
+              nativeAutoFallbackTriedRef.current = attemptKey;
+              setForceNativeExoFallback(true);
+              return;
+            }
+            setStatus('error');
+            setErrorMsg(formatNativeVideoError(4, probe.container));
+            return;
+          }
+        }
+      }
+      attachProgressiveSource(resolvedUrl, cors);
     };
 
     const shouldUseNativeLoopback = (candidateUrl: string): boolean =>
@@ -2258,13 +2405,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             hls = null;
             setStatus('loading');
             setErrorMsg(null);
-            void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) => {
-              if (cancelled) return;
-              if (resolvedUrl.startsWith('http://127.0.0.1:')) {
-                localMp4ProxyUrlRef.current = resolvedUrl;
-              }
-              attachProgressiveSource(resolvedUrl, cors);
-            });
+            void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) =>
+              attachProgressiveWithProbe(resolvedUrl, cors)
+            );
             return;
           }
           if (httpCode || reasonText) {
@@ -2300,13 +2443,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.removeEventListener('error', onErr);
       };
     } else {
-      void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) => {
-        if (cancelled) return;
-        if (resolvedUrl.startsWith('http://127.0.0.1:')) {
-          localMp4ProxyUrlRef.current = resolvedUrl;
-        }
-        attachProgressiveSource(resolvedUrl, cors);
-      });
+      void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) =>
+        attachProgressiveWithProbe(resolvedUrl, cors)
+      );
     }
 
     return () => {
@@ -3243,6 +3382,10 @@ export const PlaybackPreviewPlayer = forwardRef<
         tinyAsrProgress: info.tinyAsrProgress,
         tinyAsrStatus: info.tinyAsrStatus,
         tinyAsrSizeBytes: info.tinyAsrSizeBytes,
+        tinyAsrArch: info.tinyAsrArch || '',
+        tinyAsrThreads: info.tinyAsrThreads || 0,
+        tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
+        tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
         activeProvider: info.activeProvider || '',
         activeThreads: info.activeThreads || 0,
         lastInferMs: info.lastInferMs || 0,
@@ -3699,6 +3842,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       tinyAsrProgress: info.tinyAsrProgress,
       tinyAsrStatus: info.tinyAsrStatus,
       tinyAsrSizeBytes: info.tinyAsrSizeBytes,
+      tinyAsrArch: info.tinyAsrArch || '',
+      tinyAsrThreads: info.tinyAsrThreads || 0,
+      tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
+      tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
       activeProvider: info.activeProvider || '',
       activeThreads: info.activeThreads || 0,
       lastInferMs: info.lastInferMs || 0,
@@ -4191,6 +4338,61 @@ export const PlaybackPreviewPlayer = forwardRef<
         flipPrevRectRef.current = cardRef.current.getBoundingClientRect();
       }
       setIsFloating(true);
+    }
+  }
+
+  async function handleLaunchNativeExoFallback() {
+    if (!nativeFloatingPipAvailable || !displayStreamUrl) return;
+    setOverlayHint(null);
+    const liveStatus = await getNativeOverlayStatus().catch(() => null);
+    if (liveStatus?.canDrawOverlays && nativeSeamlessDockAvailable) {
+      pendingAutoExoAfterPermRef.current = false;
+      setNativeOverlayPerm(true);
+      setErrorMsg(null);
+      setStatus('loading');
+      setForceNativeExoFallback(true);
+      return;
+    }
+    // Permission not yet granted: ask Android overlay permission and auto-start ExoPlayer on return
+    pendingAutoExoAfterPermRef.current = true;
+    const preferredW = loadPreferredPipWidth();
+    const widthDp = Math.max(180, Math.min(340, Math.round(preferredW ?? 250)));
+    const isDirectStream =
+      streamType !== 'hls' ||
+      (/\/download(?:\/|\?)|\/file\/|[?&]fid=/i.test(displayStreamUrl) &&
+        !/(?:\.m3u8|\/hls\d*\/|\/v\/eyj|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i.test(
+          displayStreamUrl
+        ));
+    const res = await startNativeFloatingPip({
+      url: displayStreamUrl,
+      streamType: isDirectStream ? 'mp4' : streamType,
+      title: title || '内置硬解播放',
+      referer: requestHeaders?.referer,
+      origin: requestHeaders?.origin,
+      pageUrl: pageUrl || embedUrl,
+      userAgent: requestHeaders?.userAgent,
+      cookie: requestHeaders?.cookie,
+      muted: isMuted,
+      startPositionMs: Math.max(0, lastPlayedPosMsRef.current),
+      widthDp,
+      mode: 'overlay',
+      allowDockMode: false,
+      dockRect: computeDockRect(),
+      useProxy,
+    });
+    if (res.needsPermission) {
+      setOverlayHint('开启「显示在其他应用上层」权限并返回后，将自动使用内置 ExoPlayer 硬解播放');
+      return;
+    }
+    if (res.started) {
+      pendingAutoExoAfterPermRef.current = false;
+      setErrorMsg(null);
+      isPhoneOverlayActiveRef.current = true;
+      setIsPhoneOverlayActive(true);
+      setStatus('ready');
+    } else if (res.error) {
+      pendingAutoExoAfterPermRef.current = false;
+      setOverlayHint(res.error);
     }
   }
 
@@ -5246,7 +5448,27 @@ export const PlaybackPreviewPlayer = forwardRef<
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-2 min-w-0 flex-1">
               <div className="flex items-start justify-between gap-2">
-                <div className="font-medium leading-snug">{errorMsg}</div>
+                <div className="space-y-1 min-w-0">
+                  <div className="font-medium leading-snug">{errorMsg}</div>
+                  {(detectedContainer !== 'unknown' || detectedFileSizeBytes) && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                      {detectedContainer !== 'unknown' && (
+                        <span className="inline-flex items-center gap-1 rounded border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-cyan-200">
+                          <Cpu className="h-3 w-3 shrink-0" />
+                          <span>
+                            {formatContainerDisplayLabel(detectedContainer)}
+                            {detectedContainer === 'mpegts' ? ' · 常见 HEVC/H.265' : ''}
+                          </span>
+                        </span>
+                      )}
+                      {detectedFileSizeBytes && (
+                        <span className="inline-flex items-center rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-slate-300">
+                          {formatHumanFileSize(detectedFileSizeBytes)}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={onClose}
@@ -5288,7 +5510,18 @@ export const PlaybackPreviewPlayer = forwardRef<
                     )}
                 </div>
               )}
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {nativeFloatingPipAvailable && !useSingleNativeEngine && /^https?:\/\//i.test(displayStreamUrl) && (
+                  <button
+                    type="button"
+                    data-testid="preview-native-exo-fallback-btn"
+                    onClick={() => void handleLaunchNativeExoFallback()}
+                    className="inline-flex items-center gap-1 rounded-md bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 px-2.5 py-1.5 text-[11px] font-medium text-white shadow-sm transition-all"
+                  >
+                    <Cpu className="h-3 w-3 shrink-0" />
+                    <span>内置 ExoPlayer 硬解播放</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -5296,7 +5529,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     setStatus('loading');
                     setRetryNonce((n) => n + 1);
                   }}
-                  className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-100"
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1.5 text-[11px] font-medium text-slate-100"
                 >
                   <RotateCw className="h-3 w-3" />
                   {lastPlayedPosMsRef.current > 5000
@@ -5307,7 +5540,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   <button
                     type="button"
                     onClick={onReSniff}
-                    className="inline-flex items-center gap-1 rounded bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                    className="inline-flex items-center gap-1 rounded-md bg-indigo-600 hover:bg-indigo-700 px-2.5 py-1.5 text-[11px] font-medium text-white"
                   >
                     <RotateCw className="h-3 w-3" />
                     重新抓流
@@ -5317,7 +5550,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   <button
                     type="button"
                     onClick={onOpenEmbed}
-                    className="inline-flex items-center gap-1 rounded bg-blue-600 hover:bg-blue-700 px-2.5 py-1 text-[11px] font-medium text-white"
+                    className="inline-flex items-center gap-1 rounded-md bg-blue-600 hover:bg-blue-700 px-2.5 py-1.5 text-[11px] font-medium text-white"
                   >
                     <ExternalLink className="h-3 w-3" />
                     用内置浏览器直开播放页
@@ -5326,7 +5559,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 <button
                   type="button"
                   onClick={() => void handleCopyStreamInfo()}
-                  className="inline-flex items-center gap-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-200"
+                  className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 px-2.5 py-1.5 text-[11px] font-medium text-slate-200"
                 >
                   {copiedInfo ? (
                     <Check className="h-3 w-3 text-emerald-400" />
@@ -5872,6 +6105,20 @@ export const PlaybackPreviewPlayer = forwardRef<
                       >
                         <ChevronDown className="h-5 w-5" />
                       </button>
+                    )}
+                    {forceNativeExoFallback && useSingleNativeEngine && !isFloating && (
+                      <span
+                        data-testid="exo-hw-fallback-badge"
+                        className="ml-1 inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-950/65 px-2 py-0.5 text-[10px] font-medium text-emerald-200 drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)]"
+                      >
+                        <Cpu className="h-2.5 w-2.5 shrink-0" />
+                        <span>
+                          硬解
+                          {detectedContainer !== 'unknown'
+                            ? ` · ${formatContainerDisplayLabel(detectedContainer)}`
+                            : ''}
+                        </span>
+                      </span>
                     )}
                   </div>
 
@@ -6566,6 +6813,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             useSingleNativeEngine || isPhoneOverlayActive || isNativeSubtitleTranscribeAvailable();
           const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
           const hasCloudBackend = Boolean(savedCloudBase);
+          const anyNativeLocalReady =
+            subtitleModelState.downloaded ||
+            (subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded);
           const plan = resolveAutoSubtitlePlan({
             isNative: isNativeSubtitle,
             androidSdk: nativeAndroidSdk,
@@ -6573,11 +6823,8 @@ export const PlaybackPreviewPlayer = forwardRef<
             enginePref: subtitleEnginePref,
             cloudProvider: subtitleCloudProvider,
             hasCloudEndpoint: hasCloudBackend,
-            modelDownloaded: subtitleModelState.downloaded,
+            modelDownloaded: anyNativeLocalReady,
           });
-          const anyNativeLocalReady =
-            subtitleModelState.downloaded ||
-            (subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded);
           const showModelDownloadPrompt =
             isNativeSubtitle &&
             !anyNativeLocalReady &&
@@ -7251,7 +7498,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                       </div>
                     </div>
 
-                    {/* Model 2: Telegram TinyASR (INT4 only runtime pack + real decode mode choice) */}
+                    {/* Model 2: Telegram TinyASR (INT4 runtime pack + live beam-width decode mode) */}
                     <div
                       onClick={() => setSubtitleLocalModel('tinyasr')}
                       className={`rounded-md border p-2 transition-colors cursor-pointer space-y-1.5 ${
@@ -7273,16 +7520,19 @@ export const PlaybackPreviewPlayer = forwardRef<
                             TinyASR 开源
                           </span>
                         </div>
-                        <span className="text-[8.5px] text-violet-300/90 bg-violet-500/10 border border-violet-400/20 rounded px-1 py-0.5 shrink-0">
-                          INT4 · 39MB
+                        <span className="inline-flex items-center gap-0.5 text-[8.5px] text-violet-300/90 bg-violet-500/10 border border-violet-400/20 rounded px-1 py-0.5 shrink-0">
+                          <span>INT4 · 39MB</span>
+                          {subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded && (
+                            <Check className="h-2.5 w-2.5 text-emerald-400" />
+                          )}
                         </span>
                       </div>
 
                       <div className="grid grid-cols-3 gap-1">
                         {([
-                          { id: 'fast' as const, label: '极速' },
-                          { id: 'balanced' as const, label: '均衡' },
-                          { id: 'accurate' as const, label: '高精度' },
+                          { id: 'fast' as const, label: '极速', sub: '贪心' },
+                          { id: 'balanced' as const, label: '均衡', sub: 'B2' },
+                          { id: 'accurate' as const, label: '高精度', sub: 'B4' },
                         ]).map((opt) => {
                           const active = tinyAsrDecodeMode === opt.id;
                           return (
@@ -7294,13 +7544,18 @@ export const PlaybackPreviewPlayer = forwardRef<
                                 setSubtitleLocalModel('tinyasr');
                                 setTinyAsrDecodeMode(opt.id);
                               }}
-                              className={`rounded px-1 py-1 text-center border text-[9px] font-medium transition-colors ${
+                              className={`rounded px-1 py-1 text-center border transition-colors ${
                                 active
                                   ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
                                   : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
                               }`}
                             >
-                              {opt.label}
+                              <div className="text-[9.5px] font-medium leading-tight">
+                                {opt.label}
+                              </div>
+                              <div className="text-[8px] text-slate-400 leading-tight">
+                                {opt.sub}
+                              </div>
                             </button>
                           );
                         })}
@@ -7308,14 +7563,23 @@ export const PlaybackPreviewPlayer = forwardRef<
 
                       <div className="text-[8.5px] leading-snug text-slate-400">
                         {subtitleModelState.tinyAsrAvailable
-                          ? 'INT4 轻量推理权重（39MB）· 适合极低内存，复杂视频字幕推荐 SenseVoice'
-                          : '当前 APK 暂未编入 TinyASR 原生推理库 · 选中时会自动回退到 SenseVoice 正常工作'}
+                          ? '已内置 Rust 原生推理库（约 45MB 内存），切换极速/均衡/高精度即时生效'
+                          : '旧版 APK 未内置原生推理库，更新新版 APK 后可用（当前自动回退 SenseVoice）'}
                       </div>
 
                       <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
                         <span className="text-slate-400 truncate">
                           {subtitleModelState.tinyAsrDownloaded
-                            ? `已缓存 · ${tinyMb}MB`
+                            ? `${subtitleModelState.tinyAsrAvailable ? '已就绪' : '已缓存'} · ${tinyMb}MB${
+                                subtitleModelState.tinyAsrArch &&
+                                subtitleModelState.tinyAsrThreads > 0
+                                  ? ` · ${subtitleModelState.tinyAsrArch}×${subtitleModelState.tinyAsrThreads}`
+                                  : ''
+                              }${
+                                subtitleModelState.tinyAsrLastInferMs > 0
+                                  ? ` · ${subtitleModelState.tinyAsrLastInferMs}ms`
+                                  : ''
+                              }`
                             : '未下载'}
                         </span>
                         {subtitleModelState.tinyAsrDownloaded ? (
@@ -7342,6 +7606,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
+                                setSubtitleLocalModel('tinyasr');
                                 void handleSubtitleModelAction('download', 'tinyasr');
                               }}
                               className="inline-flex items-center gap-0.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 px-1.5 py-0.5 text-violet-200 transition-colors shrink-0"

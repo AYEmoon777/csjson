@@ -73,6 +73,8 @@ public final class LocalMediaProxy {
         final boolean useProxy;
         final String fileName;
         final String defaultContentType;
+        volatile String detectedMime = "";
+        volatile String detectedContainer = "";
 
         ProxyEntry(
                 String id,
@@ -350,7 +352,6 @@ public final class LocalMediaProxy {
             reason = sanitizeHeaderValue(reason);
 
             String rawContentType = sanitizeHeaderValue(conn.getHeaderField("Content-Type"));
-            String contentType = resolveEffectiveContentType(rawContentType, entry.defaultContentType);
             String contentRange = sanitizeHeaderValue(conn.getHeaderField("Content-Range"));
             String acceptRanges = sanitizeHeaderValue(conn.getHeaderField("Accept-Ranges"));
             String contentLength = sanitizeHeaderValue(conn.getHeaderField("Content-Length"));
@@ -359,9 +360,50 @@ public final class LocalMediaProxy {
                 if (cl >= 0) contentLength = String.valueOf(cl);
             }
 
+            byte[] sniffPeek = null;
+            int sniffPeekLen = 0;
+            boolean isStartOfStream = rangeHeader == null
+                    || rangeHeader.toLowerCase(Locale.ROOT).startsWith("bytes=0-");
+            boolean upstreamIsGeneric = isGenericBinaryMime(rawContentType);
+            if (!"HEAD".equals(method) && statusCode >= 200 && statusCode < 300) {
+                upstreamIn = conn.getInputStream();
+                if (upstreamIn != null && isStartOfStream && (entry.detectedContainer.isEmpty() || upstreamIsGeneric)) {
+                    byte[] peekBuf = new byte[512];
+                    int totalRead = 0;
+                    while (totalRead < peekBuf.length) {
+                        int r = upstreamIn.read(peekBuf, totalRead, peekBuf.length - totalRead);
+                        if (r <= 0) break;
+                        totalRead += r;
+                        if (totalRead >= 192) break;
+                    }
+                    if (totalRead > 0) {
+                        sniffPeek = peekBuf;
+                        sniffPeekLen = totalRead;
+                        String[] detected = sniffMediaContainer(peekBuf, totalRead);
+                        if (detected != null) {
+                            entry.detectedContainer = detected[0];
+                            entry.detectedMime = detected[1];
+                        }
+                    }
+                }
+            } else if (!"HEAD".equals(method) && statusCode >= 400) {
+                upstreamIn = conn.getErrorStream();
+            }
+
+            String detectedContainer = entry.detectedContainer;
+            if (detectedContainer.isEmpty()) {
+                detectedContainer = inferContainerFromMime(rawContentType);
+            }
+            String contentType = !entry.detectedMime.isEmpty()
+                    ? entry.detectedMime
+                    : resolveEffectiveContentType(rawContentType, entry.defaultContentType);
+
             StringBuilder resp = new StringBuilder(512);
             resp.append("HTTP/1.1 ").append(statusCode).append(' ').append(reason).append("\r\n");
             resp.append("Content-Type: ").append(contentType).append("\r\n");
+            if (!detectedContainer.isEmpty()) {
+                resp.append("X-SF-Detected-Container: ").append(detectedContainer).append("\r\n");
+            }
             if (!contentLength.isEmpty()) {
                 resp.append("Content-Length: ").append(contentLength).append("\r\n");
             }
@@ -372,18 +414,20 @@ public final class LocalMediaProxy {
             resp.append("Access-Control-Allow-Origin: *\r\n");
             resp.append("Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n");
             resp.append("Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n");
-            resp.append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Type\r\n");
+            resp.append("Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Type, X-SF-Detected-Container\r\n");
             resp.append("Cache-Control: no-store\r\n");
             resp.append("Connection: close\r\n\r\n");
 
             out.write(resp.toString().getBytes(StandardCharsets.ISO_8859_1));
+            if (sniffPeek != null && sniffPeekLen > 0) {
+                out.write(sniffPeek, 0, sniffPeekLen);
+            }
             out.flush();
 
             if ("HEAD".equals(method)) {
                 return;
             }
 
-            upstreamIn = statusCode >= 400 ? conn.getErrorStream() : conn.getInputStream();
             if (upstreamIn != null) {
                 byte[] buf = new byte[STREAM_BUFFER_SIZE];
                 int n;
@@ -439,7 +483,7 @@ public final class LocalMediaProxy {
                 + "Access-Control-Allow-Origin: *\r\n"
                 + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
                 + "Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n"
-                + "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Type\r\n"
+                + "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Type, X-SF-Detected-Container\r\n"
                 + "Access-Control-Max-Age: 600\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
@@ -460,12 +504,91 @@ public final class LocalMediaProxy {
         } catch (IOException ignored) {}
     }
 
-    private static String resolveEffectiveContentType(String upstreamType, String fallbackVideoMime) {
-        if (upstreamType == null || upstreamType.isEmpty()) {
-            return fallbackVideoMime;
-        }
+    private static boolean isGenericBinaryMime(String upstreamType) {
+        if (upstreamType == null || upstreamType.isEmpty()) return true;
         String low = upstreamType.toLowerCase(Locale.ROOT);
-        if (low.startsWith("application/octet-stream") || low.startsWith("binary/octet-stream")) {
+        return low.startsWith("application/octet-stream")
+                || low.startsWith("binary/octet-stream")
+                || low.startsWith("application/binary");
+    }
+
+    /**
+     * Sniffs true media container magic bytes from the start of a stream (offset 0).
+     * Returns { containerTag, mimeType } or null if unrecognized.
+     */
+    private static String[] sniffMediaContainer(byte[] buf, int len) {
+        if (buf == null || len < 4) return null;
+        // MPEG-TS: 188-byte packets starting with sync byte 0x47
+        if (len >= 189 && (buf[0] & 0xFF) == 0x47 && (buf[188] & 0xFF) == 0x47) {
+            return new String[]{"mpegts", "video/mp2t"};
+        }
+        // M2TS / Blu-ray BDAV: 192-byte packets (4-byte timestamp + 0x47 sync byte)
+        if (len >= 197 && (buf[4] & 0xFF) == 0x47 && (buf[196] & 0xFF) == 0x47) {
+            return new String[]{"mpegts", "video/mp2t"};
+        }
+        // ISO BMFF / MP4 / MOV
+        if (len >= 8) {
+            byte b4 = buf[4], b5 = buf[5], b6 = buf[6], b7 = buf[7];
+            if ((b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p')
+                    || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v')
+                    || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'f')
+                    || (b4 == 's' && b5 == 't' && b6 == 'y' && b7 == 'p')
+                    || (b4 == 'f' && b5 == 'r' && b6 == 'e' && b7 == 'e')
+                    || (b4 == 'w' && b5 == 'i' && b6 == 'd' && b7 == 'e')) {
+                return new String[]{"mp4", "video/mp4"};
+            }
+        }
+        // EBML (Matroska / WebM)
+        if ((buf[0] & 0xFF) == 0x1A && (buf[1] & 0xFF) == 0x45
+                && (buf[2] & 0xFF) == 0xDF && (buf[3] & 0xFF) == 0xA3) {
+            int scan = Math.min(len, 128);
+            String ascii = new String(buf, 0, scan, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+            if (ascii.contains("webm")) {
+                return new String[]{"webm", "video/webm"};
+            }
+            return new String[]{"mkv", "video/x-matroska"};
+        }
+        // FLV
+        if (buf[0] == 'F' && buf[1] == 'L' && buf[2] == 'V' && (buf[3] & 0xFF) == 0x01) {
+            return new String[]{"flv", "video/x-flv"};
+        }
+        // AVI
+        if (len >= 12
+                && buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F'
+                && buf[8] == 'A' && buf[9] == 'V' && buf[10] == 'I' && buf[11] == ' ') {
+            return new String[]{"avi", "video/x-msvideo"};
+        }
+        // HLS manifest
+        int off = 0;
+        if (len >= 3 && (buf[0] & 0xFF) == 0xEF && (buf[1] & 0xFF) == 0xBB && (buf[2] & 0xFF) == 0xBF) {
+            off = 3;
+        }
+        while (off < len && (buf[off] == ' ' || buf[off] == '\t' || buf[off] == '\r' || buf[off] == '\n')) {
+            off++;
+        }
+        if (len - off >= 7
+                && buf[off] == '#' && buf[off + 1] == 'E' && buf[off + 2] == 'X' && buf[off + 3] == 'T'
+                && buf[off + 4] == 'M' && buf[off + 5] == '3' && buf[off + 6] == 'U') {
+            return new String[]{"hls", "application/vnd.apple.mpegurl"};
+        }
+        return null;
+    }
+
+    private static String inferContainerFromMime(String mime) {
+        if (mime == null || mime.isEmpty()) return "";
+        String low = mime.toLowerCase(Locale.ROOT);
+        if (low.contains("mp2t")) return "mpegts";
+        if (low.contains("matroska")) return "mkv";
+        if (low.contains("webm")) return "webm";
+        if (low.contains("x-flv")) return "flv";
+        if (low.contains("msvideo") || low.contains("avi")) return "avi";
+        if (low.contains("mpegurl")) return "hls";
+        if (low.contains("mp4") || low.contains("quicktime") || low.contains("m4v")) return "mp4";
+        return "";
+    }
+
+    private static String resolveEffectiveContentType(String upstreamType, String fallbackVideoMime) {
+        if (isGenericBinaryMime(upstreamType)) {
             return fallbackVideoMime;
         }
         return upstreamType;

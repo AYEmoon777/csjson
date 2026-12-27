@@ -81,6 +81,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
 
 import java.io.BufferedInputStream;
@@ -540,12 +541,26 @@ public class FloatingPipService extends Service {
             final int radiusDp,
             final boolean visible
     ) {
+        return updateDockedBoundsStatic(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
+    }
+
+    public static boolean updateDockedBoundsStatic(
+            final int x,
+            final int y,
+            final int width,
+            final int height,
+            final int fullHeight,
+            final int offsetY,
+            final int radiusDp,
+            final boolean visible,
+            final float alpha
+    ) {
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return false;
         inst.mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible);
+                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha);
             }
         });
         return true;
@@ -861,6 +876,7 @@ public class FloatingPipService extends Service {
     private int dockOffsetY = 0;
     private int dockRadiusDp = 0;
     private boolean dockVisible = true;
+    private float dockAlpha = 1f;
 
     // Saved screen-top overlay position/size so re-detaching returns seamlessly
     private boolean hasSavedOverlayRect = false;
@@ -878,6 +894,7 @@ public class FloatingPipService extends Service {
     private final AtomicInteger proxyIdGen = new AtomicInteger(1);
     private final ConcurrentHashMap<String, String> proxyIdToUrl = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> proxyUrlToId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> proxyDetectedMimeByUrl = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Integer> winningHeaderModeByHost = new ConcurrentHashMap<>();
     private final Set<String> webviewRelayHosts = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     private volatile WebViewStreamRelay streamRelay = null;
@@ -1156,12 +1173,13 @@ public class FloatingPipService extends Service {
             proxyHitCount.set(0);
             proxyIdToUrl.clear();
             proxyUrlToId.clear();
+            proxyDetectedMimeByUrl.clear();
 
             isDockedMode = startDocked && allowDockMode;
             sMode = isDockedMode ? MODE_DOCKED : MODE_OVERLAY;
             applyVisualChromeForCurrentMode(isDockedMode);
             if (isDockedMode) {
-                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible, dockAlpha);
             }
             startExoPlayback();
         }
@@ -1499,6 +1517,13 @@ public class FloatingPipService extends Service {
             int x, int y, int width, int height,
             int fullHeight, int offsetY, int radiusDp, boolean visible
     ) {
+        applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, dockAlpha);
+    }
+
+    private void applyDockedBounds(
+            int x, int y, int width, int height,
+            int fullHeight, int offsetY, int radiusDp, boolean visible, float alpha
+    ) {
         dockX = x;
         dockY = y;
         dockW = width;
@@ -1507,11 +1532,13 @@ public class FloatingPipService extends Service {
         dockOffsetY = offsetY;
         dockRadiusDp = Math.max(0, radiusDp);
         dockVisible = visible;
+        float clampedAlpha = Float.isNaN(alpha) ? 1f : Math.max(0f, Math.min(1f, alpha));
+        dockAlpha = clampedAlpha;
 
         if (!isDockedMode || !allowDockMode || rootView == null || wmParams == null) return;
         if (morphAnimator != null && morphAnimator.isRunning()) return;
 
-        boolean showNow = visible && isAppVisible && width > 4 && height > 4;
+        boolean showNow = visible && isAppVisible && width > 4 && height > 4 && clampedAlpha > 0.01f;
         if (!showNow) {
             rootView.setAlpha(0f);
             wmParams.x = 0;
@@ -1522,7 +1549,9 @@ public class FloatingPipService extends Service {
             return;
         }
 
-        rootView.setAlpha(1f);
+        if (Math.abs(rootView.getAlpha() - clampedAlpha) > 0.01f) {
+            rootView.setAlpha(clampedAlpha);
+        }
         rootView.setVisibility(View.VISIBLE);
         rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp)));
         if (textureView != null) {
@@ -1787,6 +1816,7 @@ public class FloatingPipService extends Service {
         proxyPort = 0;
         proxyIdToUrl.clear();
         proxyUrlToId.clear();
+        proxyDetectedMimeByUrl.clear();
         clearProxyResponseCache();
     }
 
@@ -2318,13 +2348,16 @@ public class FloatingPipService extends Service {
 
             if (headOnly) {
                 long len = getContentLengthCompat(conn);
-                String headCt = lowerName.endsWith(".m3u8")
-                        ? "application/vnd.apple.mpegurl"
-                        : lowerName.endsWith(".ts")
-                                ? "video/mp2t"
-                                : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
-                                        ? "video/mp4"
-                                        : (contentType.isEmpty() ? "application/octet-stream" : contentType);
+                String cachedHeadCt = proxyDetectedMimeByUrl.get(initialUrl);
+                String headCt = (cachedHeadCt != null && !cachedHeadCt.isEmpty())
+                        ? cachedHeadCt
+                        : lowerName.endsWith(".m3u8")
+                                ? "application/vnd.apple.mpegurl"
+                                : lowerName.endsWith(".ts")
+                                        ? "video/mp2t"
+                                        : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
+                                                ? "video/mp4"
+                                                : (contentType.isEmpty() ? "application/octet-stream" : contentType);
                 StringBuilder hdr = new StringBuilder();
                 hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
                 hdr.append("Content-Type: ").append(headCt).append("\r\n");
@@ -2339,16 +2372,30 @@ public class FloatingPipService extends Service {
                 return;
             }
 
+            boolean isProgressiveFile = lowerName.endsWith(".mp4")
+                    || lowerName.endsWith(".mkv")
+                    || lowerName.endsWith(".webm")
+                    || lowerName.endsWith(".media");
+            boolean isStartOfRange = effectiveRange == null
+                    || effectiveRange.trim().isEmpty()
+                    || effectiveRange.trim().toLowerCase(Locale.US).startsWith("bytes=0-");
             boolean isProgressiveRange = (effectiveRange != null && !effectiveRange.trim().isEmpty())
-                    && (lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm"));
-            int streamBufSize = (lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm"))
-                    ? 65536
-                    : 16384;
+                    && isProgressiveFile;
+            int streamBufSize = isProgressiveFile ? 65536 : 16384;
             BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), streamBufSize);
             byte[] peek = new byte[16384];
-            // On progressive MP4 Range seeks (e.g. 7.44GB PikPak moov/keyframe seeks), emit headers after the
-            // very first TCP packet instead of blocking until 16KB fills up -> cuts seek latency dramatically!
-            int peekLen = isProgressiveRange ? in.read(peek) : readUpTo(in, peek);
+            // On progressive Range seeks (e.g. 7GB+ PikPak MP4/MPEG-TS keyframe seeks), emit headers after the
+            // very first TCP packet instead of blocking until 16KB fills up (still ensure >= 256B at offset 0 for container sniff).
+            int peekLen;
+            if (isProgressiveRange) {
+                peekLen = in.read(peek);
+                if (isStartOfRange && peekLen > 0 && peekLen < 256) {
+                    int extra = in.read(peek, peekLen, Math.min(256 - peekLen, peek.length - peekLen));
+                    if (extra > 0) peekLen += extra;
+                }
+            } else {
+                peekLen = readUpTo(in, peek);
+            }
 
             if (peekLen <= 0) {
                 lastProxyError = "上游返回空内容";
@@ -2402,9 +2449,19 @@ public class FloatingPipService extends Service {
                 writeSimpleError(out, 502, "Non-media text segment");
                 return;
             }
-            String resolvedCt = lowerName.endsWith(".bin")
-                    ? "application/octet-stream"
-                    : resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl, lowerName);
+            String cachedMime = proxyDetectedMimeByUrl.get(initialUrl);
+            String resolvedCt;
+            if (lowerName.endsWith(".bin")) {
+                resolvedCt = "application/octet-stream";
+            } else if (!isStartOfRange && cachedMime != null && !cachedMime.isEmpty()) {
+                resolvedCt = cachedMime;
+            } else {
+                resolvedCt = resolveMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl, lowerName);
+                if (isStartOfRange && resolvedCt != null && !resolvedCt.isEmpty()
+                        && !"application/octet-stream".equals(resolvedCt)) {
+                    proxyDetectedMimeByUrl.put(initialUrl, resolvedCt);
+                }
+            }
             long upstreamLen = getContentLengthCompat(conn);
             long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
             String contentRange = conn.getHeaderField("Content-Range");
@@ -2903,19 +2960,49 @@ public class FloatingPipService extends Service {
             byte[] bytes, int offset, int len, String lowerCt, String url, String lowerFileName
     ) {
         int avail = len - offset;
-        if (avail >= 1 && (bytes[offset] & 0xFF) == 0x47) return "video/mp2t";
+        // Require 2-packet 0x47 sync (0 & 188) for generic progressive streams so mid-file seeks never false-positive
+        if (avail >= 189 && (bytes[offset] & 0xFF) == 0x47 && (bytes[offset + 188] & 0xFF) == 0x47) {
+            return "video/mp2t";
+        }
+        if (avail >= 197 && (bytes[offset + 4] & 0xFF) == 0x47 && (bytes[offset + 196] & 0xFF) == 0x47) {
+            return "video/mp2t";
+        }
+        if (avail >= 1 && avail < 189 && (bytes[offset] & 0xFF) == 0x47
+                && ((lowerFileName != null && lowerFileName.endsWith(".ts")) || lowerCt.contains("mp2t"))) {
+            return "video/mp2t";
+        }
         if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't'
                 && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return "video/mp4";
         if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o'
+                && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'v') return "video/mp4";
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o'
                 && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'f') return "video/mp4";
+        if (avail >= 8 && bytes[offset + 4] == 's' && bytes[offset + 5] == 't'
+                && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return "video/mp4";
         if (avail >= 4 && (bytes[offset] & 0xFF) == 0x1A && (bytes[offset + 1] & 0xFF) == 0x45
-                && (bytes[offset + 2] & 0xFF) == 0xDF && (bytes[offset + 3] & 0xFF) == 0xA3) return "video/webm";
+                && (bytes[offset + 2] & 0xFF) == 0xDF && (bytes[offset + 3] & 0xFF) == 0xA3) {
+            int scan = Math.min(avail, 128);
+            String ebmlHeader = new String(bytes, offset, scan, StandardCharsets.ISO_8859_1).toLowerCase(Locale.US);
+            return ebmlHeader.contains("webm") ? "video/webm" : "video/x-matroska";
+        }
+        if (avail >= 4 && bytes[offset] == 'F' && bytes[offset + 1] == 'L'
+                && bytes[offset + 2] == 'V' && (bytes[offset + 3] & 0xFF) == 0x01) {
+            return "video/x-flv";
+        }
+        if (avail >= 12 && bytes[offset] == 'R' && bytes[offset + 1] == 'I'
+                && bytes[offset + 2] == 'F' && bytes[offset + 3] == 'F'
+                && bytes[offset + 8] == 'A' && bytes[offset + 9] == 'V'
+                && bytes[offset + 10] == 'I' && bytes[offset + 11] == ' ') {
+            return "video/x-msvideo";
+        }
         if (lowerCt.startsWith("video/") || lowerCt.startsWith("audio/")) {
             return lowerCt.split(";")[0].trim();
         }
         // Always serve .ts segments as video/mp2t rather than generic application/octet-stream
         if (lowerFileName != null && lowerFileName.endsWith(".ts")) return "video/mp2t";
         if (lowerFileName != null && (lowerFileName.endsWith(".mp4") || lowerFileName.endsWith(".m4s"))) return "video/mp4";
+        if (lowerFileName != null && lowerFileName.endsWith(".mkv")) return "video/x-matroska";
+        if (lowerFileName != null && lowerFileName.endsWith(".webm")) return "video/webm";
         if (url != null && url.toLowerCase(Locale.US).contains(".mp4")) return "video/mp4";
         return "application/octet-stream";
     }
@@ -4018,7 +4105,17 @@ public class FloatingPipService extends Service {
         safeUpdateLayout();
     }
 
-    // --- Media3 ExoPlayer (handles HLS, disguised MIME, AES-128, MP4, WebM, zero AudioFocus!) ---
+    // --- Media3 ExoPlayer (handles HLS, disguised MIME, AES-128, MP4, MPEG-TS/HEVC, MKV, WebM, zero AudioFocus!) ---
+
+    private static DefaultExtractorsFactory buildProgressiveExtractorsFactory() {
+        return new DefaultExtractorsFactory()
+                .setConstantBitrateSeekingEnabled(true)
+                .setTsExtractorFlags(
+                        DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
+                                | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                )
+                .setTsExtractorTimestampSearchBytes(600 * 188 * 4);
+    }
 
     private void startExoPlayback() {
         if (textureView == null || currentUrl.isEmpty()) return;
@@ -4041,7 +4138,22 @@ public class FloatingPipService extends Service {
                     || lowUrl.contains("?fid=")
                     || lowUrl.contains("&fid=");
             boolean isHls = urlLooksHls || ("hls".equals(currentStreamType) && !urlLooksDirectDownload);
-            String initFile = isHls ? "playlist.m3u8" : "video.mp4";
+            String initFile;
+            if (isHls) {
+                initFile = "playlist.m3u8";
+            } else if (lowUrl.contains(".mkv")) {
+                initFile = "video.mkv";
+            } else if (lowUrl.contains(".webm")) {
+                initFile = "video.webm";
+            } else if (lowUrl.matches(".*\\.ts(?:[?#].*|$)")) {
+                initFile = "video.ts";
+            } else if (lowUrl.contains(".mp4") || lowUrl.contains(".m4v") || lowUrl.contains(".mov")) {
+                initFile = "video.mp4";
+            } else {
+                // Neutral extension for extensionless download endpoints (e.g. PikPak category=transcoded MPEG-TS/HEVC)
+                // so Media3 trusts the sniffed Content-Type (video/mp2t / video/mp4 / video/x-matroska) and magic bytes!
+                initFile = "stream.media";
+            }
             String playUrl = (proxyActive && proxyPort > 0)
                     ? registerProxyUrl(currentUrl, initFile)
                     : currentUrl;
@@ -4292,7 +4404,7 @@ public class FloatingPipService extends Service {
                         .createMediaSource(item);
             } else {
                 MediaItem item = MediaItem.fromUri(playUrl);
-                mediaSource = new DefaultMediaSourceFactory(httpFactory)
+                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory())
                         .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .createMediaSource(item);
             }
@@ -4636,7 +4748,7 @@ public class FloatingPipService extends Service {
                         .createMediaSource(item);
             } else {
                 MediaItem item = MediaItem.fromUri(lastPlayUrl);
-                mediaSource = new DefaultMediaSourceFactory(httpFactory)
+                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory())
                         .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .createMediaSource(item);
             }

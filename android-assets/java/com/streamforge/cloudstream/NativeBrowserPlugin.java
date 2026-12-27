@@ -3947,13 +3947,17 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("int8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8));
         ret.put("fp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32));
         ret.put("downloadingPrecision", SherpaLocalRecognizer.getDownloadingPrecision());
-        // Telegram TinyASR INT4 fields
+        // Telegram TinyASR INT4 fields & runtime telemetry
         ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
         ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
         ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
         ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
         ret.put("tinyAsrStatus", TinyAsrLocalRecognizer.getDownloadStatus());
         ret.put("tinyAsrSizeBytes", TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx));
+        ret.put("tinyAsrArch", TinyAsrLocalRecognizer.getLastRuntimeArch());
+        ret.put("tinyAsrThreads", TinyAsrLocalRecognizer.getLastActiveThreads());
+        ret.put("tinyAsrLastInferMs", TinyAsrLocalRecognizer.getLastInferMsStatic());
+        ret.put("tinyAsrLastAvgRtf", (double) TinyAsrLocalRecognizer.getLastAvgRtfStatic());
         // SenseVoice runtime performance telemetry
         ret.put("activeProvider", SherpaLocalRecognizer.getLastActiveProvider());
         ret.put("activeThreads", SherpaLocalRecognizer.getLastActiveThreads());
@@ -4155,12 +4159,15 @@ public class NativeBrowserPlugin extends Plugin {
         final double cssOffY = call.getDouble("offsetY", 0.0);
         final int radiusDp = Math.max(0, call.getInt("radiusDp", 0));
         final boolean visible = call.getBoolean("visible", true);
+        final float alpha = call.hasOption("alpha")
+                ? (float) Math.max(0.0, Math.min(1.0, call.getDouble("alpha", 1.0)))
+                : 1.0f;
 
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
                 int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
-                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible);
+                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, alpha);
             }
         });
         JSObject ret = new JSObject();
