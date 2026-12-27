@@ -1723,8 +1723,25 @@ export default function App() {
         const effectivePosterUrl = item.posterUrl || recoveredPosterUrl;
 
         const browserStreams = brRes?.capturedStreams || [];
+        const isBrowserMetaAd = (s: (typeof browserStreams)[number]): boolean =>
+          Boolean(
+            s.adSuspect ||
+              s.probeStatus === 'tiny_ad_clip' ||
+              (typeof s.contentLengthBytes === 'number' &&
+                s.contentLengthBytes > 0 &&
+                s.contentLengthBytes < 5 * 1024 * 1024) ||
+              (typeof s.durationSec === 'number' && s.durationSec > 0 && s.durationSec < 60)
+          );
+        const nonAdBrowserStreams = browserStreams.filter((s) => !isBrowserMetaAd(s));
+        const candidateBrowserStreams = (
+          nonAdBrowserStreams.length > 0 ? nonAdBrowserStreams : browserStreams
+        ).slice().sort((a, b) => {
+          const rank = (s: (typeof browserStreams)[number]) =>
+            s.probeStatus === 'verified_real' ? 0 : s.probeStatus === 'short_clip' ? 2 : 1;
+          return rank(a) - rank(b);
+        });
         const bestFromBrowser = pickBestStream(
-          browserStreams.map((s) => ({
+          candidateBrowserStreams.map((s) => ({
             streamUrl: s.url,
             streamType: s.streamType,
             referer: s.referer,

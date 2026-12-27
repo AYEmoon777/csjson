@@ -19,6 +19,10 @@ export interface CapturedBrowserStream {
   referer?: string;
   origin?: string;
   streamType: 'hls' | 'mp4' | 'dash';
+  probeStatus?: 'verified_real' | 'tiny_ad_clip' | 'short_clip' | 'unknown' | 'pending';
+  adSuspect?: boolean;
+  contentLengthBytes?: number;
+  durationSec?: number;
 }
 
 export interface NativePageHtmlResult {

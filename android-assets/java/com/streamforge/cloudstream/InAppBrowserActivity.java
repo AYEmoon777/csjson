@@ -80,7 +80,7 @@ public class InAppBrowserActivity extends Activity {
     public static final String RESULT_USER_AGENT = "result_user_agent";
     public static final String RESULT_STREAMS_JSON = "result_streams_json";
 
-    private static final int MAX_CAPTURED_STREAMS = 25;
+    private static final int MAX_CAPTURED_STREAMS = 60;
     private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
             "(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|/hls\\d*/|/m3u8/|/get_video|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt|[?&](?:mime|type|format)=?(?:m3u8|mp4|video|hls))(?:[/?#&=]|$)",
             Pattern.CASE_INSENSITIVE
@@ -130,6 +130,7 @@ public class InAppBrowserActivity extends Activity {
     private String initialUrl = "https://example.com";
     private volatile String currentPageUrlCached = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
+    private final java.util.Set<String> filteredAdUrls = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
     private long pageStartedAtMs = 0L;
     private long challengeClearedAtMs = 0L;
     private float touchDownX = 0f;
@@ -713,6 +714,12 @@ public class InAppBrowserActivity extends Activity {
                     boolean readyForTapLearn = challengeCleared
                             ? (now - challengeClearedAtMs) > 400L
                             : (!sawChallengeOnCurrentPage && pageStartedAtMs > 0L && (now - pageStartedAtMs) > 300L);
+                    if (autoCloseStreamScheduled && autoCloseIsFallbackMode && autoCloseStreamRunnable != null
+                            && (now - touchDownAtMs) <= 500L && dx <= dp(20) && dy <= dp(20)) {
+                        // User is still actively clicking past overlays; extend fallback exit so real video wins
+                        challengeHandler.removeCallbacks(autoCloseStreamRunnable);
+                        challengeHandler.postDelayed(autoCloseStreamRunnable, 5000L);
+                    }
                     if (readyForTapLearn
                             && !hasFullMediaStreamCaptured()
                             && w > 60 && h > 60
@@ -1379,7 +1386,7 @@ public class InAppBrowserActivity extends Activity {
                 + "  if(!u||typeof u!=='string')return;"
                 + "  u=u.trim();if(!/^https?:\\/\\//i.test(u))return;"
                 + "  if(k!=='extm3u'&&skip.test(u))return;"
-                + "  var key=u+'|'+(k||'');"
+                + "  var key=u+'|'+(k||'')+'|'+(adFlag?'ad':'ok');"
                 + "  if(window.__sfSeenUrls[key])return;"
                 + "  window.__sfSeenUrls[key]=1;"
                 + "  try{window.sfStreamBridge.onCandidate(u,t||'',k||'',baseHref||location.href,Boolean(adFlag),Number(dur||0)||0);}catch(e){}"
@@ -1456,13 +1463,17 @@ public class InAppBrowserActivity extends Activity {
                 + "  try{var vs=w.document.querySelectorAll('video,video source,source');for(var i=0;i<vs.length&&i<30;i++){"
                 + "    var el=vs[i],vEl=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
                 + "    var dur=(vEl&&isFinite(Number(vEl.duration))&&Number(vEl.duration)>0)?Number(vEl.duration):0;"
-                + "    var adFlg=Boolean(vEl&&dur>0&&dur<60)||Boolean(el.closest&&el.closest('a[target=\"_blank\"]'));"
+                + "    var inRealPlayer=Boolean(vEl&&(vEl.hasAttribute('controls')||(vEl.closest&&vEl.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
+                + "    var adFlg=Boolean(dur>0&&dur<60)||Boolean(!inRealPlayer&&el.closest&&el.closest('a[target=\"_blank\"]'));"
                 + "    var cSrc=vEl&&vEl.currentSrc||'';if(cSrc&&!/^blob:/i.test(cSrc))emit(cSrc,'','',baseHref,adFlg,dur);"
                 + "    ['src','data-src','data-file','data-video','data-hls'].forEach(function(a){var av=el.getAttribute&&el.getAttribute(a);if(av&&!/^blob:/i.test(av)){try{emit(new URL(av,baseHref).href,'','',baseHref,adFlg,dur);}catch(e){}}});"
                 + "  }}catch(e){}"
                 + "  try{if(w.dp&&w.dp.video&&w.dp.video.src&&!/^blob:/i.test(w.dp.video.src))emit(w.dp.video.src,'','',baseHref,false,0);}catch(e){}"
                 + "  try{if(w.art&&w.art.url&&!/^blob:/i.test(w.art.url))emit(w.art.url,'','',baseHref,false,0);}catch(e){}"
-                + "  try{if(w.performance&&w.performance.getEntriesByType){var rs=w.performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<150;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))emit(rs[ri].name,'','',baseHref,false,0);}}}catch(e){}"
+                + "  try{if(typeof w.jwplayer==='function'){var jp=w.jwplayer();if(jp&&typeof jp.getPlaylist==='function')scanObj(jp.getPlaylist(),0,baseHref);}}catch(e){}"
+                + "  try{if(w.videojs&&typeof w.videojs.getPlayers==='function'){var vps=w.videojs.getPlayers();Object.keys(vps||{}).forEach(function(k){var p=vps[k];if(p&&typeof p.currentSrc==='function'){var u=p.currentSrc();if(u&&!/^blob:/i.test(u))emit(u,'','',baseHref,false,0);}});}}catch(e){}"
+                + "  try{if(w.player_aaaa&&typeof w.player_aaaa.url==='string'&&w.player_aaaa.url){var pu=w.player_aaaa.url,pe=Number(w.player_aaaa.encrypt||0);if(pe===1)pu=decodeURIComponent(pu);else if(pe===2)pu=decodeURIComponent(atob(pu));pu=pu.replace(/\\\\\\//g,'/').trim();if(/^https?:\\/\\//i.test(pu)&&pat.test(pu))emit(pu,'','',baseHref,false,0);}}catch(e){}"
+                + "  try{if(w.performance&&w.performance.getEntriesByType){var rs=w.performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<180;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))emit(rs[ri].name,'','',baseHref,false,0);}}}catch(e){}"
                 + "};"
                 + "scanWin(window,location.href);"
                 + "if(!window.__sfInAppScanTimer){"
@@ -1540,11 +1551,14 @@ public class InAppBrowserActivity extends Activity {
                     : "";
             if (!streamHost.isEmpty() && !pageHost.isEmpty() && !streamHost.equals(pageHost) && !pageOrigin.isEmpty()) {
                 String refHost = "";
+                String refPath = "";
                 if (!referer.isEmpty()) {
                     Uri ru = Uri.parse(referer);
                     refHost = ru.getHost() != null ? ru.getHost().toLowerCase(Locale.ROOT) : "";
+                    refPath = ru.getPath() != null ? ru.getPath().toLowerCase(Locale.ROOT) : "";
                 }
-                if (referer.isEmpty() || refHost.equals(streamHost)) {
+                boolean hasEmbedPath = refPath.contains("/e/") || refPath.contains("/embed") || refPath.contains("/play") || refPath.contains("/v/");
+                if (referer.isEmpty() || (refHost.equals(streamHost) && !hasEmbedPath)) {
                     referer = pageOrigin + "/";
                 }
                 String originHost = "";
@@ -1560,47 +1574,68 @@ public class InAppBrowserActivity extends Activity {
             // keep original headers if URI parsing fails
         }
 
+        if (preFlaggedAd) {
+            // Never consume real-stream slots for DOM-pre-flagged dynamic ads
+            boolean isNewAd = filteredAdUrls.add(url);
+            if (isNewAd) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (autoCloseFinished || isFinishing()) return;
+                        filteredAdCount = filteredAdUrls.size();
+                        refreshStreamStatusUi();
+                    }
+                });
+            }
+            return;
+        }
+
         final String detectedType = (streamTypeHint != null && !streamTypeHint.isEmpty())
                 ? streamTypeHint
                 : detectStreamType(url);
         final JSONObject capturedItem;
         final int count;
         synchronized (capturedStreams) {
-            if (capturedStreams.containsKey(url) || capturedStreams.size() >= MAX_CAPTURED_STREAMS) {
-                return;
-            }
-            try {
-                capturedItem = new JSONObject();
-                capturedItem.put("url", url);
-                if (!referer.isEmpty()) capturedItem.put("referer", referer);
-                if (!origin.isEmpty()) capturedItem.put("origin", origin);
-                capturedItem.put("streamType", detectedType);
-                if (preFlaggedAd) {
-                    capturedItem.put("adSuspect", true);
-                    capturedItem.put("probeStatus", "tiny_ad_clip");
-                } else {
+            JSONObject existing = capturedStreams.get(url);
+            if (existing != null) {
+                boolean wasHeuristicAd = existing.optBoolean("adSuspect", false)
+                        && existing.optLong("contentLengthBytes", 0L) <= 0L
+                        && existing.optDouble("durationSec", 0.0) <= 0.0;
+                if (!wasHeuristicAd && !(bypassSkipPattern && !NativeBrowserPlugin.isStreamVerifiedReal(existing))) {
+                    return;
+                }
+                try {
+                    existing.remove("adSuspect");
+                    existing.put("probeStatus", "pending");
+                    if (bypassSkipPattern) existing.put("streamType", "hls");
+                    if (!referer.isEmpty()) existing.put("referer", referer);
+                    if (!origin.isEmpty()) existing.put("origin", origin);
+                    capturedItem = existing;
+                } catch (Exception ignored) {
+                    return;
+                }
+            } else {
+                if (!NativeBrowserPlugin.ensureRoomForStreamCandidate(capturedStreams, MAX_CAPTURED_STREAMS)) {
+                    return;
+                }
+                try {
+                    capturedItem = new JSONObject();
+                    capturedItem.put("url", url);
+                    if (!referer.isEmpty()) capturedItem.put("referer", referer);
+                    if (!origin.isEmpty()) capturedItem.put("origin", origin);
+                    capturedItem.put("streamType", detectedType);
                     capturedItem.put("probeStatus", "pending");
+                    if (domDurationSec > 0.0) {
+                        capturedItem.put("durationSec", Math.round(domDurationSec * 10.0) / 10.0);
+                    }
+                    capturedStreams.put(url, capturedItem);
+                } catch (Exception ignored) {
+                    return;
                 }
-                if (domDurationSec > 0.0) {
-                    capturedItem.put("durationSec", Math.round(domDurationSec * 10.0) / 10.0);
-                }
-                capturedStreams.put(url, capturedItem);
-            } catch (Exception ignored) {
-                return;
             }
+            filteredAdUrls.remove(url);
+            filteredAdCount = filteredAdUrls.size();
             count = capturedStreams.size();
-        }
-
-        if (preFlaggedAd) {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    if (autoCloseFinished || isFinishing()) return;
-                    filteredAdCount += 1;
-                    refreshStreamStatusUi();
-                }
-            });
-            return;
         }
 
         final String probeReferer = referer;
@@ -1648,7 +1683,8 @@ public class InAppBrowserActivity extends Activity {
                     public void run() {
                         if (autoCloseFinished || isFinishing()) return;
                         if (isTinyAd) {
-                            filteredAdCount += 1;
+                            filteredAdUrls.add(url);
+                            filteredAdCount = filteredAdUrls.size();
                         }
                         refreshStreamStatusUi();
                         maybeScheduleAutoCloseOnStream();
@@ -1702,6 +1738,7 @@ public class InAppBrowserActivity extends Activity {
                 }
             }
         }
+        adCount = Math.max(adCount, filteredAdUrls.size());
         if (streamBadgeView != null) {
             if (realCount > 0) {
                 streamBadgeView.setText("正片" + realCount + (adCount > 0 ? "·滤广" + adCount : ""));
@@ -1725,7 +1762,7 @@ public class InAppBrowserActivity extends Activity {
                 verifyDoneBtn.setText("已捕流 " + unknownCount + " · 返回播放");
                 verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#0F766E"), Color.TRANSPARENT, 8));
             } else if (adCount > 0 && pendingCount == 0) {
-                verifyDoneBtn.setText("已过滤广告 " + adCount + " · 请点正片");
+                verifyDoneBtn.setText("已滤广告 " + adCount + " · 请点正片");
                 verifyDoneBtn.setBackground(roundedBg(Color.parseColor("#475569"), Color.TRANSPARENT, 8));
             } else if (pendingCount > 0) {
                 verifyDoneBtn.setText("正在校验视频大小...");
@@ -1811,7 +1848,9 @@ public class InAppBrowserActivity extends Activity {
         autoCloseIsFallbackMode = !hasVerifiedReal;
         long delayMs = hasVerifiedReal
                 ? 750L
-                : (hasNonAdHlsOrDashUnknown() ? 1400L : (filteredAdCount > 0 ? 4500L : 2200L));
+                : (hasNonAdHlsOrDashUnknown()
+                    ? (filteredAdUrls.size() > 0 ? 2200L : 1400L)
+                    : (filteredAdUrls.size() > 0 ? 6800L : 2600L));
         if (verifyDoneBtn != null) {
             verifyDoneBtn.setText(hasVerifiedReal
                     ? "已验证正片 · 即将返回播放..."

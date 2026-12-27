@@ -3678,21 +3678,66 @@ export function ExtractorWorkbench({
   ): ExtractedSiteProfile {
     const rawStreams = capture.capturedStreams || [];
     if (rawStreams.length === 0) return site;
+    const isMetaAd = (s: (typeof rawStreams)[number]): boolean => {
+      if (s.adSuspect || s.probeStatus === 'tiny_ad_clip') return true;
+      if (typeof s.contentLengthBytes === 'number' && s.contentLengthBytes > 0 && s.contentLengthBytes < 5 * 1024 * 1024) {
+        return true;
+      }
+      if (typeof s.durationSec === 'number' && s.durationSec > 0 && s.durationSec < 60) {
+        return true;
+      }
+      return isLikelyAdOrPreviewStreamUrl(s.url);
+    };
+    const isMetaReal = (s: (typeof rawStreams)[number]): boolean => {
+      if (isMetaAd(s)) return false;
+      if (s.probeStatus === 'verified_real') return true;
+      if (typeof s.contentLengthBytes === 'number' && s.contentLengthBytes >= 25 * 1024 * 1024) return true;
+      if (typeof s.durationSec === 'number' && s.durationSec >= 180) return true;
+      return false;
+    };
     const byUrl = new Map<string, (typeof rawStreams)[number]>();
     for (const s of rawStreams) {
-      if (s?.url && /^https?:\/\//i.test(s.url) && !byUrl.has(s.url)) {
+      if (!s?.url || !/^https?:\/\//i.test(s.url)) continue;
+      const prev = byUrl.get(s.url);
+      if (!prev || (!isMetaReal(prev) && isMetaReal(s)) || (isMetaAd(prev) && !isMetaAd(s))) {
         byUrl.set(s.url, s);
       }
     }
-    const orderedUrls = rankAndFilterExtractedStreams(Array.from(byUrl.keys()), capture.url);
-    const hasNonAd = orderedUrls.some((u) => !isLikelyAdOrPreviewStreamUrl(u));
-    const routes = orderedUrls
-      .filter((u) => !hasNonAd || !isLikelyAdOrPreviewStreamUrl(u))
+    const allEntries = Array.from(byUrl.values());
+    const hasNonAd = allEntries.some((s) => !isMetaAd(s));
+    const urlOrder = new Map<string, number>();
+    rankAndFilterExtractedStreams(allEntries.map((s) => s.url), capture.url).forEach((u, i) =>
+      urlOrder.set(u, i)
+    );
+    const routes = allEntries
+      .filter((s) => !hasNonAd || !isMetaAd(s))
+      .sort((a, b) => {
+        const tier = (s: (typeof rawStreams)[number]) => {
+          if (isMetaReal(s)) return 0;
+          if (isMetaAd(s)) return 3;
+          if (s.probeStatus === 'short_clip') return 2;
+          return 1;
+        };
+        const td = tier(a) - tier(b);
+        if (td !== 0) return td;
+        const sb = (b.contentLengthBytes || 0) - (a.contentLengthBytes || 0);
+        if (Math.abs(sb) > 512 * 1024) return sb;
+        const dd = (b.durationSec || 0) - (a.durationSec || 0);
+        if (Math.abs(dd) > 20) return dd;
+        return (urlOrder.get(a.url) ?? 999) - (urlOrder.get(b.url) ?? 999);
+      })
       .slice(0, 8)
-      .map((u, idx) => {
-        const s = byUrl.get(u)!;
-        const adSuspect = isLikelyAdOrPreviewStreamUrl(u);
+      .map((s, idx) => {
+        const adSuspect = isMetaAd(s);
+        const verifiedReal = isMetaReal(s);
+        const shortClip = !adSuspect && s.probeStatus === 'short_clip';
         const headers = resolveBestBrowserStreamHeaders(s, capture.url, capture.userAgent);
+        const sizeLabel =
+          typeof s.contentLengthBytes === 'number' && s.contentLengthBytes > 0
+            ? `${Math.max(1, Math.round(s.contentLengthBytes / (1024 * 1024)))}MB`
+            : typeof s.durationSec === 'number' && s.durationSec > 0
+              ? `${Math.floor(s.durationSec / 60)}:${String(Math.floor(s.durationSec % 60)).padStart(2, '0')}`
+              : '';
         return {
           serverLabel: `浏览器抓流 ${idx + 1}`,
           streamUrl: s.url,
@@ -3700,10 +3745,18 @@ export function ExtractorWorkbench({
           decryptionChain: ['内置浏览器实时抓流'],
           capturedHeaders: headers,
           playable: !adSuspect,
-          isAdSuspect: adSuspect || undefined,
+          ...(adSuspect ? { isAdSuspect: true } : {}),
+          ...(shortClip ? { isShortClip: true } : {}),
+          ...(typeof s.durationSec === 'number' && s.durationSec > 0
+            ? { durationSeconds: Math.round(s.durationSec) }
+            : {}),
           statusText: adSuspect
-            ? '疑似广告/直播窗流（已自动过滤）'
-            : '内置浏览器捕获（正在校验可播性与延迟...）',
+            ? `疑似广告/短片${sizeLabel ? `（${sizeLabel}）` : ''}（已自动过滤）`
+            : verifiedReal
+              ? `内置浏览器已验证正片${sizeLabel ? ` · ${sizeLabel}` : ''}（正在校验延迟...）`
+              : shortClip
+                ? `疑似较短片段${sizeLabel ? `（${sizeLabel}）` : ''}（正在确认...）`
+                : '内置浏览器捕获（正在校验可播性与延迟...）',
           source: 'browser-sniff' as const,
         };
       });
