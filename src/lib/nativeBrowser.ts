@@ -217,6 +217,7 @@ interface NativeBrowserPluginInterface {
     revealed?: boolean;
     mode?: 'docked' | 'overlay';
     playing?: boolean;
+    buffering?: boolean;
     canDrawOverlays?: boolean;
     muted?: boolean;
     positionMs?: number;
@@ -1581,6 +1582,7 @@ export interface NativeOverlayStatus {
   revealed?: boolean;
   mode?: 'docked' | 'overlay';
   playing?: boolean;
+  buffering?: boolean;
   canDrawOverlays: boolean;
   muted?: boolean;
   positionMs?: number;
@@ -1709,6 +1711,7 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       ...(typeof res?.revealed === 'boolean' ? { revealed: res.revealed } : {}),
       ...(res?.mode === 'docked' || res?.mode === 'overlay' ? { mode: res.mode } : {}),
       ...(typeof res?.playing === 'boolean' ? { playing: res.playing } : {}),
+      ...(typeof res?.buffering === 'boolean' ? { buffering: res.buffering } : {}),
       canDrawOverlays: Boolean(res?.canDrawOverlays),
       ...(typeof res?.muted === 'boolean' ? { muted: res.muted } : {}),
       ...(typeof res?.positionMs === 'number' && Number.isFinite(res.positionMs)

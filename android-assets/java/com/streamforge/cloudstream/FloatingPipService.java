@@ -30,6 +30,7 @@ import android.graphics.drawable.Icon;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -82,7 +83,16 @@ import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.extractor.Extractor;
+import androidx.media3.extractor.ExtractorInput;
+import androidx.media3.extractor.ExtractorOutput;
+import androidx.media3.extractor.ExtractorsFactory;
+import androidx.media3.extractor.PositionHolder;
+import androidx.media3.extractor.SeekMap;
+import androidx.media3.extractor.SeekPoint;
+import androidx.media3.extractor.TrackOutput;
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory;
+import androidx.media3.extractor.ts.TsExtractor;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -96,17 +106,22 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -196,6 +211,7 @@ public class FloatingPipService extends Service {
     private static volatile boolean sRevealed = true;
     private static volatile boolean sMuted = false;
     private static volatile boolean sPlaying = false;
+    private static volatile boolean sBuffering = false;
     private static volatile String sMode = MODE_OVERLAY;
     private static volatile String sCurrentUrl = "";
     private static volatile long sLastPositionMs = 0L;
@@ -225,6 +241,7 @@ public class FloatingPipService extends Service {
     private static volatile int sSubtitleSyncLeadMs = 4200;
     private static volatile int sSubtitleMeasuredLatencyMs = 0;
     private static volatile float sSubtitleKaraokeProgress = 0f;
+    private static final ConcurrentHashMap<String, PiecewisePtsSeekMap> sPtsSeekMapCache = new ConcurrentHashMap<>();
 
     public static synchronized long prepareForLaunchStatic(String url, boolean warmup, boolean allowDock) {
         long nextSeq = ++sLaunchSeq;
@@ -234,6 +251,7 @@ public class FloatingPipService extends Service {
         if (!sameLive) {
             sReady = false;
             sFirstFrameRendered = false;
+            sBuffering = false;
             sLastError = "";
         }
         sWarmingUp = warmup;
@@ -275,6 +293,10 @@ public class FloatingPipService extends Service {
 
     public static boolean isPlayingState() {
         return sPlaying;
+    }
+
+    public static boolean isBuffering() {
+        return sBuffering;
     }
 
     public static String getMode() {
@@ -751,6 +773,8 @@ public class FloatingPipService extends Service {
     private ExoPlayer shadowSubtitlePlayer;
     private String lastPlayUrl = "";
     private boolean lastPlayIsHls = false;
+    private volatile long seekGuardTargetMs = -1L;
+    private volatile long seekGuardUntilMs = 0L;
     private volatile boolean currentUseProxy = true;
     private boolean subtitleSyncPrebuffering = false;
     private boolean resumeMainAfterSync = false;
@@ -1621,6 +1645,8 @@ public class FloatingPipService extends Service {
             togglePlayPause();
         } else if ("seek".equals(action) && positionMs >= 0L) {
             final long targetMs = positionMs;
+            seekGuardTargetMs = targetMs;
+            seekGuardUntilMs = System.currentTimeMillis() + 1400L;
             sLastPositionMs = targetMs;
             if (pendingSeekRunnable != null) {
                 mainHandler.removeCallbacks(pendingSeekRunnable);
@@ -1641,6 +1667,8 @@ public class FloatingPipService extends Service {
                         pendingSeekRunnable = null;
                         if (exoPlayer != null) {
                             lastSeekDispatchAtMs = System.currentTimeMillis();
+                            seekGuardTargetMs = targetMs;
+                            seekGuardUntilMs = lastSeekDispatchAtMs + 1400L;
                             if (isWarmingUp) sFirstFrameRendered = false;
                             exoPlayer.seekTo(targetMs);
                             onMainPlayerSeeked(targetMs);
@@ -1707,8 +1735,26 @@ public class FloatingPipService extends Service {
     private void syncPlayerTelemetry() {
         if (exoPlayer == null) return;
         try {
+            int pbState = exoPlayer.getPlaybackState();
+            sBuffering = (pbState == Player.STATE_BUFFERING);
             long pos = exoPlayer.getCurrentPosition();
-            if (pos >= 0L) sLastPositionMs = pos;
+            long guardTarget = seekGuardTargetMs;
+            if (guardTarget >= 0L) {
+                long now = System.currentTimeMillis();
+                if (now < seekGuardUntilMs) {
+                    if (pbState == Player.STATE_READY && pos >= 0L && Math.abs(pos - guardTarget) < 3500L) {
+                        seekGuardTargetMs = -1L;
+                        sLastPositionMs = pos;
+                    } else {
+                        sLastPositionMs = guardTarget;
+                    }
+                } else {
+                    seekGuardTargetMs = -1L;
+                    if (pos >= 0L) sLastPositionMs = pos;
+                }
+            } else if (pos >= 0L) {
+                sLastPositionMs = pos;
+            }
             long dur = exoPlayer.getDuration();
             if (dur <= 0L || dur == C.TIME_UNSET) {
                 Timeline tl = exoPlayer.getCurrentTimeline();
@@ -1734,7 +1780,13 @@ public class FloatingPipService extends Service {
         if (progressBar == null || exoPlayer == null || isDockedMode) return;
         try {
             long dur = exoPlayer.getDuration();
-            long pos = exoPlayer.getCurrentPosition();
+            if (dur <= 0L || dur == C.TIME_UNSET) {
+                dur = sDurationMs;
+            }
+            long guardTarget = seekGuardTargetMs;
+            long pos = (guardTarget >= 0L && System.currentTimeMillis() < seekGuardUntilMs)
+                    ? guardTarget
+                    : exoPlayer.getCurrentPosition();
             if (dur > 0L && dur != C.TIME_UNSET && pos >= 0L) {
                 int pct = (int) Math.max(0L, Math.min(1000L, Math.round(pos * 1000.0 / dur)));
                 progressBar.setProgress(pct);
@@ -1817,6 +1869,7 @@ public class FloatingPipService extends Service {
         proxyIdToUrl.clear();
         proxyUrlToId.clear();
         proxyDetectedMimeByUrl.clear();
+        sPtsSeekMapCache.clear();
         clearProxyResponseCache();
     }
 
@@ -2034,7 +2087,10 @@ public class FloatingPipService extends Service {
             boolean isPlaylistReq = lowerName.endsWith(".m3u8");
             boolean isKeyReq = lowerName.endsWith(".bin");
             boolean isTsReq = lowerName.endsWith(".ts");
-            boolean isProgressiveVideo = lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") || lowerName.endsWith(".webm");
+            boolean isProgressiveVideo = lowerName.endsWith(".mp4")
+                    || lowerName.endsWith(".mkv")
+                    || lowerName.endsWith(".webm")
+                    || lowerName.endsWith(".media");
             // Never forward Range probes for playlists/keys, and strip tiny 1-byte Range probes on .ts
             // so disguised segments (font/woff, image/png, BMP-TS, etc.) always get cleanly sniffed/unwrapped.
             String effectiveRange = (isPlaylistReq || isKeyReq || (isTsReq && isTinyProbeRange(rangeHeader)))
@@ -4107,14 +4163,537 @@ public class FloatingPipService extends Service {
 
     // --- Media3 ExoPlayer (handles HLS, disguised MIME, AES-128, MP4, MPEG-TS/HEVC, MKV, WebM, zero AudioFocus!) ---
 
-    private static DefaultExtractorsFactory buildProgressiveExtractorsFactory() {
-        return new DefaultExtractorsFactory()
+    private static final long TS_PACKET_SIZE = 188L;
+    private static final long PTS_MODULO_90K = 1L << 33;
+    private static final long PTS_MASK_90K = PTS_MODULO_90K - 1L;
+    private static final long PTS_HALF_MODULO_90K = 1L << 32;
+
+    private static long alignDownTsPacket(long bytePos) {
+        if (bytePos <= 0L) return 0L;
+        return (bytePos / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+    }
+
+    private static long ptsSignedDiff90k(long a, long b) {
+        long diff = (a - b) & PTS_MASK_90K;
+        if (diff >= PTS_HALF_MODULO_90K) {
+            diff -= PTS_MODULO_90K;
+        }
+        return diff;
+    }
+
+    private static long ptsForwardDelta90k(long startPts90k, long endPts90k) {
+        long diff = (endPts90k - startPts90k) & PTS_MASK_90K;
+        // Handle slight negative B-frame reordering near start (wrap > 13.25h means slightly before start)
+        if (diff >= PTS_HALF_MODULO_90K) {
+            return 0L;
+        }
+        return diff;
+    }
+
+    private static long pts90kToUs(long pts90k) {
+        if (pts90k <= 0L) return 0L;
+        return (pts90k * 100L) / 9L;
+    }
+
+    private static final class PtsProbeSample {
+        final long rangeStart;
+        final long minPts90k;
+        final long maxPts90k;
+        final long firstPts90k;
+        final int firstPtsOffset;
+        final int sampleCount;
+
+        PtsProbeSample(long rangeStart, long minPts90k, long maxPts90k, long firstPts90k, int firstPtsOffset, int sampleCount) {
+            this.rangeStart = rangeStart;
+            this.minPts90k = minPts90k;
+            this.maxPts90k = maxPts90k;
+            this.firstPts90k = firstPts90k;
+            this.firstPtsOffset = firstPtsOffset;
+            this.sampleCount = sampleCount;
+        }
+    }
+
+    /**
+     * Piecewise-linear 188-byte-aligned SeekMap constructed from sparse PES PTS probes.
+     * Solves PikPak transcoded MPEG-TS streams that omit PCR packets for multi-MB spans
+     * while emitting dense PES PTS frames every ~5-30 KB.
+     */
+    private static final class PiecewisePtsSeekMap implements SeekMap {
+        private final long[] timesUs;
+        private final long[] bytePositions;
+        private final long durationUs;
+        private final long maxAlignedBytePos;
+
+        PiecewisePtsSeekMap(long[] timesUs, long[] bytePositions, long durationUs, long maxAlignedBytePos) {
+            this.timesUs = timesUs;
+            this.bytePositions = bytePositions;
+            this.durationUs = durationUs;
+            this.maxAlignedBytePos = maxAlignedBytePos;
+        }
+
+        @Override
+        public boolean isSeekable() {
+            return durationUs > 0L && timesUs.length >= 2;
+        }
+
+        @Override
+        public long getDurationUs() {
+            return durationUs;
+        }
+
+        @Override
+        public SeekPoints getSeekPoints(long timeUs) {
+            if (durationUs <= 0L || timesUs.length < 2) {
+                return new SeekPoints(new SeekPoint(0L, 0L));
+            }
+            long clamped = Math.max(0L, Math.min(durationUs, timeUs));
+            if (clamped <= 0L) {
+                return new SeekPoints(new SeekPoint(0L, 0L));
+            }
+            if (clamped >= durationUs) {
+                return new SeekPoints(new SeekPoint(durationUs, maxAlignedBytePos));
+            }
+            int seg = 0;
+            for (int i = 0; i < timesUs.length - 1; i++) {
+                if (clamped >= timesUs[i] && clamped <= timesUs[i + 1]) {
+                    seg = i;
+                    break;
+                }
+                if (clamped > timesUs[i + 1]) {
+                    seg = i;
+                }
+            }
+            long t0 = timesUs[seg];
+            long t1 = timesUs[seg + 1];
+            long p0 = bytePositions[seg];
+            long p1 = bytePositions[seg + 1];
+            long rawPos;
+            if (t1 <= t0 || p1 <= p0) {
+                rawPos = p0;
+            } else {
+                double frac = (double) (clamped - t0) / (double) (t1 - t0);
+                rawPos = p0 + Math.round(frac * (double) (p1 - p0));
+            }
+            long clampedPos = Math.max(0L, Math.min(maxAlignedBytePos, rawPos));
+            long alignedPos = alignDownTsPacket(clampedPos);
+            return new SeekPoints(new SeekPoint(clamped, alignedPos));
+        }
+    }
+
+    private static PtsProbeSample scanBufferForPesPts(byte[] buf, int len, long rangeStart) {
+        if (buf == null || len < 188) return null;
+        int syncStart = -1;
+        int searchLimit = Math.min(len - 377, 188 * 4);
+        for (int i = 0; i <= searchLimit; i++) {
+            if ((buf[i] & 0xFF) == 0x47
+                    && (buf[i + 188] & 0xFF) == 0x47
+                    && (buf[i + 376] & 0xFF) == 0x47) {
+                syncStart = i;
+                break;
+            }
+        }
+        if (syncStart < 0) {
+            int fallbackLimit = Math.min(len - 188, 188 * 2);
+            for (int i = 0; i <= fallbackLimit; i++) {
+                if ((buf[i] & 0xFF) == 0x47 && (i + 188 >= len || (buf[i + 188] & 0xFF) == 0x47)) {
+                    syncStart = i;
+                    break;
+                }
+            }
+        }
+        if (syncStart < 0) return null;
+
+        boolean hasVideo = false;
+        long vMin = -1L;
+        long vMax = -1L;
+        long vFirst = -1L;
+        int vFirstOff = 0;
+        int vCount = 0;
+
+        boolean hasAudio = false;
+        long aMin = -1L;
+        long aMax = -1L;
+        long aFirst = -1L;
+        int aFirstOff = 0;
+        int aCount = 0;
+
+        for (int off = syncStart; off + 188 <= len; off += 188) {
+            if ((buf[off] & 0xFF) != 0x47) continue;
+            int b1 = buf[off + 1] & 0xFF;
+            if ((b1 & 0x80) != 0) continue; // transport_error_indicator
+            if ((b1 & 0x40) == 0) continue; // PUSI must be 1 for PES start
+            int pid = ((b1 & 0x1F) << 8) | (buf[off + 2] & 0xFF);
+            if (pid == 0x0000 || pid == 0x1FFF) continue;
+
+            int b3 = buf[off + 3] & 0xFF;
+            int afc = (b3 >> 4) & 0x03;
+            if ((afc & 0x01) == 0) continue; // no payload
+            int p = off + 4;
+            if ((afc & 0x02) != 0) {
+                int adaptLen = buf[off + 4] & 0xFF;
+                p = off + 5 + adaptLen;
+            }
+            if (p + 14 > off + 188) continue;
+            if (buf[p] != 0x00 || buf[p + 1] != 0x00 || buf[p + 2] != 0x01) continue;
+
+            int streamId = buf[p + 3] & 0xFF;
+            boolean isVideo = (streamId >= 0xE0 && streamId <= 0xEF);
+            boolean isAudio = (streamId >= 0xC0 && streamId <= 0xDF);
+            if (!isVideo && !isAudio) continue;
+
+            int ptsDtsFlags = (buf[p + 7] >> 6) & 0x03;
+            if ((ptsDtsFlags & 0x02) == 0) continue;
+            int headerDataLen = buf[p + 8] & 0xFF;
+            if (headerDataLen < 5 || p + 9 + 5 > off + 188) continue;
+
+            int m0 = buf[p + 9] & 0xFF;
+            int m1 = buf[p + 10] & 0xFF;
+            int m2 = buf[p + 11] & 0xFF;
+            int m3 = buf[p + 12] & 0xFF;
+            int m4 = buf[p + 13] & 0xFF;
+            if ((m0 & 0x01) == 0 || (m2 & 0x01) == 0 || (m4 & 0x01) == 0) continue;
+            int prefixNibble = (m0 >> 4) & 0x0F;
+            if (prefixNibble != ptsDtsFlags) continue;
+
+            long pts90k = (((long) (m0 & 0x0E)) << 29)
+                    | (((long) m1) << 22)
+                    | (((long) (m2 & 0xFE)) << 14)
+                    | (((long) m3) << 7)
+                    | (((long) (m4 & 0xFE)) >> 1);
+
+            if (isVideo) {
+                if (!hasVideo) {
+                    hasVideo = true;
+                    vMin = pts90k;
+                    vMax = pts90k;
+                    vFirst = pts90k;
+                    vFirstOff = off;
+                } else {
+                    if (ptsSignedDiff90k(pts90k, vMin) < 0L) vMin = pts90k;
+                    if (ptsSignedDiff90k(pts90k, vMax) > 0L) vMax = pts90k;
+                }
+                vCount++;
+            } else {
+                if (!hasAudio) {
+                    hasAudio = true;
+                    aMin = pts90k;
+                    aMax = pts90k;
+                    aFirst = pts90k;
+                    aFirstOff = off;
+                } else {
+                    if (ptsSignedDiff90k(pts90k, aMin) < 0L) aMin = pts90k;
+                    if (ptsSignedDiff90k(pts90k, aMax) > 0L) aMax = pts90k;
+                }
+                aCount++;
+            }
+        }
+
+        if (hasVideo) {
+            return new PtsProbeSample(rangeStart, vMin, vMax, vFirst, vFirstOff, vCount);
+        }
+        if (hasAudio) {
+            return new PtsProbeSample(rangeStart, aMin, aMax, aFirst, aFirstOff, aCount);
+        }
+        return null;
+    }
+
+    private static PtsProbeSample fetchLoopbackPtsRange(String loopbackUrl, long startByte, long lengthBytes, int timeoutMs) {
+        if (loopbackUrl == null || !loopbackUrl.startsWith("http://127.0.0.1:") || startByte < 0L || lengthBytes < 188L) {
+            return null;
+        }
+        HttpURLConnection conn = null;
+        try {
+            long endByte = startByte + lengthBytes - 1L;
+            URL u = new URL(loopbackUrl);
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(Math.min(4000, timeoutMs));
+            conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("Range", "bytes=" + startByte + "-" + endByte);
+            conn.setRequestProperty("Connection", "close");
+            int code = conn.getResponseCode();
+            if (code != 206 && !(code == 200 && startByte == 0L)) {
+                return null;
+            }
+            int maxRead = (int) Math.min(lengthBytes, 1024L * 1024L);
+            byte[] buf = new byte[maxRead];
+            int totalRead = 0;
+            try (InputStream is = conn.getInputStream()) {
+                while (totalRead < maxRead) {
+                    int n = is.read(buf, totalRead, maxRead - totalRead);
+                    if (n <= 0) break;
+                    totalRead += n;
+                }
+            }
+            if (totalRead < 188) return null;
+            return scanBufferForPesPts(buf, totalRead, startByte);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                try {
+                    conn.disconnect();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static PiecewisePtsSeekMap buildOrGetPtsSeekMap(final String loopbackUrl, final long totalLen) {
+        if (loopbackUrl == null || !loopbackUrl.startsWith("http://127.0.0.1:") || totalLen < 512L * 1024L) {
+            return null;
+        }
+        final String cacheKey = loopbackUrl + "|" + totalLen;
+        PiecewisePtsSeekMap cached = sPtsSeekMapCache.get(cacheKey);
+        if (cached != null) return cached;
+
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        try {
+            final long headLen = Math.min(256L * 1024L, totalLen);
+            final long tailStart = alignDownTsPacket(Math.max(0L, totalLen - 256L * 1024L));
+            final long tailLen = Math.max(0L, totalLen - tailStart);
+            final long mid50Start = alignDownTsPacket(totalLen / 2L);
+            final long mid50Len = Math.min(192L * 1024L, Math.max(0L, totalLen - mid50Start));
+
+            Future<PtsProbeSample> headFut = pool.submit(new Callable<PtsProbeSample>() {
+                @Override
+                public PtsProbeSample call() {
+                    return fetchLoopbackPtsRange(loopbackUrl, 0L, headLen, 6000);
+                }
+            });
+            Future<PtsProbeSample> tailFut = pool.submit(new Callable<PtsProbeSample>() {
+                @Override
+                public PtsProbeSample call() {
+                    return fetchLoopbackPtsRange(loopbackUrl, tailStart, tailLen, 6000);
+                }
+            });
+            Future<PtsProbeSample> mid50Fut = (totalLen >= 4L * 1024L * 1024L)
+                    ? pool.submit(new Callable<PtsProbeSample>() {
+                        @Override
+                        public PtsProbeSample call() {
+                            return fetchLoopbackPtsRange(loopbackUrl, mid50Start, mid50Len, 5000);
+                        }
+                    })
+                    : null;
+
+            PtsProbeSample head = null;
+            PtsProbeSample tail = null;
+            PtsProbeSample mid50 = null;
+            try {
+                head = headFut.get(7000L, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+            }
+            try {
+                tail = tailFut.get(7000L, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+            }
+            if (mid50Fut != null) {
+                try {
+                    mid50 = mid50Fut.get(4500L, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+
+            // Fallback: if last 256KB had trailing padding without PES PTS, widen tail scan to last 1MB
+            if (head != null && tail == null && totalLen > 1024L * 1024L) {
+                long wideStart = alignDownTsPacket(Math.max(0L, totalLen - 1024L * 1024L));
+                long wideLen = Math.min(768L * 1024L, totalLen - wideStart);
+                tail = fetchLoopbackPtsRange(loopbackUrl, wideStart, wideLen, 6000);
+            }
+            if (head == null || tail == null || head.minPts90k < 0L || tail.maxPts90k < 0L) {
+                return null;
+            }
+
+            long dur90k = ptsForwardDelta90k(head.minPts90k, tail.maxPts90k);
+            // Sanity check: between 1 second and 24 hours
+            if (dur90k < 90_000L || dur90k > 90_000L * 86_400L) {
+                return null;
+            }
+            long durationUs = pts90kToUs(dur90k);
+
+            // Second tiny batch: 25% and 75% VBR calibration anchors for multi-10MB movies (2 concurrent conns)
+            PtsProbeSample q25 = null;
+            PtsProbeSample q75 = null;
+            if (totalLen >= 16L * 1024L * 1024L && mid50 != null) {
+                final long q25Start = alignDownTsPacket(totalLen / 4L);
+                final long q25Len = Math.min(192L * 1024L, Math.max(0L, totalLen - q25Start));
+                final long q75Start = alignDownTsPacket((totalLen * 3L) / 4L);
+                final long q75Len = Math.min(192L * 1024L, Math.max(0L, totalLen - q75Start));
+                Future<PtsProbeSample> q25Fut = pool.submit(new Callable<PtsProbeSample>() {
+                    @Override
+                    public PtsProbeSample call() {
+                        return fetchLoopbackPtsRange(loopbackUrl, q25Start, q25Len, 3500);
+                    }
+                });
+                Future<PtsProbeSample> q75Fut = pool.submit(new Callable<PtsProbeSample>() {
+                    @Override
+                    public PtsProbeSample call() {
+                        return fetchLoopbackPtsRange(loopbackUrl, q75Start, q75Len, 3500);
+                    }
+                });
+                try {
+                    q25 = q25Fut.get(3800L, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {
+                }
+                try {
+                    q75 = q75Fut.get(3800L, TimeUnit.MILLISECONDS);
+                } catch (Exception ignored) {
+                }
+            }
+
+            long maxAlignedBytePos = alignDownTsPacket(Math.max(0L, totalLen - TS_PACKET_SIZE * 64L));
+            List<Long> anchorTimes = new ArrayList<>();
+            List<Long> anchorBytes = new ArrayList<>();
+            anchorTimes.add(0L);
+            anchorBytes.add(0L);
+
+            PtsProbeSample[] interiors = new PtsProbeSample[]{ q25, mid50, q75 };
+            long prevT = 0L;
+            long prevP = 0L;
+            for (PtsProbeSample sample : interiors) {
+                if (sample == null || sample.firstPts90k < 0L) continue;
+                long rel90k = ptsForwardDelta90k(head.minPts90k, sample.firstPts90k);
+                long tUs = pts90kToUs(rel90k);
+                long bPos = alignDownTsPacket(sample.rangeStart + Math.max(0, sample.firstPtsOffset));
+                if (tUs > prevT + 1_000_000L
+                        && tUs < durationUs - 1_000_000L
+                        && bPos > prevP
+                        && bPos < maxAlignedBytePos) {
+                    anchorTimes.add(tUs);
+                    anchorBytes.add(bPos);
+                    prevT = tUs;
+                    prevP = bPos;
+                }
+            }
+
+            anchorTimes.add(durationUs);
+            anchorBytes.add(maxAlignedBytePos);
+
+            long[] timesArr = new long[anchorTimes.size()];
+            long[] bytesArr = new long[anchorBytes.size()];
+            for (int i = 0; i < anchorTimes.size(); i++) {
+                timesArr[i] = anchorTimes.get(i);
+                bytesArr[i] = anchorBytes.get(i);
+            }
+
+            PiecewisePtsSeekMap map = new PiecewisePtsSeekMap(timesArr, bytesArr, durationUs, maxAlignedBytePos);
+            if (sPtsSeekMapCache.size() > 8) {
+                sPtsSeekMapCache.clear();
+            }
+            sPtsSeekMapCache.put(cacheKey, map);
+            return map;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * Media3 Extractor wrapper around final TsExtractor: passes native PCR SeekMaps through untouched,
+     * and transparently upgrades Unseekable/TIME_UNSET sparse-PCR MPEG-TS streams via PES-PTS probing.
+     */
+    private static final class PtsSeekableTsExtractor implements Extractor {
+        private final Extractor delegate;
+        private final String loopbackUrl;
+        private long knownLength = C.LENGTH_UNSET;
+        private boolean customSeekMapEmitted = false;
+
+        PtsSeekableTsExtractor(Extractor delegate, String loopbackUrl) {
+            this.delegate = delegate;
+            this.loopbackUrl = loopbackUrl;
+        }
+
+        @Override
+        public boolean sniff(ExtractorInput input) throws IOException {
+            return delegate.sniff(input);
+        }
+
+        @Override
+        public void init(final ExtractorOutput output) {
+            delegate.init(new ExtractorOutput() {
+                @Override
+                public TrackOutput track(int id, int type) {
+                    return output.track(id, type);
+                }
+
+                @Override
+                public void endTracks() {
+                    output.endTracks();
+                }
+
+                @Override
+                public void seekMap(SeekMap seekMap) {
+                    if (seekMap != null && seekMap.isSeekable() && seekMap.getDurationUs() != C.TIME_UNSET) {
+                        output.seekMap(seekMap);
+                        return;
+                    }
+                    if (!customSeekMapEmitted
+                            && knownLength > 512L * 1024L
+                            && loopbackUrl != null
+                            && loopbackUrl.startsWith("http://127.0.0.1:")) {
+                        customSeekMapEmitted = true;
+                        PiecewisePtsSeekMap ptsMap = buildOrGetPtsSeekMap(loopbackUrl, knownLength);
+                        if (ptsMap != null) {
+                            output.seekMap(ptsMap);
+                            return;
+                        }
+                    }
+                    output.seekMap(seekMap);
+                }
+            });
+        }
+
+        @Override
+        public int read(ExtractorInput input, PositionHolder seekPosition) throws IOException {
+            long len = input.getLength();
+            if (len > 0L) {
+                knownLength = len;
+            }
+            return delegate.read(input, seekPosition);
+        }
+
+        @Override
+        public void seek(long position, long timeUs) {
+            delegate.seek(position, timeUs);
+        }
+
+        @Override
+        public void release() {
+            delegate.release();
+        }
+    }
+
+    private static Extractor[] wrapTsExtractorsWithPtsSeek(Extractor[] raw, String loopbackPlayUrl) {
+        if (raw == null || raw.length == 0 || loopbackPlayUrl == null || !loopbackPlayUrl.startsWith("http://127.0.0.1:")) {
+            return raw;
+        }
+        for (int i = 0; i < raw.length; i++) {
+            if (raw[i] instanceof TsExtractor) {
+                raw[i] = new PtsSeekableTsExtractor(raw[i], loopbackPlayUrl);
+            }
+        }
+        return raw;
+    }
+
+    private static ExtractorsFactory buildProgressiveExtractorsFactory(final String loopbackPlayUrl) {
+        final DefaultExtractorsFactory baseFactory = new DefaultExtractorsFactory()
                 .setConstantBitrateSeekingEnabled(true)
                 .setTsExtractorFlags(
                         DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES
                                 | DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
                 )
-                .setTsExtractorTimestampSearchBytes(600 * 188 * 4);
+                .setTsExtractorTimestampSearchBytes(600 * 188 * 2);
+        return new ExtractorsFactory() {
+            @Override
+            public Extractor[] createExtractors() {
+                return wrapTsExtractorsWithPtsSeek(baseFactory.createExtractors(), loopbackPlayUrl);
+            }
+
+            @Override
+            public Extractor[] createExtractors(Uri uri, Map<String, List<String>> responseHeaders) {
+                return wrapTsExtractorsWithPtsSeek(baseFactory.createExtractors(uri, responseHeaders), loopbackPlayUrl);
+            }
+        };
     }
 
     private void startExoPlayback() {
@@ -4221,6 +4800,7 @@ public class FloatingPipService extends Service {
                 @Override
                 public void onRenderedFirstFrame() {
                     sReady = true;
+                    sBuffering = false;
                     sFirstFrameRendered = true;
                     hasPlayedSuccessfully = true;
                     if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
@@ -4251,12 +4831,14 @@ public class FloatingPipService extends Service {
                 public void onTimelineChanged(Timeline timeline, int reason) {
                     syncPlayerTelemetry();
                     updateProgressBar();
+                    refreshNotificationNow();
                 }
 
                 @Override
                 public void onPlaybackStateChanged(int playbackState) {
                     if (playbackState == Player.STATE_READY) {
                         sReady = true;
+                        sBuffering = false;
                         hasPlayedSuccessfully = true;
                         if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
                         syncPlayerTelemetry();
@@ -4267,10 +4849,13 @@ public class FloatingPipService extends Service {
                             syncShadowLookAheadState(false);
                         }
                     } else if (playbackState == Player.STATE_BUFFERING) {
+                        sBuffering = true;
                         if (!isDockedMode && !isWarmingUp && loadingSpinner != null) {
                             loadingSpinner.setVisibility(View.VISIBLE);
                         }
+                        refreshNotificationNow();
                     } else if (playbackState == Player.STATE_ENDED) {
+                        sBuffering = false;
                         sPlaying = false;
                         updatePlayPauseButton();
                         refreshNotificationNow();
@@ -4365,6 +4950,7 @@ public class FloatingPipService extends Service {
                     sLastError = detail;
                     sReady = false;
                     sPlaying = false;
+                    sBuffering = false;
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -4404,7 +4990,7 @@ public class FloatingPipService extends Service {
                         .createMediaSource(item);
             } else {
                 MediaItem item = MediaItem.fromUri(playUrl);
-                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory())
+                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory(playUrl))
                         .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .createMediaSource(item);
             }
@@ -4412,6 +4998,9 @@ public class FloatingPipService extends Service {
             exoPlayer = player;
             player.setMediaSource(mediaSource);
             if (pendingSeekMs > 0L) {
+                seekGuardTargetMs = pendingSeekMs;
+                seekGuardUntilMs = System.currentTimeMillis() + 2000L;
+                sLastPositionMs = pendingSeekMs;
                 player.seekTo(pendingSeekMs);
                 pendingSeekMs = 0L;
             }
@@ -4748,7 +5337,7 @@ public class FloatingPipService extends Service {
                         .createMediaSource(item);
             } else {
                 MediaItem item = MediaItem.fromUri(lastPlayUrl);
-                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory())
+                mediaSource = new DefaultMediaSourceFactory(httpFactory, buildProgressiveExtractorsFactory(lastPlayUrl))
                         .setLoadErrorHandlingPolicy(loadErrorPolicy)
                         .createMediaSource(item);
             }
@@ -5170,6 +5759,8 @@ public class FloatingPipService extends Service {
             exoPlayer = null;
         }
         sPlaying = false;
+        sBuffering = false;
+        seekGuardTargetMs = -1L;
     }
 
     private void removeOverlayView() {
@@ -5190,6 +5781,7 @@ public class FloatingPipService extends Service {
         sFirstFrameRendered = false;
         sRevealed = false;
         sPlaying = false;
+        sBuffering = false;
         sUsingWebViewRelay = false;
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
@@ -5224,6 +5816,7 @@ public class FloatingPipService extends Service {
         sFirstFrameRendered = false;
         sRevealed = false;
         sPlaying = false;
+        sBuffering = false;
         sCurrentUrl = "";
         mainHandler.removeCallbacks(positionSyncRunnable);
         mainHandler.removeCallbacks(hideHudRunnable);

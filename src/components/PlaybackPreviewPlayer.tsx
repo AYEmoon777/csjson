@@ -304,6 +304,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [nativePosMs, setNativePosMs] = useState(0);
   const [nativeDurMs, setNativeDurMs] = useState(0);
   const [nativeSeeking, setNativeSeeking] = useState(false);
+  const [nativeBuffering, setNativeBuffering] = useState(false);
   const [webPosSec, setWebPosSec] = useState(0);
   const [webDurSec, setWebDurSec] = useState(0);
   const [webIsLive, setWebIsLive] = useState(false);
@@ -432,6 +433,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const lastSentDockKeyRef = useRef<string>('');
   const lastReportedInlineHRef = useRef(0);
   const nativeSeekingRef = useRef(false);
+  const nativeSeekHoldUntilRef = useRef(0);
   const lastPlayedPosMsRef = useRef(0);
   const lastStreamKeyRef = useRef('');
   const lastReportedPosSecRef = useRef(0);
@@ -619,12 +621,17 @@ export const PlaybackPreviewPlayer = forwardRef<
   const canLaunchPhoneOverlay =
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
-  // When native ExoPlayer is docked on top of WebView, soften its alpha to 0.42 while controls/panels
-  // are visible so React's controls shine crisply through (and hide while loading/errored).
+  // When native ExoPlayer is docked on top of WebView, soften its alpha while controls/panels/scrubbing/seeking
+  // are visible so React's controls, scrub time bubble, +-10s feedback, and buffering badge shine crisply through.
   const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
   dockVisualStateRef.current = {
     visible: !errorMsg && !isPhoneOverlayActive && !pendingMode && status === 'ready',
-    alpha: controlsVisible || showSubtitlePanel ? 0.42 : 1,
+    alpha:
+      controlsVisible || showSubtitlePanel
+        ? 0.42
+        : edgeScrubbing || Boolean(seekFeedback) || nativeBuffering
+          ? 0.68
+          : 1,
   };
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
@@ -841,9 +848,10 @@ export const PlaybackPreviewPlayer = forwardRef<
         const durSec = nativeDurMs > 0 ? nativeDurMs / 1000 : 0;
         const clampedSec = durSec > 0 ? Math.min(durSec, safeTarget) : safeTarget;
         const targetMs = Math.round(clampedSec * 1000);
+        nativeSeekHoldUntilRef.current = Date.now() + 950;
         setNativePosMs(targetMs);
         lastPlayedPosMsRef.current = targetMs;
-        if (durSec > 0) updateMiniProgressBarDom(clampedSec / durSec);
+        if (durSec > 0) updateMiniProgressBarDom(clampedSec / durSec, true);
         void controlNativeFloatingPip('seek', targetMs);
         return;
       }
@@ -1907,6 +1915,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (typeof st.playing === 'boolean') {
         setIsPlaying((prev) => (prev === st.playing ? prev : st.playing!));
       }
+      if (typeof st.buffering === 'boolean') {
+        const showBuf = Boolean(st.buffering && st.ready && !st.error);
+        setNativeBuffering((prev) => (prev === showBuf ? prev : showBuf));
+      }
       if (typeof st.usingWebViewRelay === 'boolean') {
         setUsingWebViewRelay(st.usingWebViewRelay);
       }
@@ -1974,7 +1986,8 @@ export const PlaybackPreviewPlayer = forwardRef<
           setSubtitleHistory((prev) => appendSubtitleHistory(prev, ja, zh));
         }
       }
-      if (!nativeSeekingRef.current && typeof st.positionMs === 'number') {
+      const seekHoldActive = Date.now() < nativeSeekHoldUntilRef.current;
+      if (!nativeSeekingRef.current && !seekHoldActive && typeof st.positionMs === 'number') {
         if (st.positionMs > 0) {
           lastPlayedPosMsRef.current = st.positionMs;
           lastReportedPosSecRef.current = st.positionMs / 1000;
@@ -1992,8 +2005,18 @@ export const PlaybackPreviewPlayer = forwardRef<
         }
       }
       if (typeof st.durationMs === 'number' && st.durationMs > 0) {
+        const hadDuration = lastReportedDurSecRef.current > 0;
         lastReportedDurSecRef.current = st.durationMs / 1000;
         setNativeDurMs((prev) => (Math.abs(prev - st.durationMs!) >= 500 ? st.durationMs! : prev));
+        if (!hadDuration && onPlaybackProgressRef.current) {
+          lastReportAtMsRef.current = Date.now();
+          onPlaybackProgressRef.current({
+            currentTimeSeconds: lastReportedPosSecRef.current,
+            durationSeconds: lastReportedDurSecRef.current,
+            videoWidth: lastReportedDimsRef.current.w || undefined,
+            videoHeight: lastReportedDimsRef.current.h || undefined,
+          });
+        }
       }
       if (
         typeof st.videoWidth === 'number' &&
@@ -2049,7 +2072,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, useProxy]);
 
-  // Keep docked native ExoPlayer alpha & visibility synced immediately when controls/error/loading state changes
+  // Keep docked native ExoPlayer alpha & visibility synced immediately when controls/scrub/seek/buffering state changes
   useEffect(() => {
     if (!useSingleNativeEngine || isPhoneOverlayActive) return;
     pushDockedBoundsNow(true);
@@ -2058,6 +2081,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     isPhoneOverlayActive,
     controlsVisible,
     showSubtitlePanel,
+    edgeScrubbing,
+    seekFeedback,
+    nativeBuffering,
     status,
     errorMsg,
     isFullscreen,
@@ -6006,6 +6032,25 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
+            {/* Subtle post-seek / remote stream rebuffering badge for hardware ExoPlayer */}
+            {useSingleNativeEngine &&
+              status === 'ready' &&
+              nativeBuffering &&
+              !isFloating &&
+              !isPhoneOverlayActive &&
+              !errorMsg &&
+              !seekFeedback && (
+                <div
+                  data-testid="native-exo-buffering-badge"
+                  className="pointer-events-none absolute inset-0 z-[24] flex items-center justify-center"
+                >
+                  <div className="inline-flex items-center gap-2 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 px-3 py-1.5 text-white/95 shadow-lg">
+                    <span className="h-3.5 w-3.5 rounded-full border-[1.75px] border-white/25 border-t-sky-300 animate-spin" />
+                    <span className="text-[11px] font-medium tracking-wide">缓冲中...</span>
+                  </div>
+                </div>
+              )}
+
             {/* Left / Right double-tap & button +-10s seek visual feedback */}
             {!isSpeedBoost2x && seekFeedback && !isFloating && !errorMsg && (
               <div
@@ -6402,6 +6447,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                                 const nextMs = Number((e.target as HTMLInputElement).value);
                                 if (useSingleNativeEngine) {
                                   nativeSeekingRef.current = false;
+                                  nativeSeekHoldUntilRef.current = Date.now() + 950;
                                   setNativeSeeking(false);
                                   lastPlayedPosMsRef.current = nextMs;
                                   void controlNativeFloatingPip('seek', nextMs);
@@ -6423,6 +6469,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                                 const nextMs = Number((e.target as HTMLInputElement).value);
                                 if (useSingleNativeEngine) {
                                   nativeSeekingRef.current = false;
+                                  nativeSeekHoldUntilRef.current = Date.now() + 950;
                                   setNativeSeeking(false);
                                   lastPlayedPosMsRef.current = nextMs;
                                   void controlNativeFloatingPip('seek', nextMs);

@@ -3792,6 +3792,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("revealed", FloatingPipService.isRevealed());
         ret.put("mode", FloatingPipService.getMode());
         ret.put("playing", FloatingPipService.isPlayingState());
+        ret.put("buffering", FloatingPipService.isBuffering());
         ret.put("canDrawOverlays", canDraw);
         ret.put("muted", FloatingPipService.isMutedState());
         ret.put("positionMs", FloatingPipService.getCurrentPositionMs());
