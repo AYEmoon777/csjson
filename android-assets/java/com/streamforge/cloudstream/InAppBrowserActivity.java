@@ -82,7 +82,7 @@ public class InAppBrowserActivity extends Activity {
 
     private static final int MAX_CAPTURED_STREAMS = 60;
     private static final Pattern STREAM_URL_PATTERN = Pattern.compile(
-            "(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|/hls\\d*/|/m3u8/|/get_video|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt|[?&](?:mime|type|format)=?(?:m3u8|mp4|video|hls))(?:[/?#&=]|$)",
+            "(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\.webm|/hls\\d*/|/m3u8/|/get_video|/videoplayback|/urlset/|/manifest(?:/|\\.|\\?|$)|/playlist(?:/|\\.|\\?|$)|/v/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\\.txt|[?&](?:mime|type|format)=?(?:m3u8|mp4|video|hls|webm))(?:[/?#&=]|$)",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
@@ -537,6 +537,33 @@ public class InAppBrowserActivity extends Activity {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         webView.addJavascriptInterface(new StreamCaptureBridge(), "sfStreamBridge");
+        NativeBrowserPlugin.attachAllFrameStreamHook(webView, new NativeBrowserPlugin.AllFrameStreamCallback() {
+            @Override
+            public void onCandidate(String u, String streamType, String sniffKind, String pageBase, String sourceOrigin, boolean adSuspect, double durationSec) {
+                if (u == null || autoCloseFinished || isFinishing()) return;
+                String trimmed = u.trim();
+                if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) return;
+                boolean bypass = "extm3u".equalsIgnoreCase(sniffKind) || "mpd".equalsIgnoreCase(sniffKind);
+                if (!bypass && SKIP_STREAM_PATTERN.matcher(trimmed).find()) return;
+                String refUrl = (pageBase != null && !pageBase.isEmpty())
+                        ? pageBase
+                        : ((sourceOrigin != null && !sourceOrigin.isEmpty()) ? sourceOrigin + "/" : currentPageUrlCached);
+                String refOrigin = (sourceOrigin != null && !sourceOrigin.isEmpty()) ? sourceOrigin : "";
+                if (refOrigin.isEmpty() && refUrl != null && !refUrl.isEmpty()) {
+                    try {
+                        Uri bu = Uri.parse(refUrl);
+                        if (bu.getScheme() != null && bu.getAuthority() != null) {
+                            refOrigin = bu.getScheme() + "://" + bu.getAuthority();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                String effType = "extm3u".equalsIgnoreCase(sniffKind)
+                        ? "hls"
+                        : ("mpd".equalsIgnoreCase(sniffKind) ? "dash" : (streamType != null ? streamType : ""));
+                enqueueCapturedStreamCandidate(trimmed, effType, refUrl != null ? refUrl : "", refOrigin, bypass, adSuspect, durationSec);
+            }
+        });
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -1353,8 +1380,8 @@ public class InAppBrowserActivity extends Activity {
             if (url == null || autoCloseFinished || isFinishing()) return;
             String trimmed = url.trim();
             if (!(trimmed.startsWith("http://") || trimmed.startsWith("https://"))) return;
-            boolean isExtM3u = "extm3u".equalsIgnoreCase(sniffKind);
-            if (!isExtM3u && SKIP_STREAM_PATTERN.matcher(trimmed).find()) return;
+            boolean bypass = "extm3u".equalsIgnoreCase(sniffKind) || "mpd".equalsIgnoreCase(sniffKind);
+            if (!bypass && SKIP_STREAM_PATTERN.matcher(trimmed).find()) return;
             String refOrigin = "";
             String refUrl = "";
             String baseToUse = (pageBase != null && !pageBase.isEmpty()) ? pageBase : currentPageUrlCached;
@@ -1363,14 +1390,16 @@ public class InAppBrowserActivity extends Activity {
                     Uri bu = Uri.parse(baseToUse);
                     if (bu.getScheme() != null && bu.getAuthority() != null) {
                         refOrigin = bu.getScheme() + "://" + bu.getAuthority();
-                        refUrl = refOrigin + "/";
+                        refUrl = baseToUse;
                     }
                 }
             } catch (Exception ignored) {
                 // ignore malformed base URL
             }
-            String effectiveType = isExtM3u ? "hls" : (streamTypeHint != null ? streamTypeHint : "");
-            enqueueCapturedStreamCandidate(trimmed, effectiveType, refUrl, refOrigin, isExtM3u, adSuspect, durationSec);
+            String effectiveType = "extm3u".equalsIgnoreCase(sniffKind)
+                    ? "hls"
+                    : ("mpd".equalsIgnoreCase(sniffKind) ? "dash" : (streamTypeHint != null ? streamTypeHint : ""));
+            enqueueCapturedStreamCandidate(trimmed, effectiveType, refUrl, refOrigin, bypass, adSuspect, durationSec);
         }
     }
 
@@ -1380,7 +1409,7 @@ public class InAppBrowserActivity extends Activity {
                 + "try{"
                 + "if(!window.sfStreamBridge||typeof window.sfStreamBridge.onCandidate!=='function')return;"
                 + "if(!window.__sfSeenUrls)window.__sfSeenUrls={};"
-                + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\/hls\\d*\\/|\\/m3u8\\/|\\/get_video|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#&=]|$)/i;"
+                + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\.webm|\\/hls\\d*\\/|\\/m3u8\\/|\\/get_video|\\/videoplayback|\\/urlset\\/|\\/manifest(?:\\/|\\.|\\?|$)|\\/playlist(?:\\/|\\.|\\?|$)|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#&=]|$)/i;"
                 + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|doubleclick|googlesyndication|analytics|preroll|pre-roll|vast|vpaid|popunder)/i;"
                 + "var emit=function(u,t,k,baseHref,adFlag,dur){"
                 + "  if(!u||typeof u!=='string')return;"
