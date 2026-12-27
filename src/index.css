@@ -140,6 +140,62 @@
   animation: sf-speed-nudge 680ms ease-in-out infinite;
 }
 
+@keyframes sf-skeleton-sweep {
+  0% {
+    transform: translate3d(-115%, 0, 0) skewX(-18deg);
+  }
+  100% {
+    transform: translate3d(215%, 0, 0) skewX(-18deg);
+  }
+}
+
+.animate-sf-skeleton-sweep {
+  animation: sf-skeleton-sweep 1.95s cubic-bezier(0.36, 0.08, 0.24, 1) infinite;
+}
+
+@keyframes sf-ambient-breathe {
+  0%, 100% {
+    opacity: 0.42;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.78;
+    transform: scale(1.06);
+  }
+}
+
+.animate-sf-ambient-breathe {
+  animation: sf-ambient-breathe 3.2s ease-in-out infinite;
+}
+
+@keyframes sf-eq-pulse {
+  0%, 100% {
+    transform: scaleY(0.38);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.animate-sf-eq-pulse {
+  animation: sf-eq-pulse 0.95s ease-in-out infinite;
+}
+
+@keyframes sf-skeleton-bone {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+.animate-sf-skeleton-bone {
+  animation: sf-skeleton-bone 1.7s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
