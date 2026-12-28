@@ -230,6 +230,15 @@ public class FloatingPipService extends Service {
     private static volatile String sSubtitleLocalModel = LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE;
     private static volatile String sSubtitleSenseVoicePrecision = SherpaLocalRecognizer.PRECISION_INT8;
     private static volatile String sSubtitleTinyAsrDecodeMode = TinyAsrLocalRecognizer.DECODE_ACCURATE;
+    private static volatile String sSubtitleOpenAsrQuant = OpenAsrLocalRecognizer.QUANT_Q4_K;
+    private static volatile String sSubtitleAsrLanguage = "ja";
+    private static volatile boolean sSubtitleAsrUseItn = false;
+    private static volatile int sSubtitleAsrThreads = 0;
+    private static volatile String sSubtitleVadMode = LiveSubtitleEngine.VAD_MODE_STANDARD;
+    private static volatile int sSubtitleStreamingChunkMs = 900;
+    private static volatile int sSubtitleStreamingOverlapMs = 320;
+    private static volatile String sSubtitleSyncStrategy = LiveSubtitleEngine.SYNC_STRATEGY_AUTO;
+    private static volatile int sSubtitleSyncOffsetMs = 0;
     private static volatile String sSubtitleJa = "";
     private static volatile String sSubtitleZh = "";
     private static volatile String sSubtitleStatus = "";
@@ -240,6 +249,9 @@ public class FloatingPipService extends Service {
     private static volatile boolean sSubtitleSyncBuffering = false;
     private static volatile int sSubtitleSyncLeadMs = 4200;
     private static volatile int sSubtitleMeasuredLatencyMs = 0;
+    private static volatile int sSubtitleMeasuredAsrMs = 0;
+    private static volatile int sSubtitleMeasuredTranslateMs = 0;
+    private static volatile float sSubtitleMeasuredRtf = 0f;
     private static volatile float sSubtitleKaraokeProgress = 0f;
     private static final ConcurrentHashMap<String, PiecewisePtsSeekMap> sPtsSeekMapCache = new ConcurrentHashMap<>();
 
@@ -387,6 +399,42 @@ public class FloatingPipService extends Service {
         return sSubtitleTinyAsrDecodeMode != null ? sSubtitleTinyAsrDecodeMode : TinyAsrLocalRecognizer.DECODE_ACCURATE;
     }
 
+    public static String getSubtitleOpenAsrQuant() {
+        return sSubtitleOpenAsrQuant != null ? sSubtitleOpenAsrQuant : OpenAsrLocalRecognizer.QUANT_Q4_K;
+    }
+
+    public static String getSubtitleAsrLanguage() {
+        return sSubtitleAsrLanguage != null ? sSubtitleAsrLanguage : "ja";
+    }
+
+    public static boolean isSubtitleAsrUseItn() {
+        return sSubtitleAsrUseItn;
+    }
+
+    public static int getSubtitleAsrThreads() {
+        return sSubtitleAsrThreads;
+    }
+
+    public static String getSubtitleVadMode() {
+        return sSubtitleVadMode != null ? sSubtitleVadMode : LiveSubtitleEngine.VAD_MODE_STANDARD;
+    }
+
+    public static int getSubtitleStreamingChunkMs() {
+        return sSubtitleStreamingChunkMs;
+    }
+
+    public static int getSubtitleStreamingOverlapMs() {
+        return sSubtitleStreamingOverlapMs;
+    }
+
+    public static String getSubtitleSyncStrategy() {
+        return sSubtitleSyncStrategy != null ? sSubtitleSyncStrategy : LiveSubtitleEngine.SYNC_STRATEGY_AUTO;
+    }
+
+    public static int getSubtitleSyncOffsetMs() {
+        return sSubtitleSyncOffsetMs;
+    }
+
     public static long getSubtitleSeq() {
         return sSubtitleSeq;
     }
@@ -409,6 +457,18 @@ public class FloatingPipService extends Service {
 
     public static int getSubtitleMeasuredLatencyMs() {
         return sSubtitleMeasuredLatencyMs;
+    }
+
+    public static int getSubtitleMeasuredAsrMs() {
+        return sSubtitleMeasuredAsrMs;
+    }
+
+    public static int getSubtitleMeasuredTranslateMs() {
+        return sSubtitleMeasuredTranslateMs;
+    }
+
+    public static float getSubtitleMeasuredRtf() {
+        return sSubtitleMeasuredRtf;
     }
 
     public static float getSubtitleKaraokeProgress() {
@@ -473,6 +533,52 @@ public class FloatingPipService extends Service {
             final String senseVoicePrecision,
             final String tinyAsrDecodeMode
     ) {
+        return setSubtitleConfigStatic(
+                enabled,
+                mode,
+                fontSize,
+                enginePref,
+                cloudProvider,
+                cloudEndpoint,
+                syncEnabled,
+                karaokeEnabled,
+                localModel,
+                senseVoicePrecision,
+                tinyAsrDecodeMode,
+                sSubtitleOpenAsrQuant,
+                sSubtitleAsrLanguage,
+                sSubtitleAsrUseItn,
+                sSubtitleAsrThreads,
+                sSubtitleVadMode,
+                sSubtitleStreamingChunkMs,
+                sSubtitleStreamingOverlapMs,
+                sSubtitleSyncStrategy,
+                sSubtitleSyncOffsetMs
+        );
+    }
+
+    public static boolean setSubtitleConfigStatic(
+            final boolean enabled,
+            final String mode,
+            final String fontSize,
+            final String enginePref,
+            final String cloudProvider,
+            final String cloudEndpoint,
+            final boolean syncEnabled,
+            final boolean karaokeEnabled,
+            final String localModel,
+            final String senseVoicePrecision,
+            final String tinyAsrDecodeMode,
+            final String openAsrQuant,
+            final String asrLanguage,
+            final boolean asrUseItn,
+            final int asrThreads,
+            final String vadMode,
+            final int streamingChunkMs,
+            final int streamingOverlapMs,
+            final String syncStrategy,
+            final int syncOffsetMs
+    ) {
         sSubtitleEnabled = enabled;
         if ("zh".equals(mode) || "ja".equals(mode) || "bilingual".equals(mode)) {
             sSubtitleMode = mode;
@@ -498,6 +604,23 @@ public class FloatingPipService extends Service {
         if (tinyAsrDecodeMode != null && !tinyAsrDecodeMode.isEmpty()) {
             sSubtitleTinyAsrDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(tinyAsrDecodeMode);
         }
+        if (openAsrQuant != null && !openAsrQuant.isEmpty()) {
+            sSubtitleOpenAsrQuant = OpenAsrLocalRecognizer.normalizeQuant(openAsrQuant);
+        }
+        if (asrLanguage != null && !asrLanguage.isEmpty()) {
+            sSubtitleAsrLanguage = SherpaLocalRecognizer.normalizeLanguage(asrLanguage);
+        }
+        sSubtitleAsrUseItn = asrUseItn;
+        sSubtitleAsrThreads = Math.max(0, Math.min(6, asrThreads));
+        if (vadMode != null && !vadMode.isEmpty()) {
+            sSubtitleVadMode = LiveSubtitleEngine.normalizeVadMode(vadMode);
+        }
+        sSubtitleStreamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(streamingChunkMs);
+        sSubtitleStreamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(streamingOverlapMs);
+        if (syncStrategy != null && !syncStrategy.isEmpty()) {
+            sSubtitleSyncStrategy = LiveSubtitleEngine.normalizeSyncStrategy(syncStrategy);
+        }
+        sSubtitleSyncOffsetMs = LiveSubtitleEngine.clampSyncOffsetMs(syncOffsetMs);
         sSubtitleSyncEnabled = syncEnabled;
         sSubtitleKaraokeEnabled = karaokeEnabled;
         final FloatingPipService inst = sInstance;
@@ -4786,7 +4909,16 @@ public class FloatingPipService extends Service {
                         sSubtitleCloudEndpoint,
                         sSubtitleLocalModel,
                         sSubtitleSenseVoicePrecision,
-                        sSubtitleTinyAsrDecodeMode
+                        sSubtitleTinyAsrDecodeMode,
+                        sSubtitleOpenAsrQuant,
+                        sSubtitleAsrLanguage,
+                        sSubtitleAsrUseItn,
+                        sSubtitleAsrThreads,
+                        sSubtitleVadMode,
+                        sSubtitleStreamingChunkMs,
+                        sSubtitleStreamingOverlapMs,
+                        sSubtitleSyncStrategy,
+                        sSubtitleSyncOffsetMs
                 );
                 subtitleEngine.setEnabled(sSubtitleEnabled);
                 if (sSubtitleEnabled) {
@@ -5139,7 +5271,16 @@ public class FloatingPipService extends Service {
                 sSubtitleCloudEndpoint,
                 sSubtitleLocalModel,
                 sSubtitleSenseVoicePrecision,
-                sSubtitleTinyAsrDecodeMode
+                sSubtitleTinyAsrDecodeMode,
+                sSubtitleOpenAsrQuant,
+                sSubtitleAsrLanguage,
+                sSubtitleAsrUseItn,
+                sSubtitleAsrThreads,
+                sSubtitleVadMode,
+                sSubtitleStreamingChunkMs,
+                sSubtitleStreamingOverlapMs,
+                sSubtitleSyncStrategy,
+                sSubtitleSyncOffsetMs
         );
     }
 
@@ -5171,7 +5312,16 @@ public class FloatingPipService extends Service {
                     sSubtitleCloudEndpoint,
                     sSubtitleLocalModel,
                     sSubtitleSenseVoicePrecision,
-                    sSubtitleTinyAsrDecodeMode
+                    sSubtitleTinyAsrDecodeMode,
+                    sSubtitleOpenAsrQuant,
+                    sSubtitleAsrLanguage,
+                    sSubtitleAsrUseItn,
+                    sSubtitleAsrThreads,
+                    sSubtitleVadMode,
+                    sSubtitleStreamingChunkMs,
+                    sSubtitleStreamingOverlapMs,
+                    sSubtitleSyncStrategy,
+                    sSubtitleSyncOffsetMs
             );
             subtitleEngine.setEnabled(enabled);
         }
@@ -5425,6 +5575,9 @@ public class FloatingPipService extends Service {
         if (subtitleEngine == null || exoPlayer == null) return;
         sSubtitleSyncLeadMs = subtitleEngine.getTargetLeadMs();
         sSubtitleMeasuredLatencyMs = subtitleEngine.getMeasuredLatencyMs();
+        sSubtitleMeasuredAsrMs = subtitleEngine.getMeasuredAsrMs();
+        sSubtitleMeasuredTranslateMs = subtitleEngine.getMeasuredTranslateMs();
+        sSubtitleMeasuredRtf = subtitleEngine.getMeasuredRtf();
 
         if (!canUseLookAheadSync()) {
             if (shadowSubtitlePlayer != null) {
@@ -5447,11 +5600,16 @@ public class FloatingPipService extends Service {
         long dur = 0L;
         boolean mainPlaying = false;
         long shadowPos = 0L;
+        float mainSpeed = 1.0f;
         try {
             mainPos = Math.max(0L, exoPlayer.getCurrentPosition());
             dur = exoPlayer.getDuration();
             mainPlaying = exoPlayer.isPlaying();
             shadowPos = Math.max(0L, shadowSubtitlePlayer.getCurrentPosition());
+            float sp = exoPlayer.getPlaybackParameters().speed;
+            if (sp >= 0.25f && sp <= 4.0f) {
+                mainSpeed = sp;
+            }
         } catch (Exception ignored) {
             return;
         }
@@ -5474,17 +5632,18 @@ public class FloatingPipService extends Service {
         }
 
         if (!mainPlaying) {
-            // Pause shadow once lead window is filled so paused videos never waste cloud quota
+            // Pause shadow once lead window is filled so paused videos never waste CPU/quota
             try {
                 boolean needFill = leadMs < targetLead - 250L;
-                shadowSubtitlePlayer.setPlaybackSpeed(needFill ? 1.25f : 1.0f);
+                shadowSubtitlePlayer.setPlaybackSpeed(needFill ? Math.min(1.28f, Math.max(1.08f, mainSpeed * 1.2f)) : mainSpeed);
                 shadowSubtitlePlayer.setPlayWhenReady(needFill);
             } catch (Exception ignored) {
             }
             return;
         }
 
-        if (leadMs < -1800L || leadMs > targetLead + 4200L) {
+        long driftMs = (long) targetLead - leadMs;
+        if (leadMs < -2000L || leadMs > targetLead + 4600L) {
             // Only hard-seek shadow after real drift/recovery; keep target close so no dialogue is skipped
             long desired = mainPos + Math.min(1800L, targetLead);
             if (dur > 0L && dur != C.TIME_UNSET) {
@@ -5492,26 +5651,36 @@ public class FloatingPipService extends Service {
             }
             try {
                 shadowSubtitlePlayer.seekTo(Math.max(0L, desired));
-                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
+                shadowSubtitlePlayer.setPlaybackSpeed(Math.min(2.5f, mainSpeed * 1.28f));
                 shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
-        } else if (leadMs < targetLead - 350L) {
-            // Smooth silent 1.28x catch-up builds look-ahead headroom without skipping a single word
+        } else if (leadMs > targetLead + 2400L) {
+            // Too far ahead even after gentle slow-down; pause shadow until main playhead catches up
             try {
-                shadowSubtitlePlayer.setPlaybackSpeed(1.28f);
-                shadowSubtitlePlayer.setPlayWhenReady(true);
-            } catch (Exception ignored) {
-            }
-        } else if (leadMs > targetLead + 950L) {
-            try {
-                shadowSubtitlePlayer.setPlaybackSpeed(1.0f);
+                shadowSubtitlePlayer.setPlaybackSpeed(mainSpeed);
                 shadowSubtitlePlayer.setPlayWhenReady(false);
+            } catch (Exception ignored) {
+            }
+        } else if (driftMs > 220L) {
+            // Smooth proportional catch-up (1.06x..1.32x) — never drops words or jars audio buffers
+            float ratio = Math.max(1.06f, Math.min(1.32f, 1.0f + (driftMs / 4200f)));
+            try {
+                shadowSubtitlePlayer.setPlaybackSpeed(Math.min(2.6f, mainSpeed * ratio));
+                shadowSubtitlePlayer.setPlayWhenReady(true);
+            } catch (Exception ignored) {
+            }
+        } else if (driftMs < -220L) {
+            // Smooth proportional slow-down (0.78x..0.94x) — eliminates harsh pause/resume jitter
+            float ratio = Math.max(0.78f, Math.min(0.94f, 1.0f + (driftMs / 4800f)));
+            try {
+                shadowSubtitlePlayer.setPlaybackSpeed(Math.max(0.5f, mainSpeed * ratio));
+                shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }
         } else {
             try {
-                shadowSubtitlePlayer.setPlaybackSpeed(1.0f);
+                shadowSubtitlePlayer.setPlaybackSpeed(mainSpeed);
                 shadowSubtitlePlayer.setPlayWhenReady(true);
             } catch (Exception ignored) {
             }

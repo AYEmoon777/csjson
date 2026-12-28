@@ -41,9 +41,13 @@ public final class SherpaLocalRecognizer {
     public static final String PRECISION_INT8 = "int8";
     public static final String PRECISION_FP32 = "fp32";
 
+    public static final String VARIANT_OFFICIAL = "official";
+    public static final String VARIANT_ANIME_JA = "anime_ja";
+
     // Official FunAudioLLM SenseVoiceSmall (2024-07-17) — exact same model as Cloud SenseVoice.
     // NOTE: Do NOT use 2025-09-09 (WSYue-ASR), which was fine-tuned on 21,800h Cantonese and degrades Japanese.
     private static final String MODEL_SUBDIR = "subtitle-models/sensevoice-ja-official-20240717";
+    private static final String ANIME_JA_SUBDIR = "subtitle-models/sensevoice-anime-ja";
     private static final String LEGACY_MODEL_SUBDIR = "subtitle-models/sensevoice";
     private static final String MODEL_FILE_NAME_INT8 = "model.int8.onnx";
     private static final String MODEL_FILE_NAME_FP32 = "model.onnx";
@@ -81,6 +85,7 @@ public final class SherpaLocalRecognizer {
     private static volatile int sDownloadProgress = 0;
     private static volatile String sDownloadStatus = "";
     private static volatile String sDownloadingPrecision = PRECISION_INT8;
+    private static volatile String sDownloadingVariant = VARIANT_OFFICIAL;
     private static volatile Thread sDownloadThread = null;
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
     private static volatile Boolean sLibraryAvailableCache = null;
@@ -91,7 +96,12 @@ public final class SherpaLocalRecognizer {
 
     private final Object nativeLock = new Object();
     private Object recognizerObj = null;
+    private String initializedVariant = VARIANT_OFFICIAL;
     private String initializedPrecision = PRECISION_INT8;
+    private String initializedLanguage = "ja";
+    private boolean initializedUseItn = false;
+    private int initializedRequestedThreads = 0;
+    private String initializedProviderPref = "auto";
     private String activeProvider = "cpu";
     private int activeThreads = 2;
     private float[] scratchSamples = null;
@@ -111,6 +121,29 @@ public final class SherpaLocalRecognizer {
     public static String normalizePrecision(String raw) {
         if (PRECISION_FP32.equalsIgnoreCase(raw)) return PRECISION_FP32;
         return PRECISION_INT8;
+    }
+
+    public static String normalizeVariant(String raw) {
+        if (VARIANT_ANIME_JA.equalsIgnoreCase(raw) || "sensevoice_anime_ja".equalsIgnoreCase(raw)) {
+            return VARIANT_ANIME_JA;
+        }
+        return VARIANT_OFFICIAL;
+    }
+
+    public static String normalizeLanguage(String raw) {
+        if (raw == null || raw.trim().isEmpty()) return "ja";
+        String low = raw.trim().toLowerCase(Locale.ROOT);
+        if ("auto".equals(low) || "ja".equals(low) || "zh".equals(low)
+                || "en".equals(low) || "ko".equals(low) || "yue".equals(low)) {
+            return low;
+        }
+        return "ja";
+    }
+
+    public static String normalizeProviderPref(String raw) {
+        if ("cpu".equalsIgnoreCase(raw)) return "cpu";
+        if ("xnnpack".equalsIgnoreCase(raw)) return "xnnpack";
+        return "auto";
     }
 
     public static void addDownloadListener(DownloadListener listener) {
@@ -154,20 +187,33 @@ public final class SherpaLocalRecognizer {
     }
 
     public static File getModelDir(Context context) {
-        return new File(context.getApplicationContext().getFilesDir(), MODEL_SUBDIR);
+        return getModelDir(context, VARIANT_OFFICIAL);
+    }
+
+    public static File getModelDir(Context context, String variant) {
+        String sub = VARIANT_ANIME_JA.equals(normalizeVariant(variant)) ? ANIME_JA_SUBDIR : MODEL_SUBDIR;
+        return new File(context.getApplicationContext().getFilesDir(), sub);
     }
 
     public static File getModelFile(Context context) {
-        return getModelFile(context, PRECISION_INT8);
+        return getModelFile(context, PRECISION_INT8, VARIANT_OFFICIAL);
     }
 
     public static File getModelFile(Context context, String precision) {
+        return getModelFile(context, precision, VARIANT_OFFICIAL);
+    }
+
+    public static File getModelFile(Context context, String precision, String variant) {
         String p = normalizePrecision(precision);
-        return new File(getModelDir(context), PRECISION_FP32.equals(p) ? MODEL_FILE_NAME_FP32 : MODEL_FILE_NAME_INT8);
+        return new File(getModelDir(context, variant), PRECISION_FP32.equals(p) ? MODEL_FILE_NAME_FP32 : MODEL_FILE_NAME_INT8);
     }
 
     public static File getTokensFile(Context context) {
-        return new File(getModelDir(context), TOKENS_FILE_NAME);
+        return getTokensFile(context, VARIANT_OFFICIAL);
+    }
+
+    public static File getTokensFile(Context context, String variant) {
+        return new File(getModelDir(context, variant), TOKENS_FILE_NAME);
     }
 
     private static long minBytesForPrecision(String precision) {
@@ -198,24 +244,42 @@ public final class SherpaLocalRecognizer {
     }
 
     public static boolean isModelDownloaded(Context context) {
-        return isModelDownloaded(context, PRECISION_INT8) || isModelDownloaded(context, PRECISION_FP32);
+        return isModelDownloaded(context, PRECISION_INT8, VARIANT_OFFICIAL)
+                || isModelDownloaded(context, PRECISION_FP32, VARIANT_OFFICIAL);
     }
 
     public static boolean isModelDownloaded(Context context, String precision) {
+        return isModelDownloaded(context, precision, VARIANT_OFFICIAL);
+    }
+
+    public static boolean isModelDownloaded(Context context, String precision, String variant) {
         if (context == null) return false;
         cleanupLegacyCantoneseModelIfPresent(context);
-        File model = getModelFile(context, precision);
-        File tokens = getTokensFile(context);
-        return model.isFile() && model.length() >= minBytesForPrecision(precision)
-                && tokens.isFile() && tokens.length() >= MIN_TOKENS_BYTES;
+        File model = getModelFile(context, precision, variant);
+        File tokens = getTokensFile(context, variant);
+        // Anime-JA shares the exact same 25,055-token SenseVoice BPE vocab as Official; allow official tokens fallback
+        boolean tokensOk = (tokens.isFile() && tokens.length() >= MIN_TOKENS_BYTES)
+                || (VARIANT_ANIME_JA.equals(normalizeVariant(variant))
+                && getTokensFile(context, VARIANT_OFFICIAL).isFile()
+                && getTokensFile(context, VARIANT_OFFICIAL).length() >= MIN_TOKENS_BYTES);
+        return model.isFile() && model.length() >= minBytesForPrecision(precision) && tokensOk;
+    }
+
+    public static boolean isAnyVariantModelDownloaded(Context context, String variant) {
+        return isModelDownloaded(context, PRECISION_INT8, variant)
+                || isModelDownloaded(context, PRECISION_FP32, variant);
     }
 
     public static long getDownloadedSizeBytes(Context context) {
+        return getDownloadedSizeBytesForVariant(context, VARIANT_OFFICIAL);
+    }
+
+    public static long getDownloadedSizeBytesForVariant(Context context, String variant) {
         if (context == null) return 0L;
         long total = 0L;
-        File int8 = getModelFile(context, PRECISION_INT8);
-        File fp32 = getModelFile(context, PRECISION_FP32);
-        File tokens = getTokensFile(context);
+        File int8 = getModelFile(context, PRECISION_INT8, variant);
+        File fp32 = getModelFile(context, PRECISION_FP32, variant);
+        File tokens = getTokensFile(context, variant);
         if (int8.isFile()) total += int8.length();
         if (fp32.isFile()) total += fp32.length();
         if (tokens.isFile()) total += tokens.length();
@@ -223,10 +287,14 @@ public final class SherpaLocalRecognizer {
     }
 
     public static long getDownloadedSizeBytes(Context context, String precision) {
+        return getDownloadedSizeBytes(context, precision, VARIANT_OFFICIAL);
+    }
+
+    public static long getDownloadedSizeBytes(Context context, String precision, String variant) {
         if (context == null) return 0L;
         long total = 0L;
-        File model = getModelFile(context, precision);
-        File tokens = getTokensFile(context);
+        File model = getModelFile(context, precision, variant);
+        File tokens = getTokensFile(context, variant);
         if (model.isFile()) total += model.length();
         if (tokens.isFile()) total += tokens.length();
         return total;
@@ -234,6 +302,10 @@ public final class SherpaLocalRecognizer {
 
     public static String getDownloadingPrecision() {
         return sDownloadingPrecision;
+    }
+
+    public static String getDownloadingVariant() {
+        return sDownloadingVariant != null ? sDownloadingVariant : VARIANT_OFFICIAL;
     }
 
     public static boolean isDownloading() {
@@ -258,33 +330,39 @@ public final class SherpaLocalRecognizer {
     }
 
     public static boolean deleteModel(Context context) {
-        return deleteModel(context, null);
+        return deleteModel(context, null, VARIANT_OFFICIAL);
     }
 
     public static boolean deleteModel(Context context, String precisionOrNullForAll) {
+        return deleteModel(context, precisionOrNullForAll, VARIANT_OFFICIAL);
+    }
+
+    public static boolean deleteModel(Context context, String precisionOrNullForAll, String variantRaw) {
         if (context == null) return false;
+        String variant = normalizeVariant(variantRaw);
+        String varTag = VARIANT_ANIME_JA.equals(variant) ? "Anime-JA" : "SenseVoice";
         cancelDownload(context);
         sLegacyCleaned.set(false);
         cleanupLegacyCantoneseModelIfPresent(context);
-        File dir = getModelDir(context);
+        File dir = getModelDir(context, variant);
         boolean ok = true;
         if (precisionOrNullForAll != null && !precisionOrNullForAll.trim().isEmpty()) {
             String p = normalizePrecision(precisionOrNullForAll);
-            File target = getModelFile(context, p);
+            File target = getModelFile(context, p, variant);
             if (target.isFile() && !target.delete()) {
                 ok = false;
             }
             // Keep tokens.txt if the other precision weight is still installed
             String other = PRECISION_FP32.equals(p) ? PRECISION_INT8 : PRECISION_FP32;
-            if (!isModelDownloaded(context, other)) {
-                File tokens = getTokensFile(context);
+            if (!isModelDownloaded(context, other, variant)) {
+                File tokens = getTokensFile(context, variant);
                 if (tokens.isFile()) {
                     //noinspection ResultOfMethodCallIgnored
                     tokens.delete();
                 }
             }
             sDownloadProgress = 0;
-            notifyDownloadListeners(context, "已清理 SenseVoice " + (PRECISION_FP32.equals(p) ? "FP32" : "INT8") + " 模型");
+            notifyDownloadListeners(context, "已清理 " + varTag + " " + (PRECISION_FP32.equals(p) ? "FP32" : "INT8") + " 模型");
             return ok;
         }
         if (dir.isDirectory()) {
@@ -298,42 +376,58 @@ public final class SherpaLocalRecognizer {
             }
         }
         sDownloadProgress = 0;
-        notifyDownloadListeners(context, "已清理本地日语模型");
+        notifyDownloadListeners(context, "已清理 " + varTag + " 本地模型");
         return ok;
     }
 
     public static boolean startModelDownload(final Context context) {
-        return startModelDownload(context, PRECISION_INT8);
+        return startModelDownload(context, PRECISION_INT8, VARIANT_OFFICIAL, null, null);
     }
 
     public static boolean startModelDownload(final Context context, final String rawPrecision) {
+        return startModelDownload(context, rawPrecision, VARIANT_OFFICIAL, null, null);
+    }
+
+    public static boolean startModelDownload(
+            final Context context,
+            final String rawPrecision,
+            final String rawVariant,
+            final String customModelUrl,
+            final String githubRepoSlug
+    ) {
         if (context == null) return false;
+        final String variant = normalizeVariant(rawVariant);
+        final boolean isAnime = VARIANT_ANIME_JA.equals(variant);
         final String precision = normalizePrecision(rawPrecision);
         final boolean isFp32 = PRECISION_FP32.equals(precision);
-        final String label = isFp32 ? "FP32 (~894MB)" : "INT8 (~228MB)";
+        final String label = (isAnime ? "Anime-JA " : "SenseVoice ") + (isFp32 ? "FP32 (~894MB)" : "INT8 (~228MB)");
         final Context appCtx = context.getApplicationContext();
-        if (isModelDownloaded(appCtx, precision)) {
+        if (isModelDownloaded(appCtx, precision, variant)) {
             sDownloadProgress = 100;
-            notifyDownloadListeners(appCtx, "离线日语模型 " + label + " 已就绪");
+            notifyDownloadListeners(appCtx, label + " 已就绪");
             return true;
         }
         if (!sDownloading.compareAndSet(false, true)) {
             return true;
         }
         sDownloadingPrecision = precision;
+        sDownloadingVariant = variant;
         sCancelRequested.set(false);
         sDownloadProgress = 0;
-        notifyDownloadListeners(appCtx, "正在连接模型镜像源...");
+        notifyDownloadListeners(appCtx, "正在连接 " + label + " 镜像源...");
+
+        final String trimmedCustomUrl = customModelUrl != null ? customModelUrl.trim() : "";
+        final String trimmedRepo = githubRepoSlug != null ? githubRepoSlug.trim() : "";
 
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    File dir = getModelDir(appCtx);
+                    File dir = getModelDir(appCtx, variant);
                     if (!dir.exists() && !dir.mkdirs()) {
                         throw new IOException("无法创建模型存储目录");
                     }
-                    File tokensFile = getTokensFile(appCtx);
+                    File tokensFile = getTokensFile(appCtx, variant);
                     if (!tokensFile.isFile() || tokensFile.length() < MIN_TOKENS_BYTES) {
                         notifyDownloadListeners(appCtx, "正在下载词表 (tokens.txt)...");
                         downloadWithMirrors(TOKENS_URLS, tokensFile, MIN_TOKENS_BYTES, 320_000L, 0, 2, label, appCtx);
@@ -342,12 +436,30 @@ public final class SherpaLocalRecognizer {
                         notifyDownloadListeners(appCtx, "已取消下载");
                         return;
                     }
-                    File modelFile = getModelFile(appCtx, precision);
+                    File modelFile = getModelFile(appCtx, precision, variant);
                     long minBytes = minBytesForPrecision(precision);
                     long estBytes = estimatedBytesForPrecision(precision);
-                    String[] urls = isFp32 ? MODEL_URLS_FP32 : MODEL_URLS_INT8;
+                    String[] urls;
+                    if (isAnime) {
+                        java.util.ArrayList<String> list = new java.util.ArrayList<>();
+                        if (trimmedCustomUrl.startsWith("http://") || trimmedCustomUrl.startsWith("https://")) {
+                            list.add(trimmedCustomUrl);
+                        }
+                        String fileName = isFp32 ? MODEL_FILE_NAME_FP32 : MODEL_FILE_NAME_INT8;
+                        if (!trimmedRepo.isEmpty() && trimmedRepo.contains("/")) {
+                            String ghDirect = "https://github.com/" + trimmedRepo + "/releases/download/models-sensevoice-anime-ja/" + fileName;
+                            list.add("https://gh-proxy.com/" + ghDirect);
+                            list.add(ghDirect);
+                        }
+                        if (list.isEmpty()) {
+                            throw new IOException("请先在仓库运行「Export SenseVoice Anime-JA」动作生成 ONNX Release，或在下方粘贴自托管 ONNX 链接");
+                        }
+                        urls = list.toArray(new String[0]);
+                    } else {
+                        urls = isFp32 ? MODEL_URLS_FP32 : MODEL_URLS_INT8;
+                    }
                     if (!modelFile.isFile() || modelFile.length() < minBytes) {
-                        notifyDownloadListeners(appCtx, "正在下载 SenseVoice " + label + "...");
+                        notifyDownloadListeners(appCtx, "正在下载 " + label + "...");
                         downloadWithMirrors(urls, modelFile, minBytes, estBytes, 2, 98, label, appCtx);
                     }
                     if (sCancelRequested.get()) {
@@ -356,7 +468,7 @@ public final class SherpaLocalRecognizer {
                     }
                     sDownloadProgress = 100;
                     sDownloading.set(false);
-                    notifyDownloadListeners(appCtx, "SenseVoice " + label + " 已就绪，正在启动本地识别...");
+                    notifyDownloadListeners(appCtx, label + " 已就绪，正在启动本地识别...");
                 } catch (Exception e) {
                     sDownloading.set(false);
                     String msg = sCancelRequested.get()
@@ -655,18 +767,54 @@ public final class SherpaLocalRecognizer {
         return avgRtf;
     }
 
+    public String getInitializedVariant() {
+        synchronized (nativeLock) {
+            return initializedVariant;
+        }
+    }
+
     public boolean initIfReady(Context context) {
-        return initIfReady(context, PRECISION_INT8);
+        return initIfReady(context, PRECISION_INT8, VARIANT_OFFICIAL, "ja", false, 0, "auto");
     }
 
     public boolean initIfReady(Context context, String requestedPrecision) {
+        return initIfReady(context, requestedPrecision, VARIANT_OFFICIAL, "ja", false, 0, "auto");
+    }
+
+    public boolean initIfReady(
+            Context context,
+            String requestedPrecision,
+            String requestedVariant,
+            String languageRaw,
+            boolean useItn,
+            int requestedThreadsRaw,
+            String providerPrefRaw
+    ) {
+        String desiredVariant = normalizeVariant(requestedVariant);
         String desired = normalizePrecision(requestedPrecision);
-        // If requested precision isn't downloaded yet but the other precision is, use what's available
-        String effective = isModelDownloaded(context, desired)
+        // Resolve effective variant & precision gracefully if desired file is missing
+        String effectiveVariant = isAnyVariantModelDownloaded(context, desiredVariant)
+                ? desiredVariant
+                : (isAnyVariantModelDownloaded(context, VARIANT_OFFICIAL) ? VARIANT_OFFICIAL : desiredVariant);
+        String effective = isModelDownloaded(context, desired, effectiveVariant)
                 ? desired
-                : (isModelDownloaded(context, PRECISION_INT8) ? PRECISION_INT8 : (isModelDownloaded(context, PRECISION_FP32) ? PRECISION_FP32 : desired));
+                : (isModelDownloaded(context, PRECISION_INT8, effectiveVariant)
+                ? PRECISION_INT8
+                : (isModelDownloaded(context, PRECISION_FP32, effectiveVariant) ? PRECISION_FP32 : desired));
+        String effectiveLang = normalizeLanguage(languageRaw);
+        int clampedReqThreads = Math.max(0, Math.min(6, requestedThreadsRaw));
+        String effectiveProvPref = normalizeProviderPref(providerPrefRaw);
+
         synchronized (nativeLock) {
-            if (recognizerObj != null && effective.equals(initializedPrecision)) return true;
+            if (recognizerObj != null
+                    && effectiveVariant.equals(initializedVariant)
+                    && effective.equals(initializedPrecision)
+                    && effectiveLang.equals(initializedLanguage)
+                    && useItn == initializedUseItn
+                    && clampedReqThreads == initializedRequestedThreads
+                    && effectiveProvPref.equals(initializedProviderPref)) {
+                return true;
+            }
             if (recognizerObj != null) {
                 release();
             }
@@ -675,21 +823,32 @@ public final class SherpaLocalRecognizer {
                 lastInitError = "当前安装包未包含 Sherpa-ONNX 离线库";
                 return false;
             }
-            if (!isModelDownloaded(context, effective)) {
-                lastInitError = "尚未下载离线日语模型";
+            if (!isModelDownloaded(context, effective, effectiveVariant)) {
+                lastInitError = VARIANT_ANIME_JA.equals(effectiveVariant)
+                        ? "尚未下载 SenseVoice Anime-JA 模型"
+                        : "尚未下载离线日语模型";
                 return false;
             }
             try {
-                File modelFile = getModelFile(context, effective);
-                File tokensFile = getTokensFile(context);
+                File modelFile = getModelFile(context, effective, effectiveVariant);
+                File tokensFile = getTokensFile(context, effectiveVariant);
+                if (!tokensFile.isFile() || tokensFile.length() < MIN_TOKENS_BYTES) {
+                    tokensFile = getTokensFile(context, VARIANT_OFFICIAL);
+                }
                 boolean isFp32 = PRECISION_FP32.equals(effective);
-                int threads = computeOptimalThreads(effective, Runtime.getRuntime().availableProcessors());
+                int threads = clampedReqThreads > 0
+                        ? clampedReqThreads
+                        : computeOptimalThreads(effective, Runtime.getRuntime().availableProcessors());
 
-                // For FP32 (894MB) try XNNPACK first for faster ARM NEON FP32 kernels, falling back cleanly to CPU.
-                // For INT8 (228MB) prefer CPU directly so ONNX Runtime uses optimized quantized MLAS kernels.
-                String[] providerCandidates = isFp32
-                        ? new String[]{"xnnpack", "cpu"}
-                        : new String[]{"cpu"};
+                // For FP32 (894MB) try XNNPACK first unless user pinned CPU; for INT8 prefer MLAS CPU.
+                String[] providerCandidates;
+                if ("cpu".equals(effectiveProvPref)) {
+                    providerCandidates = new String[]{"cpu"};
+                } else if ("xnnpack".equals(effectiveProvPref)) {
+                    providerCandidates = new String[]{"xnnpack", "cpu"};
+                } else {
+                    providerCandidates = isFp32 ? new String[]{"xnnpack", "cpu"} : new String[]{"cpu"};
+                }
 
                 Throwable lastProviderErr = null;
                 for (String candidate : providerCandidates) {
@@ -705,9 +864,9 @@ public final class SherpaLocalRecognizer {
                         Class<?> svCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig");
                         Object svCfg = svCls.getDeclaredConstructor().newInstance();
                         svCls.getMethod("setModel", String.class).invoke(svCfg, modelFile.getAbsolutePath());
-                        svCls.getMethod("setLanguage", String.class).invoke(svCfg, "ja");
-                        // Disable ITN so SenseVoice neither injects punctuation nor converts spoken numbers to Chinese numerals
-                        svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, false);
+                        // Sherpa-ONNX expects empty string "" for auto language detection
+                        svCls.getMethod("setLanguage", String.class).invoke(svCfg, "auto".equals(effectiveLang) ? "" : effectiveLang);
+                        svCls.getMethod("setUseInverseTextNormalization", boolean.class).invoke(svCfg, useItn);
 
                         Class<?> modelCls = Class.forName("com.k2fsa.sherpa.onnx.OfflineModelConfig");
                         Object modelCfg = modelCls.getDeclaredConstructor().newInstance();
@@ -767,7 +926,12 @@ public final class SherpaLocalRecognizer {
                         acceptWaveformMethod = aWave;
                         releaseStreamMethod = rStream;
                         getTextMethod = gText;
+                        initializedVariant = effectiveVariant;
                         initializedPrecision = effective;
+                        initializedLanguage = effectiveLang;
+                        initializedUseItn = useItn;
+                        initializedRequestedThreads = clampedReqThreads;
+                        initializedProviderPref = effectiveProvPref;
                         activeProvider = candidate;
                         activeThreads = threads;
                         avgRtf = 0f;
@@ -902,7 +1066,7 @@ public final class SherpaLocalRecognizer {
                 sLastInferMs = inferMs;
                 sLastAvgRtf = nextAvg;
 
-                return cleanSenseVoiceText(raw);
+                return cleanSenseVoiceText(raw, initializedUseItn);
             } catch (Throwable ignored) {
                 return "";
             } finally {
@@ -938,6 +1102,24 @@ public final class SherpaLocalRecognizer {
         }
     }
 
+    public static String cleanKeepPunctuation(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        String noTags = SENSEVOICE_TAG_PATTERN.matcher(raw).replaceAll(" ");
+        StringBuilder sb = new StringBuilder(noTags.length());
+        for (int i = 0; i < noTags.length(); i++) {
+            char c = noTags.charAt(i);
+            if (Character.isSurrogate(c) || (c >= '\u2600' && c <= '\u27BF')) {
+                continue;
+            }
+            sb.append(c);
+        }
+        return sb.toString()
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
     public static String stripSubtitlePunctuation(String raw) {
         if (raw == null || raw.isEmpty()) return "";
         String noTags = SENSEVOICE_TAG_PATTERN.matcher(raw).replaceAll(" ");
@@ -959,8 +1141,8 @@ public final class SherpaLocalRecognizer {
                 .trim();
     }
 
-    private static String cleanSenseVoiceText(String raw) {
-        String cleaned = stripSubtitlePunctuation(raw);
+    private static String cleanSenseVoiceText(String raw, boolean keepPunctuation) {
+        String cleaned = keepPunctuation ? cleanKeepPunctuation(raw) : stripSubtitlePunctuation(raw);
         if (cleaned.isEmpty()) return "";
         String low = cleaned.toLowerCase(Locale.ROOT);
         if (low.contains("subtitles by")

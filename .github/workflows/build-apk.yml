@@ -235,6 +235,95 @@ jobs:
           ls -lh "$ARM64_SO" "$ARM32_SO"
           rm -rf "$TINYASR_SRC"
 
+      - name: Restore cached OpenASR native library (libopenasr_jni.so)
+        id: openasr-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/openasr-jni
+          key: openasr-jni-v1-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
+
+      - name: Build OpenASR native JNI library (arm64-v8a)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ARM64_SO=".cache/openasr-jni/arm64-v8a/libopenasr_jni.so"
+          if [ -f "$ARM64_SO" ] && [ "$(stat -c%s "$ARM64_SO" 2>/dev/null || echo 0)" -gt 200000 ]; then
+            echo "Reusing cached OpenASR native JNI library:"
+            ls -lh "$ARM64_SO"
+            exit 0
+          fi
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+          NDK_DIR=""
+          NDK_SDK_LATEST=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          for candidate in \
+            "${ANDROID_NDK_LATEST_HOME:-}" \
+            "${ANDROID_NDK_HOME:-}" \
+            "${ANDROID_NDK_ROOT:-}" \
+            "$NDK_SDK_LATEST"; do
+            if [ -n "$candidate" ] && [ -d "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+              NDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ]; then
+            sdkmanager "ndk;26.3.11579264"
+            NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Building OpenASR (QuintinShaw/openasr) with Android NDK: $NDK_DIR"
+
+          OPENASR_COMMIT="61630a0c177367fdf5634dcb0f13b39edd4a5326"
+          OPENASR_SRC="/tmp/openasr-src"
+          rm -rf "$OPENASR_SRC"
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/QuintinShaw/openasr.git "$OPENASR_SRC"
+          git -C "$OPENASR_SRC" fetch --depth 1 origin "$OPENASR_COMMIT"
+          git -C "$OPENASR_SRC" checkout -q FETCH_HEAD
+          git -C "$OPENASR_SRC" submodule update --init --recursive --depth 1
+
+          mkdir -p .cache/openasr-jni/arm64-v8a
+          (
+            cd "$OPENASR_SRC"
+            ANDROID_NDK_HOME="$NDK_DIR" \
+            ANDROID_NDK_ROOT="$NDK_DIR" \
+            OPENASR_ANDROID_ABI="arm64-v8a" \
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++" \
+            AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
+            cargo build --release -p openasr-ffi --target aarch64-linux-android
+          )
+
+          "$TOOLCHAIN/aarch64-linux-android24-clang++" \
+            -shared -fPIC -O3 \
+            -I"$OPENASR_SRC/crates/openasr-ffi/include" \
+            -x c android-assets/native/openasr-jni/openasr_jni.c \
+            "$OPENASR_SRC/target/aarch64-linux-android/release/libopenasr_ffi.a" \
+            -static-libstdc++ \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/openasr-jni/exports.map \
+            -llog -lm -ldl -lc \
+            -o "$ARM64_SO"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+
+          for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
+            if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_${sym}"; then
+              echo "::warning::Missing OpenASR JNI symbol ${sym} in ${ARM64_SO}"
+              rm -f "$ARM64_SO"
+              exit 1
+            fi
+          done
+          ls -lh "$ARM64_SO"
+          rm -rf "$OPENASR_SRC"
+
       - name: Generate and sync Android Gradle project
         env:
           CI: 'true'
@@ -259,6 +348,11 @@ jobs:
             mkdir -p android/app/src/main/jniLibs/armeabi-v7a
             cp -f ".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so" "android/app/src/main/jniLibs/armeabi-v7a/libtinyasr_jni.so"
             echo "Bundled armeabi-v7a libtinyasr_jni.so into android/app/src/main/jniLibs/armeabi-v7a/"
+          fi
+          if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a
+            cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_jni.so"
+            echo "Bundled arm64-v8a libopenasr_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
           fi
           if [ -d "android-assets/res" ]; then
             cp -rf android-assets/res/* android/app/src/main/res/

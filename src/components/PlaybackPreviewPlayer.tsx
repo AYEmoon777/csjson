@@ -56,8 +56,12 @@ import {
   resolveAutoSubtitlePlan,
   saveSubtitlePrefs,
   startWebVideoSubtitleTap,
+  type AsrLanguage,
+  type AsrSyncStrategy,
+  type AsrVadMode,
   type IngestedMediaSegment,
   type KaraokeProgressState,
+  type OpenAsrQuant,
   type SenseVoicePrecision,
   type SubtitleActiveEngine,
   type SubtitleCloudProvider,
@@ -69,6 +73,17 @@ import {
   type TinyAsrDecodeMode,
   type WebSubtitleTapController,
 } from '../lib/liveSubtitle';
+import {
+  ASR_LANGUAGE_OPTIONS,
+  ASR_SYNC_STRATEGY_OPTIONS,
+  ASR_VAD_OPTIONS,
+  LOCAL_ASR_MODEL_CATALOG,
+  OPENASR_QUANT_OPTIONS,
+  STREAMING_CHUNK_OPTIONS,
+  STREAMING_OVERLAP_OPTIONS,
+  computeSyncProfilePreview,
+  formatSyncOffsetLabel,
+} from '../lib/asrModels';
 import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
@@ -362,8 +377,42 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [tinyAsrDecodeMode, setTinyAsrDecodeMode] = useState<TinyAsrDecodeMode>(
     () => loadSubtitlePrefs().tinyAsrDecodeMode
   );
+  const [openAsrQuant, setOpenAsrQuant] = useState<OpenAsrQuant>(
+    () => loadSubtitlePrefs().openAsrQuant
+  );
+  const [asrLanguage, setAsrLanguage] = useState<AsrLanguage>(
+    () => loadSubtitlePrefs().asrLanguage
+  );
+  const [asrUseItn, setAsrUseItn] = useState<boolean>(
+    () => loadSubtitlePrefs().asrUseItn
+  );
+  const [asrThreads, setAsrThreads] = useState<number>(
+    () => loadSubtitlePrefs().asrThreads
+  );
+  const [vadMode, setVadMode] = useState<AsrVadMode>(
+    () => loadSubtitlePrefs().vadMode
+  );
+  const [streamingChunkMs, setStreamingChunkMs] = useState<number>(
+    () => loadSubtitlePrefs().streamingChunkMs
+  );
+  const [streamingOverlapMs, setStreamingOverlapMs] = useState<number>(
+    () => loadSubtitlePrefs().streamingOverlapMs
+  );
+  const [syncStrategy, setSyncStrategy] = useState<AsrSyncStrategy>(
+    () => loadSubtitlePrefs().syncStrategy
+  );
+  const [syncOffsetMs, setSyncOffsetMs] = useState<number>(
+    () => loadSubtitlePrefs().syncOffsetMs
+  );
+  const [animeCustomUrl, setAnimeCustomUrl] = useState<string>(
+    () => loadSubtitlePrefs().animeCustomUrl
+  );
+  const [showAdvancedAsrTuning, setShowAdvancedAsrTuning] = useState(false);
   const [subtitleSyncLeadMs, setSubtitleSyncLeadMs] = useState(4800);
   const [subtitleMeasuredLatencyMs, setSubtitleMeasuredLatencyMs] = useState(0);
+  const [subtitleMeasuredAsrMs, setSubtitleMeasuredAsrMs] = useState(0);
+  const [subtitleMeasuredTranslateMs, setSubtitleMeasuredTranslateMs] = useState(0);
+  const [subtitleMeasuredRtf, setSubtitleMeasuredRtf] = useState(0);
   const [webKaraokeState, setWebKaraokeState] = useState<KaraokeProgressState | null>(null);
   const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
   const [showCloudSettings, setShowCloudSettings] = useState(false);
@@ -387,6 +436,28 @@ export const PlaybackPreviewPlayer = forwardRef<
     int8SizeBytes: 0,
     fp32SizeBytes: 0,
     downloadingPrecision: '' as 'int8' | 'fp32' | '',
+    downloadingVariant: '' as 'official' | 'anime_ja' | '',
+    animeInt8Downloaded: false,
+    animeFp32Downloaded: false,
+    animeInt8SizeBytes: 0,
+    animeFp32SizeBytes: 0,
+    openAsrAvailable: false,
+    openAsrDownloaded: false,
+    openAsrQ4kDownloaded: false,
+    openAsrQ80Downloaded: false,
+    openAsrFp16Downloaded: false,
+    openAsrQ4kSizeBytes: 0,
+    openAsrQ80SizeBytes: 0,
+    openAsrFp16SizeBytes: 0,
+    openAsrDownloading: false,
+    openAsrProgress: 0,
+    openAsrStatus: '',
+    openAsrDownloadingQuant: '' as OpenAsrQuant | '',
+    openAsrSizeBytes: 0,
+    openAsrArch: '',
+    openAsrThreads: 0,
+    openAsrLastInferMs: 0,
+    openAsrLastAvgRtf: 0,
     tinyAsrAvailable: false,
     tinyAsrDownloaded: false,
     tinyAsrDownloading: false,
@@ -404,9 +475,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     deviceRamMb: 0,
     lowRamForFp32: false,
   });
-  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<
-    'sv-int8' | 'sv-fp32' | 'tinyasr' | null
-  >(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<string | null>(null);
   const [subtitleJa, setSubtitleJa] = useState('');
   const [subtitleZh, setSubtitleZh] = useState('');
   const [subtitleStatus, setSubtitleStatus] = useState('');
@@ -465,6 +534,15 @@ export const PlaybackPreviewPlayer = forwardRef<
   const subtitleLocalModelRef = useRef<SubtitleLocalModel>(subtitleLocalModel);
   const senseVoicePrecisionRef = useRef<SenseVoicePrecision>(senseVoicePrecision);
   const tinyAsrDecodeModeRef = useRef<TinyAsrDecodeMode>(tinyAsrDecodeMode);
+  const openAsrQuantRef = useRef<OpenAsrQuant>(openAsrQuant);
+  const asrLanguageRef = useRef<AsrLanguage>(asrLanguage);
+  const asrUseItnRef = useRef<boolean>(asrUseItn);
+  const asrThreadsRef = useRef<number>(asrThreads);
+  const vadModeRef = useRef<AsrVadMode>(vadMode);
+  const streamingChunkMsRef = useRef<number>(streamingChunkMs);
+  const streamingOverlapMsRef = useRef<number>(streamingOverlapMs);
+  const syncStrategyRef = useRef<AsrSyncStrategy>(syncStrategy);
+  const syncOffsetMsRef = useRef<number>(syncOffsetMs);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -1883,6 +1961,15 @@ export const PlaybackPreviewPlayer = forwardRef<
           localModel: subtitleLocalModelRef.current,
           senseVoicePrecision: senseVoicePrecisionRef.current,
           tinyAsrDecodeMode: tinyAsrDecodeModeRef.current,
+          openAsrQuant: openAsrQuantRef.current,
+          asrLanguage: asrLanguageRef.current,
+          asrUseItn: asrUseItnRef.current,
+          asrThreads: asrThreadsRef.current,
+          vadMode: vadModeRef.current,
+          streamingChunkMs: streamingChunkMsRef.current,
+          streamingOverlapMs: streamingOverlapMsRef.current,
+          syncStrategy: syncStrategyRef.current,
+          syncOffsetMs: syncOffsetMsRef.current,
         });
       }
       window.setTimeout(() => {
@@ -1968,6 +2055,21 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (typeof st.subtitleMeasuredLatencyMs === 'number' && st.subtitleMeasuredLatencyMs >= 0) {
         setSubtitleMeasuredLatencyMs((prev) =>
           prev === st.subtitleMeasuredLatencyMs ? prev : st.subtitleMeasuredLatencyMs!
+        );
+      }
+      if (typeof st.subtitleMeasuredAsrMs === 'number' && st.subtitleMeasuredAsrMs >= 0) {
+        setSubtitleMeasuredAsrMs((prev) =>
+          prev === st.subtitleMeasuredAsrMs ? prev : st.subtitleMeasuredAsrMs!
+        );
+      }
+      if (typeof st.subtitleMeasuredTranslateMs === 'number' && st.subtitleMeasuredTranslateMs >= 0) {
+        setSubtitleMeasuredTranslateMs((prev) =>
+          prev === st.subtitleMeasuredTranslateMs ? prev : st.subtitleMeasuredTranslateMs!
+        );
+      }
+      if (typeof st.subtitleMeasuredRtf === 'number' && st.subtitleMeasuredRtf >= 0) {
+        setSubtitleMeasuredRtf((prev) =>
+          Math.abs(prev - st.subtitleMeasuredRtf!) < 0.005 ? prev : st.subtitleMeasuredRtf!
         );
       }
       if (
@@ -3357,6 +3459,15 @@ export const PlaybackPreviewPlayer = forwardRef<
     subtitleLocalModelRef.current = subtitleLocalModel;
     senseVoicePrecisionRef.current = senseVoicePrecision;
     tinyAsrDecodeModeRef.current = tinyAsrDecodeMode;
+    openAsrQuantRef.current = openAsrQuant;
+    asrLanguageRef.current = asrLanguage;
+    asrUseItnRef.current = asrUseItn;
+    asrThreadsRef.current = asrThreads;
+    vadModeRef.current = vadMode;
+    streamingChunkMsRef.current = streamingChunkMs;
+    streamingOverlapMsRef.current = streamingOverlapMs;
+    syncStrategyRef.current = syncStrategy;
+    syncOffsetMsRef.current = syncOffsetMs;
     saveSubtitlePrefs({
       mode: subtitleMode,
       fontSize: subtitleFontSize,
@@ -3367,6 +3478,16 @@ export const PlaybackPreviewPlayer = forwardRef<
       localModel: subtitleLocalModel,
       senseVoicePrecision,
       tinyAsrDecodeMode,
+      openAsrQuant,
+      asrLanguage,
+      asrUseItn,
+      asrThreads,
+      vadMode,
+      streamingChunkMs,
+      streamingOverlapMs,
+      syncStrategy,
+      syncOffsetMs,
+      animeCustomUrl,
     });
   }, [
     subtitleEnabled,
@@ -3379,9 +3500,19 @@ export const PlaybackPreviewPlayer = forwardRef<
     subtitleLocalModel,
     senseVoicePrecision,
     tinyAsrDecodeMode,
+    openAsrQuant,
+    asrLanguage,
+    asrUseItn,
+    asrThreads,
+    vadMode,
+    streamingChunkMs,
+    streamingOverlapMs,
+    syncStrategy,
+    syncOffsetMs,
+    animeCustomUrl,
   ]);
 
-  // Query native Android SDK version & offline Japanese model status (SenseVoice INT8/FP32 + TinyASR INT4)
+  // Query native Android SDK version & offline local model status (all 5 engines)
   useEffect(() => {
     if (!nativeFloatingPipAvailable || !subtitleEnabled) return;
     let cancelled = false;
@@ -3402,6 +3533,28 @@ export const PlaybackPreviewPlayer = forwardRef<
         int8SizeBytes: info.int8SizeBytes,
         fp32SizeBytes: info.fp32SizeBytes,
         downloadingPrecision: info.downloadingPrecision,
+        downloadingVariant: info.downloadingVariant,
+        animeInt8Downloaded: info.animeInt8Downloaded,
+        animeFp32Downloaded: info.animeFp32Downloaded,
+        animeInt8SizeBytes: info.animeInt8SizeBytes,
+        animeFp32SizeBytes: info.animeFp32SizeBytes,
+        openAsrAvailable: info.openAsrAvailable,
+        openAsrDownloaded: info.openAsrDownloaded,
+        openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
+        openAsrQ80Downloaded: info.openAsrQ80Downloaded,
+        openAsrFp16Downloaded: info.openAsrFp16Downloaded,
+        openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
+        openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
+        openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
+        openAsrDownloading: info.openAsrDownloading,
+        openAsrProgress: info.openAsrProgress,
+        openAsrStatus: info.openAsrStatus,
+        openAsrDownloadingQuant: info.openAsrDownloadingQuant,
+        openAsrSizeBytes: info.openAsrSizeBytes,
+        openAsrArch: info.openAsrArch || '',
+        openAsrThreads: info.openAsrThreads || 0,
+        openAsrLastInferMs: info.openAsrLastInferMs || 0,
+        openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
         tinyAsrAvailable: info.tinyAsrAvailable,
         tinyAsrDownloaded: info.tinyAsrDownloaded,
         tinyAsrDownloading: info.tinyAsrDownloading,
@@ -3421,7 +3574,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       });
     };
     void syncModelStatus();
-    const anyDownloading = subtitleModelState.downloading || subtitleModelState.tinyAsrDownloading;
+    const anyDownloading =
+      subtitleModelState.downloading ||
+      subtitleModelState.openAsrDownloading ||
+      subtitleModelState.tinyAsrDownloading;
     const poll = anyDownloading
       ? window.setInterval(() => {
           void syncModelStatus();
@@ -3435,10 +3591,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     nativeFloatingPipAvailable,
     subtitleEnabled,
     subtitleModelState.downloading,
+    subtitleModelState.openAsrDownloading,
     subtitleModelState.tinyAsrDownloading,
   ]);
 
-  // Push subtitle configuration (mode, font size, engine, local model & precision, cloud provider, sync & karaoke) to native ExoPlayer engine
+  // Push subtitle configuration (mode, font size, engine, local model & precision, peripheral params, sync & karaoke) to native ExoPlayer engine
   useEffect(() => {
     if (!useSingleNativeEngine && !isPhoneOverlayActive) return;
     lastNativeSubtitleSeqRef.current = -1;
@@ -3455,6 +3612,15 @@ export const PlaybackPreviewPlayer = forwardRef<
       localModel: subtitleLocalModel,
       senseVoicePrecision,
       tinyAsrDecodeMode,
+      openAsrQuant,
+      asrLanguage,
+      asrUseItn,
+      asrThreads,
+      vadMode,
+      streamingChunkMs,
+      streamingOverlapMs,
+      syncStrategy,
+      syncOffsetMs,
     });
     if (!subtitleEnabled) {
       setSubtitleJa('');
@@ -3478,6 +3644,15 @@ export const PlaybackPreviewPlayer = forwardRef<
     subtitleLocalModel,
     senseVoicePrecision,
     tinyAsrDecodeMode,
+    openAsrQuant,
+    asrLanguage,
+    asrUseItn,
+    asrThreads,
+    vadMode,
+    streamingChunkMs,
+    streamingOverlapMs,
+    syncStrategy,
+    syncOffsetMs,
     cloudBackendVersion,
   ]);
 
@@ -3561,6 +3736,11 @@ export const PlaybackPreviewPlayer = forwardRef<
         localModel: subtitleLocalModel,
         senseVoicePrecision,
         tinyAsrDecodeMode,
+        openAsrQuant,
+        asrLanguage,
+        asrUseItn,
+        asrThreads,
+        syncOffsetMs,
         proxyMediaUrl,
         attachShadowMedia: (shadowVideo) => {
           if (isHlsJsStream) {
@@ -3635,6 +3815,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     subtitleLocalModel,
     senseVoicePrecision,
     tinyAsrDecodeMode,
+    openAsrQuant,
+    asrLanguage,
+    asrUseItn,
+    asrThreads,
+    syncOffsetMs,
     cloudBackendVersion,
     nativeFloatingPipAvailable,
     displayStreamUrl,
@@ -3822,18 +4007,36 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
   }
 
+  function resolveSavedGithubRepoSlug(): string {
+    try {
+      const raw = window.localStorage.getItem('cloudstream_forge_github_sync_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { owner?: string; repoName?: string };
+        if (parsed.owner && parsed.repoName) {
+          return `${parsed.owner}/${parsed.repoName}`;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return '';
+  }
+
   async function handleSubtitleModelAction(
     action: 'download' | 'cancel' | 'delete',
-    targetModel: SubtitleLocalModel = 'sensevoice',
-    targetPrecision: SenseVoicePrecision = senseVoicePrecision
+    targetModel: SubtitleLocalModel = subtitleLocalModel,
+    targetPrecision: SenseVoicePrecision = senseVoicePrecision,
+    targetQuant: OpenAsrQuant = openAsrQuant
   ) {
     if (action === 'delete') {
-      const targetKey: 'sv-int8' | 'sv-fp32' | 'tinyasr' =
+      const targetKey =
         targetModel === 'tinyasr'
           ? 'tinyasr'
-          : targetPrecision === 'fp32'
-            ? 'sv-fp32'
-            : 'sv-int8';
+          : targetModel === 'openasr'
+            ? `openasr-${targetQuant}`
+            : targetModel === 'sensevoice_anime_ja'
+              ? `anime-${targetPrecision}`
+              : `sv-${targetPrecision}`;
       if (confirmDeleteTarget !== targetKey) {
         setConfirmDeleteTarget(targetKey);
         window.setTimeout(() => {
@@ -3843,9 +4046,20 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       setConfirmDeleteTarget(null);
     }
+    const isSherpaModel =
+      targetModel === 'sensevoice' ||
+      targetModel === 'sensevoice_anime_ja' ||
+      targetModel === 'streaming_sensevoice';
     const info = await manageNativeSubtitleModel(action, {
       model: targetModel,
-      ...(targetModel === 'sensevoice' ? { precision: targetPrecision } : {}),
+      ...(isSherpaModel ? { precision: targetPrecision } : {}),
+      ...(targetModel === 'openasr' ? { quant: targetQuant } : {}),
+      ...(targetModel === 'sensevoice_anime_ja'
+        ? {
+            ...(animeCustomUrl.trim() ? { customUrl: animeCustomUrl.trim() } : {}),
+            ...(resolveSavedGithubRepoSlug() ? { githubRepo: resolveSavedGithubRepoSlug() } : {}),
+          }
+        : {}),
     });
     if (!info) return;
     if (info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
@@ -3862,6 +4076,28 @@ export const PlaybackPreviewPlayer = forwardRef<
       int8SizeBytes: info.int8SizeBytes,
       fp32SizeBytes: info.fp32SizeBytes,
       downloadingPrecision: info.downloadingPrecision,
+      downloadingVariant: info.downloadingVariant,
+      animeInt8Downloaded: info.animeInt8Downloaded,
+      animeFp32Downloaded: info.animeFp32Downloaded,
+      animeInt8SizeBytes: info.animeInt8SizeBytes,
+      animeFp32SizeBytes: info.animeFp32SizeBytes,
+      openAsrAvailable: info.openAsrAvailable,
+      openAsrDownloaded: info.openAsrDownloaded,
+      openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
+      openAsrQ80Downloaded: info.openAsrQ80Downloaded,
+      openAsrFp16Downloaded: info.openAsrFp16Downloaded,
+      openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
+      openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
+      openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
+      openAsrDownloading: info.openAsrDownloading,
+      openAsrProgress: info.openAsrProgress,
+      openAsrStatus: info.openAsrStatus,
+      openAsrDownloadingQuant: info.openAsrDownloadingQuant,
+      openAsrSizeBytes: info.openAsrSizeBytes,
+      openAsrArch: info.openAsrArch || '',
+      openAsrThreads: info.openAsrThreads || 0,
+      openAsrLastInferMs: info.openAsrLastInferMs || 0,
+      openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
       tinyAsrAvailable: info.tinyAsrAvailable,
       tinyAsrDownloaded: info.tinyAsrDownloaded,
       tinyAsrDownloading: info.tinyAsrDownloading,
@@ -6860,9 +7096,19 @@ export const PlaybackPreviewPlayer = forwardRef<
             useSingleNativeEngine || isPhoneOverlayActive || isNativeSubtitleTranscribeAvailable();
           const savedCloudBase = cloudBackendVersion >= 0 ? getApiBaseUrl() : '';
           const hasCloudBackend = Boolean(savedCloudBase);
+          const anyAnimeReady =
+            subtitleModelState.animeInt8Downloaded || subtitleModelState.animeFp32Downloaded;
+          const anyOpenAsrReady =
+            subtitleModelState.openAsrAvailable && subtitleModelState.openAsrDownloaded;
           const anyNativeLocalReady =
             subtitleModelState.downloaded ||
+            anyAnimeReady ||
+            anyOpenAsrReady ||
             (subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded);
+          const anyModelDownloading =
+            subtitleModelState.downloading ||
+            subtitleModelState.openAsrDownloading ||
+            subtitleModelState.tinyAsrDownloading;
           const plan = resolveAutoSubtitlePlan({
             isNative: isNativeSubtitle,
             androidSdk: nativeAndroidSdk,
@@ -6875,8 +7121,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           const showModelDownloadPrompt =
             isNativeSubtitle &&
             !anyNativeLocalReady &&
-            !subtitleModelState.downloading &&
-            !subtitleModelState.tinyAsrDownloading &&
+            !anyModelDownloading &&
             subtitleModelState.sherpaAvailable &&
             subtitleLocalModel === 'sensevoice' &&
             (plan.needsModelDownload ||
@@ -6889,12 +7134,11 @@ export const PlaybackPreviewPlayer = forwardRef<
             plan.needsCloudConfig &&
             subtitleCloudProvider === 'custom_backend' &&
             !hasCloudBackend;
-          const dotColor =
-            subtitleModelState.downloading || subtitleModelState.tinyAsrDownloading
-              ? 'bg-sky-400'
-              : showModelDownloadPrompt || showCloudMissingNotice
-                ? 'bg-amber-400'
-                : 'bg-emerald-400';
+          const dotColor = anyModelDownloading
+            ? 'bg-sky-400'
+            : showModelDownloadPrompt || showCloudMissingNotice
+              ? 'bg-amber-400'
+              : 'bg-emerald-400';
           const svInt8Mb =
             subtitleModelState.int8SizeBytes > 0
               ? Math.round(subtitleModelState.int8SizeBytes / (1024 * 1024))
@@ -6903,6 +7147,32 @@ export const PlaybackPreviewPlayer = forwardRef<
             subtitleModelState.fp32SizeBytes > 0
               ? Math.round(subtitleModelState.fp32SizeBytes / (1024 * 1024))
               : 894;
+          const animeInt8Mb =
+            subtitleModelState.animeInt8SizeBytes > 0
+              ? Math.round(subtitleModelState.animeInt8SizeBytes / (1024 * 1024))
+              : 228;
+          const animeFp32Mb =
+            subtitleModelState.animeFp32SizeBytes > 0
+              ? Math.round(subtitleModelState.animeFp32SizeBytes / (1024 * 1024))
+              : 894;
+          const openAsrActiveDownloaded =
+            openAsrQuant === 'fp16'
+              ? subtitleModelState.openAsrFp16Downloaded
+              : openAsrQuant === 'q8_0'
+                ? subtitleModelState.openAsrQ80Downloaded
+                : subtitleModelState.openAsrQ4kDownloaded;
+          const openAsrActiveMb =
+            openAsrQuant === 'fp16'
+              ? subtitleModelState.openAsrFp16SizeBytes > 0
+                ? Math.round(subtitleModelState.openAsrFp16SizeBytes / (1024 * 1024))
+                : 448
+              : openAsrQuant === 'q8_0'
+                ? subtitleModelState.openAsrQ80SizeBytes > 0
+                  ? Math.round(subtitleModelState.openAsrQ80SizeBytes / (1024 * 1024))
+                  : 241
+                : subtitleModelState.openAsrQ4kSizeBytes > 0
+                  ? Math.round(subtitleModelState.openAsrQ4kSizeBytes / (1024 * 1024))
+                  : 130;
           const tinyMb =
             subtitleModelState.tinyAsrSizeBytes > 0
               ? Math.round(subtitleModelState.tinyAsrSizeBytes / (1024 * 1024))
@@ -6911,8 +7181,25 @@ export const PlaybackPreviewPlayer = forwardRef<
             senseVoicePrecision === 'fp32'
               ? subtitleModelState.fp32Downloaded
               : subtitleModelState.int8Downloaded;
-          const activeSvDeleteKey: 'sv-int8' | 'sv-fp32' =
-            senseVoicePrecision === 'fp32' ? 'sv-fp32' : 'sv-int8';
+          const activeAnimeDownloaded =
+            senseVoicePrecision === 'fp32'
+              ? subtitleModelState.animeFp32Downloaded
+              : subtitleModelState.animeInt8Downloaded;
+          const activeSvDeleteKey = senseVoicePrecision === 'fp32' ? 'sv-fp32' : 'sv-int8';
+          const activeAnimeDeleteKey = senseVoicePrecision === 'fp32' ? 'anime-fp32' : 'anime-int8';
+          const activeOpenAsrDeleteKey = `openasr-${openAsrQuant}`;
+          const activeModelSpec =
+            LOCAL_ASR_MODEL_CATALOG.find((m) => m.id === subtitleLocalModel) ||
+            LOCAL_ASR_MODEL_CATALOG[0];
+          const activeSyncProfile = computeSyncProfilePreview({
+            model: subtitleLocalModel,
+            svPrecision: senseVoicePrecision,
+            tinyDecodeMode: tinyAsrDecodeMode,
+            openAsrQuant,
+            syncStrategy,
+            streamingChunkMs,
+            measuredRtf: subtitleMeasuredRtf,
+          });
 
           return createPortal(
             <div
@@ -7310,58 +7597,80 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
 
-              {/* Contextual Row 3A: Live offline model download progress bar (SenseVoice or TinyASR) */}
-              {isNativeSubtitle &&
-                (subtitleModelState.downloading || subtitleModelState.tinyAsrDownloading) && (
-                  <div className="space-y-1.5">
-                    {subtitleModelState.downloading && (
-                      <div className="rounded-lg bg-slate-950/85 border border-sky-500/25 px-2.5 py-1.5 space-y-1">
-                        <div className="flex items-center justify-between gap-2 text-[10px]">
-                          <span className="text-sky-200 truncate">
-                            {subtitleModelState.status ||
-                              `下载 SenseVoice ${subtitleModelState.downloadingPrecision === 'fp32' ? 'FP32' : 'INT8'} ${subtitleModelState.progress}%`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleSubtitleModelAction('cancel', 'sensevoice')}
-                            className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
-                          >
-                            取消
-                          </button>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
-                            style={{ width: `${Math.max(4, subtitleModelState.progress)}%` }}
-                          />
-                        </div>
+              {/* Contextual Row 3A: Live offline model download progress bar (SenseVoice / Anime-JA / OpenASR / TinyASR) */}
+              {isNativeSubtitle && anyModelDownloading && (
+                <div className="space-y-1.5">
+                  {subtitleModelState.downloading && (
+                    <div className="rounded-lg bg-slate-950/85 border border-sky-500/25 px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-sky-200 truncate">
+                          {subtitleModelState.status ||
+                            `下载 ${subtitleModelState.downloadingVariant === 'anime_ja' ? 'Anime-JA' : 'SenseVoice'} ${subtitleModelState.downloadingPrecision === 'fp32' ? 'FP32' : 'INT8'} ${subtitleModelState.progress}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleSubtitleModelAction('cancel', 'sensevoice')}
+                          className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
+                        >
+                          取消
+                        </button>
                       </div>
-                    )}
-                    {subtitleModelState.tinyAsrDownloading && (
-                      <div className="rounded-lg bg-slate-950/85 border border-violet-500/25 px-2.5 py-1.5 space-y-1">
-                        <div className="flex items-center justify-between gap-2 text-[10px]">
-                          <span className="text-violet-200 truncate">
-                            {subtitleModelState.tinyAsrStatus ||
-                              `下载 TinyASR INT4 ${subtitleModelState.tinyAsrProgress}%`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleSubtitleModelAction('cancel', 'tinyasr')}
-                            className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
-                          >
-                            取消
-                          </button>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-violet-400 to-sky-400 transition-all duration-300"
-                            style={{ width: `${Math.max(4, subtitleModelState.tinyAsrProgress)}%` }}
-                          />
-                        </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+                          style={{ width: `${Math.max(4, subtitleModelState.progress)}%` }}
+                        />
                       </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  )}
+                  {subtitleModelState.openAsrDownloading && (
+                    <div className="rounded-lg bg-slate-950/85 border border-amber-500/25 px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-amber-200 truncate">
+                          {subtitleModelState.openAsrStatus ||
+                            `下载 OpenASR ${(subtitleModelState.openAsrDownloadingQuant || openAsrQuant).toUpperCase()} ${subtitleModelState.openAsrProgress}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleSubtitleModelAction('cancel', 'openasr')}
+                          className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-400 transition-all duration-300"
+                          style={{ width: `${Math.max(4, subtitleModelState.openAsrProgress)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  {subtitleModelState.tinyAsrDownloading && (
+                    <div className="rounded-lg bg-slate-950/85 border border-violet-500/25 px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-violet-200 truncate">
+                          {subtitleModelState.tinyAsrStatus ||
+                            `下载 TinyASR INT4 ${subtitleModelState.tinyAsrProgress}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleSubtitleModelAction('cancel', 'tinyasr')}
+                          className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-violet-400 to-sky-400 transition-all duration-300"
+                          style={{ width: `${Math.max(4, subtitleModelState.tinyAsrProgress)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Contextual Row 3B: 1-tap offline model download card */}
               {showModelDownloadPrompt && (
@@ -7378,7 +7687,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                       </span>
                     </div>
                     <div className="text-[9.5px] text-slate-400 leading-snug">
-                      下载一次即可在 Android 11+ 全离线高精度识别日语，支持无标点 KTV 同步字幕，也可先一键用免费云端。
+                      下载一次即可在 Android 11+ 全离线高精度识别日语，支持实时跟嘴 KTV 字幕，也可先一键用免费云端。
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -7404,267 +7713,597 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
 
-              {/* Contextual Row 3C: Compact dual-model picker (SenseVoice INT8/FP32 + Telegram TinyASR INT4) */}
+              {/* Contextual Row 3C: Compact 5-Engine Local ASR Selector + Active Detail Card */}
               {showLocalModelPicker && (
                 <div className="rounded-lg bg-slate-950/75 border border-white/10 p-2 space-y-2">
                   <div className="flex items-center justify-between gap-2 px-0.5">
                     <span className="text-[10px] font-medium text-slate-200">
-                      本地识别模型与精度
+                      本地离线模型与量化精度
                     </span>
                     <span className="text-[9px] text-slate-400">
-                      双模型保留 · 按需下载
+                      ONNX 主引擎 · 5 模型按需下载
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                    {/* Model 1: Retained original SenseVoice-Small (ONNX) with real INT8/FP32 precision */}
-                    <div
-                      onClick={() => setSubtitleLocalModel('sensevoice')}
-                      className={`rounded-md border p-2 transition-colors cursor-pointer space-y-1.5 ${
-                        subtitleLocalModel === 'sensevoice'
-                          ? 'bg-emerald-950/35 border-emerald-400/45'
-                          : 'bg-slate-900/60 border-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                              subtitleLocalModel === 'sensevoice'
-                                ? 'bg-emerald-400'
-                                : 'bg-slate-500'
-                            }`}
-                          />
-                          <span className="text-[10.5px] font-medium text-slate-100 truncate">
-                            SenseVoice 原版
-                          </span>
-                        </div>
-                        <span className="text-[8.5px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-400/20 rounded px-1 py-0.5 shrink-0">
-                          ONNX · 保留
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-1">
-                        {([
-                          { id: 'int8' as const, label: 'INT8 推荐', sub: '228MB · 快且省电' },
-                          { id: 'fp32' as const, label: 'FP32', sub: '894MB · 高内存占用' },
-                        ]).map((opt) => {
-                          const active = senseVoicePrecision === opt.id;
-                          const ready =
-                            opt.id === 'fp32'
-                              ? subtitleModelState.fp32Downloaded
-                              : subtitleModelState.int8Downloaded;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSubtitleLocalModel('sensevoice');
-                                setSenseVoicePrecision(opt.id);
-                              }}
-                              className={`rounded px-1.5 py-1 text-left border transition-colors ${
-                                active
-                                  ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100'
-                                  : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                  {/* 5-Engine Compact Tab Strip */}
+                  <div className="grid grid-cols-5 gap-1">
+                    {LOCAL_ASR_MODEL_CATALOG.map((m) => {
+                      const selected = subtitleLocalModel === m.id;
+                      const ready =
+                        m.id === 'sensevoice' || m.id === 'streaming_sensevoice'
+                          ? subtitleModelState.downloaded
+                          : m.id === 'sensevoice_anime_ja'
+                            ? anyAnimeReady
+                            : m.id === 'openasr'
+                              ? anyOpenAsrReady
+                              : subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setSubtitleLocalModel(m.id)}
+                          className={`relative rounded-md px-1 py-1.5 text-center border transition-colors ${
+                            selected
+                              ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-100 shadow-sm'
+                              : 'bg-slate-900/70 border-white/10 text-slate-300 hover:bg-white/5'
+                          }`}
+                        >
+                          <div className="flex items-center justify-center gap-1 text-[9.5px] font-medium leading-tight truncate">
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                ready
+                                  ? 'bg-emerald-400'
+                                  : selected
+                                    ? 'bg-amber-300'
+                                    : 'bg-slate-600'
                               }`}
-                            >
-                              <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium">
-                                <span>{opt.label}</span>
-                                {ready && <Check className="h-2.5 w-2.5 text-emerald-400" />}
-                              </div>
-                              <div className="text-[8.5px] text-slate-400 leading-tight">
-                                {opt.sub}
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
+                            />
+                            <span className="truncate">{m.shortName}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                      {senseVoicePrecision === 'fp32' && (
-                        <div className="text-[8.5px] leading-snug text-amber-300/90">
-                          {subtitleModelState.lowRamForFp32
-                            ? '当前可用内存偏紧，894MB 易拖慢视频，建议切回 INT8（准确率几乎一致）'
-                            : '已启用 XNNPACK 自动探测与大块批处理，精度仅比 INT8 略高约 0.5%'}
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
-                        <span className="text-slate-400 truncate">
-                          {activeSvDownloaded
-                            ? `已就绪 · ${senseVoicePrecision === 'fp32' ? svFp32Mb : svInt8Mb}MB${
-                                subtitleModelState.activeProvider && subtitleModelState.activeThreads > 0
-                                  ? ` · ${subtitleModelState.activeProvider.toUpperCase()}×${subtitleModelState.activeThreads}`
-                                  : ''
-                              }${subtitleModelState.lastInferMs > 0 ? ` · ${subtitleModelState.lastInferMs}ms` : ''}`
-                            : '未下载'}
-                        </span>
-                        {activeSvDownloaded ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleSubtitleModelAction(
-                                'delete',
-                                'sensevoice',
-                                senseVoicePrecision
-                              );
-                            }}
-                            className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
-                              confirmDeleteTarget === activeSvDeleteKey
-                                ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
-                                : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
-                            }`}
-                          >
-                            <Trash2 className="h-2.5 w-2.5" />
-                            <span>
-                              {confirmDeleteTarget === activeSvDeleteKey ? '确认删' : '清理'}
-                            </span>
-                          </button>
-                        ) : (
-                          !subtitleModelState.downloading &&
-                          subtitleModelState.sherpaAvailable && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSubtitleLocalModel('sensevoice');
-                                void handleSubtitleModelAction(
-                                  'download',
-                                  'sensevoice',
-                                  senseVoicePrecision
-                                );
-                              }}
-                              className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-1.5 py-0.5 text-emerald-200 transition-colors shrink-0"
-                            >
-                              <Download className="h-2.5 w-2.5" />
-                              <span>下载 {senseVoicePrecision.toUpperCase()}</span>
-                            </button>
-                          )
-                        )}
-                      </div>
+                  {/* Active Model Detail Card */}
+                  <div className="rounded-md bg-slate-900/75 border border-white/10 p-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-[10.5px] font-medium text-slate-100 truncate">
+                        {activeModelSpec.name}
+                      </span>
+                      <span className="text-[8.5px] text-emerald-300/90 bg-emerald-500/10 border border-emerald-400/20 rounded px-1.5 py-0.5 shrink-0">
+                        {activeModelSpec.runtime} · {activeModelSpec.badge}
+                      </span>
+                    </div>
+                    <div className="text-[8.5px] leading-snug text-slate-400">
+                      {activeModelSpec.summary}
                     </div>
 
-                    {/* Model 2: Telegram TinyASR (INT4 runtime pack + live beam-width decode mode) */}
-                    <div
-                      onClick={() => setSubtitleLocalModel('tinyasr')}
-                      className={`rounded-md border p-2 transition-colors cursor-pointer space-y-1.5 ${
-                        subtitleLocalModel === 'tinyasr'
-                          ? 'bg-violet-950/35 border-violet-400/45'
-                          : 'bg-slate-900/60 border-white/10 hover:border-white/20'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                              subtitleLocalModel === 'tinyasr'
-                                ? 'bg-violet-400'
-                                : 'bg-slate-500'
-                            }`}
-                          />
-                          <span className="text-[10.5px] font-medium text-slate-100 truncate">
-                            TinyASR 开源
-                          </span>
+                    {/* SenseVoice Official / Anime-JA / Streaming: INT8 vs FP32 precision selector */}
+                    {(subtitleLocalModel === 'sensevoice' ||
+                      subtitleLocalModel === 'sensevoice_anime_ja' ||
+                      subtitleLocalModel === 'streaming_sensevoice') && (
+                      <>
+                        <div className="grid grid-cols-2 gap-1">
+                          {([
+                            { id: 'int8' as const, label: 'INT8 推荐', sub: '228MB · 快且省电' },
+                            { id: 'fp32' as const, label: 'FP32 高精', sub: '894MB · 高内存占用' },
+                          ]).map((opt) => {
+                            const active = senseVoicePrecision === opt.id;
+                            const ready =
+                              subtitleLocalModel === 'sensevoice_anime_ja'
+                                ? opt.id === 'fp32'
+                                  ? subtitleModelState.animeFp32Downloaded
+                                  : subtitleModelState.animeInt8Downloaded
+                                : opt.id === 'fp32'
+                                  ? subtitleModelState.fp32Downloaded
+                                  : subtitleModelState.int8Downloaded;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setSenseVoicePrecision(opt.id)}
+                                className={`rounded px-1.5 py-1 text-left border transition-colors ${
+                                  active
+                                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-100'
+                                    : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium">
+                                  <span>{opt.label}</span>
+                                  {ready && <Check className="h-2.5 w-2.5 text-emerald-400" />}
+                                </div>
+                                <div className="text-[8.5px] text-slate-400 leading-tight">
+                                  {opt.sub}
+                                </div>
+                              </button>
+                            );
+                          })}
                         </div>
-                        <span className="inline-flex items-center gap-0.5 text-[8.5px] text-violet-300/90 bg-violet-500/10 border border-violet-400/20 rounded px-1 py-0.5 shrink-0">
-                          <span>INT4 · 39MB</span>
-                          {subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded && (
-                            <Check className="h-2.5 w-2.5 text-emerald-400" />
+
+                        {/* Streaming SenseVoice sliding-window & overlap controls */}
+                        {subtitleLocalModel === 'streaming_sensevoice' && (
+                          <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                            <div className="space-y-1">
+                              <div className="text-[8.5px] text-slate-400">流式滑窗步长</div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {STREAMING_CHUNK_OPTIONS.map((ms) => (
+                                  <button
+                                    key={ms}
+                                    type="button"
+                                    onClick={() => setStreamingChunkMs(ms)}
+                                    className={`rounded py-0.5 text-[9px] font-medium border transition-colors ${
+                                      streamingChunkMs === ms
+                                        ? 'bg-sky-500/25 border-sky-400/50 text-sky-100'
+                                        : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                    }`}
+                                  >
+                                    {(ms / 1000).toFixed(1)}s
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="text-[8.5px] text-slate-400">左上下文重叠</div>
+                              <div className="grid grid-cols-3 gap-1">
+                                {STREAMING_OVERLAP_OPTIONS.map((ms) => (
+                                  <button
+                                    key={ms}
+                                    type="button"
+                                    onClick={() => setStreamingOverlapMs(ms)}
+                                    className={`rounded py-0.5 text-[9px] font-medium border transition-colors ${
+                                      streamingOverlapMs === ms
+                                        ? 'bg-sky-500/25 border-sky-400/50 text-sky-100'
+                                        : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                    }`}
+                                  >
+                                    {ms}ms
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Anime-JA optional custom ONNX URL */}
+                        {subtitleLocalModel === 'sensevoice_anime_ja' && (
+                          <div className="space-y-1 pt-0.5">
+                            <input
+                              type="url"
+                              value={animeCustomUrl}
+                              onChange={(e) => setAnimeCustomUrl(e.target.value)}
+                              placeholder="可选：自定义 Anime-JA ONNX 直链（留空则自动拉取 GitHub Releases）"
+                              className="w-full rounded bg-slate-950/80 border border-white/10 px-2 py-1 text-[9px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/50"
+                            />
+                            <div className="text-[8px] text-slate-400 leading-snug">
+                              提示：仓库已内置「Export SenseVoice Models」工作流，一键导出后自动托管至 Releases；未下载前会自动回退原版 + 抗 BGM 策略。
+                            </div>
+                          </div>
+                        )}
+
+                        {senseVoicePrecision === 'fp32' && (
+                          <div className="text-[8.5px] leading-snug text-amber-300/90">
+                            {subtitleModelState.lowRamForFp32
+                              ? '当前可用内存偏紧，894MB 易拖慢视频，建议切回 INT8（准确率几乎一致）'
+                              : '已启用 XNNPACK 自动探测与大块批处理，自动放宽预读以保音画同步'}
+                          </div>
+                        )}
+
+                        {(() => {
+                          const isAnimeTab = subtitleLocalModel === 'sensevoice_anime_ja';
+                          const ready = isAnimeTab ? activeAnimeDownloaded : activeSvDownloaded;
+                          const mb = isAnimeTab
+                            ? senseVoicePrecision === 'fp32'
+                              ? animeFp32Mb
+                              : animeInt8Mb
+                            : senseVoicePrecision === 'fp32'
+                              ? svFp32Mb
+                              : svInt8Mb;
+                          const delKey = isAnimeTab ? activeAnimeDeleteKey : activeSvDeleteKey;
+                          const dlModel: SubtitleLocalModel = isAnimeTab
+                            ? 'sensevoice_anime_ja'
+                            : 'sensevoice';
+                          return (
+                            <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+                              <span className="text-slate-400 truncate">
+                                {ready
+                                  ? `已就绪 · ${mb}MB${
+                                      subtitleModelState.activeProvider &&
+                                      subtitleModelState.activeThreads > 0
+                                        ? ` · ${subtitleModelState.activeProvider.toUpperCase()}×${subtitleModelState.activeThreads}`
+                                        : ''
+                                    }${subtitleModelState.lastInferMs > 0 ? ` · ${subtitleModelState.lastInferMs}ms` : ''}`
+                                  : subtitleLocalModel === 'streaming_sensevoice'
+                                    ? '复用原版模型（尚未下载）'
+                                    : '未下载'}
+                              </span>
+                              {ready ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleSubtitleModelAction('delete', dlModel, senseVoicePrecision)
+                                  }
+                                  className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
+                                    confirmDeleteTarget === delKey
+                                      ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
+                                      : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
+                                  }`}
+                                >
+                                  <Trash2 className="h-2.5 w-2.5" />
+                                  <span>{confirmDeleteTarget === delKey ? '确认删' : '清理'}</span>
+                                </button>
+                              ) : (
+                                !subtitleModelState.downloading &&
+                                subtitleModelState.sherpaAvailable && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleSubtitleModelAction('download', dlModel, senseVoicePrecision)
+                                    }
+                                    className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-1.5 py-0.5 text-emerald-200 transition-colors shrink-0"
+                                  >
+                                    <Download className="h-2.5 w-2.5" />
+                                    <span>下载 {senseVoicePrecision.toUpperCase()}</span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </>
+                    )}
+
+                    {/* OpenASR (.oasr): Q4_K / Q8_0 / FP16 selector */}
+                    {subtitleLocalModel === 'openasr' && (
+                      <>
+                        <div className="grid grid-cols-3 gap-1">
+                          {OPENASR_QUANT_OPTIONS.map((opt) => {
+                            const active = openAsrQuant === opt.id;
+                            const ready =
+                              opt.id === 'fp16'
+                                ? subtitleModelState.openAsrFp16Downloaded
+                                : opt.id === 'q8_0'
+                                  ? subtitleModelState.openAsrQ80Downloaded
+                                  : subtitleModelState.openAsrQ4kDownloaded;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setOpenAsrQuant(opt.id)}
+                                className={`rounded px-1.5 py-1 text-left border transition-colors ${
+                                  active
+                                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-100'
+                                    : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1 text-[9.5px] font-medium">
+                                  <span>{opt.label}</span>
+                                  {ready && <Check className="h-2.5 w-2.5 text-emerald-400" />}
+                                </div>
+                                <div className="text-[8px] text-slate-400 leading-tight">
+                                  {opt.sub}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {!subtitleModelState.openAsrAvailable && (
+                          <div className="text-[8.5px] leading-snug text-amber-300/90">
+                            当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+                          <span className="text-slate-400 truncate">
+                            {openAsrActiveDownloaded
+                              ? `${subtitleModelState.openAsrAvailable ? '已就绪' : '已缓存'} · ${openAsrActiveMb}MB${
+                                  subtitleModelState.openAsrArch && subtitleModelState.openAsrThreads > 0
+                                    ? ` · ${subtitleModelState.openAsrArch}×${subtitleModelState.openAsrThreads}`
+                                    : ''
+                                }${subtitleModelState.openAsrLastInferMs > 0 ? ` · ${subtitleModelState.openAsrLastInferMs}ms` : ''}`
+                              : '未下载'}
+                          </span>
+                          {openAsrActiveDownloaded ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSubtitleModelAction('delete', 'openasr', senseVoicePrecision, openAsrQuant)
+                              }
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
+                                confirmDeleteTarget === activeOpenAsrDeleteKey
+                                  ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
+                                  : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
+                              }`}
+                            >
+                              <Trash2 className="h-2.5 w-2.5" />
+                              <span>{confirmDeleteTarget === activeOpenAsrDeleteKey ? '确认删' : '清理'}</span>
+                            </button>
+                          ) : (
+                            !subtitleModelState.openAsrDownloading && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSubtitleModelAction('download', 'openasr', senseVoicePrecision, openAsrQuant)
+                                }
+                                className="inline-flex items-center gap-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 px-1.5 py-0.5 text-amber-200 transition-colors shrink-0"
+                              >
+                                <Download className="h-2.5 w-2.5" />
+                                <span>下载 {openAsrQuant.toUpperCase()}</span>
+                              </button>
+                            )
                           )}
-                        </span>
-                      </div>
+                        </div>
+                      </>
+                    )}
 
-                      <div className="grid grid-cols-3 gap-1">
-                        {([
-                          { id: 'fast' as const, label: '极速', sub: '贪心' },
-                          { id: 'balanced' as const, label: '均衡', sub: 'B2' },
-                          { id: 'accurate' as const, label: '高精度', sub: 'B4' },
-                        ]).map((opt) => {
-                          const active = tinyAsrDecodeMode === opt.id;
-                          return (
+                    {/* TinyASR INT4: fast / balanced / accurate decode mode */}
+                    {subtitleLocalModel === 'tinyasr' && (
+                      <>
+                        <div className="grid grid-cols-3 gap-1">
+                          {([
+                            { id: 'fast' as const, label: '极速', sub: '贪心' },
+                            { id: 'balanced' as const, label: '均衡', sub: 'B2' },
+                            { id: 'accurate' as const, label: '高精度', sub: 'B4' },
+                          ]).map((opt) => {
+                            const active = tinyAsrDecodeMode === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setTinyAsrDecodeMode(opt.id)}
+                                className={`rounded px-1 py-1 text-center border transition-colors ${
+                                  active
+                                    ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
+                                    : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                }`}
+                              >
+                                <div className="text-[9.5px] font-medium leading-tight">
+                                  {opt.label}
+                                </div>
+                                <div className="text-[8px] text-slate-400 leading-tight">
+                                  {opt.sub}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="text-[8.5px] leading-snug text-slate-400">
+                          {subtitleModelState.tinyAsrAvailable
+                            ? '已内置 Rust 原生推理库（约 45MB 内存），切换极速/均衡/高精度即时生效'
+                            : '旧版 APK 未内置原生推理库，更新新版 APK 后可用（当前自动回退 SenseVoice）'}
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+                          <span className="text-slate-400 truncate">
+                            {subtitleModelState.tinyAsrDownloaded
+                              ? `${subtitleModelState.tinyAsrAvailable ? '已就绪' : '已缓存'} · ${tinyMb}MB${
+                                  subtitleModelState.tinyAsrArch &&
+                                  subtitleModelState.tinyAsrThreads > 0
+                                    ? ` · ${subtitleModelState.tinyAsrArch}×${subtitleModelState.tinyAsrThreads}`
+                                    : ''
+                                }${
+                                  subtitleModelState.tinyAsrLastInferMs > 0
+                                    ? ` · ${subtitleModelState.tinyAsrLastInferMs}ms`
+                                    : ''
+                                }`
+                              : '未下载'}
+                          </span>
+                          {subtitleModelState.tinyAsrDownloaded ? (
                             <button
-                              key={opt.id}
                               type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSubtitleLocalModel('tinyasr');
-                                setTinyAsrDecodeMode(opt.id);
-                              }}
-                              className={`rounded px-1 py-1 text-center border transition-colors ${
-                                active
-                                  ? 'bg-violet-500/25 border-violet-400/50 text-violet-100'
-                                  : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                              onClick={() => void handleSubtitleModelAction('delete', 'tinyasr')}
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
+                                confirmDeleteTarget === 'tinyasr'
+                                  ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
+                                  : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
                               }`}
                             >
-                              <div className="text-[9.5px] font-medium leading-tight">
-                                {opt.label}
-                              </div>
-                              <div className="text-[8px] text-slate-400 leading-tight">
-                                {opt.sub}
-                              </div>
+                              <Trash2 className="h-2.5 w-2.5" />
+                              <span>{confirmDeleteTarget === 'tinyasr' ? '确认删' : '清理'}</span>
                             </button>
-                          );
-                        })}
-                      </div>
+                          ) : (
+                            !subtitleModelState.tinyAsrDownloading && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSubtitleModelAction('download', 'tinyasr')}
+                                className="inline-flex items-center gap-0.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 px-1.5 py-0.5 text-violet-200 transition-colors shrink-0"
+                              >
+                                <Download className="h-2.5 w-2.5" />
+                                <span>下载 INT4</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
 
-                      <div className="text-[8.5px] leading-snug text-slate-400">
-                        {subtitleModelState.tinyAsrAvailable
-                          ? '已内置 Rust 原生推理库（约 45MB 内存），切换极速/均衡/高精度即时生效'
-                          : '旧版 APK 未内置原生推理库，更新新版 APK 后可用（当前自动回退 SenseVoice）'}
-                      </div>
-
-                      <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
-                        <span className="text-slate-400 truncate">
-                          {subtitleModelState.tinyAsrDownloaded
-                            ? `${subtitleModelState.tinyAsrAvailable ? '已就绪' : '已缓存'} · ${tinyMb}MB${
-                                subtitleModelState.tinyAsrArch &&
-                                subtitleModelState.tinyAsrThreads > 0
-                                  ? ` · ${subtitleModelState.tinyAsrArch}×${subtitleModelState.tinyAsrThreads}`
-                                  : ''
-                              }${
-                                subtitleModelState.tinyAsrLastInferMs > 0
-                                  ? ` · ${subtitleModelState.tinyAsrLastInferMs}ms`
-                                  : ''
-                              }`
-                            : '未下载'}
+                  {/* Collapsible Row 3C-2: Adaptive Audio-Video Sync & Peripheral ASR Tuning */}
+                  <div className="rounded-md bg-slate-900/55 border border-white/10 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedAsrTuning((v) => !v)}
+                      className="w-full flex items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-white/5 transition-colors"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Settings2 className="h-3 w-3 text-sky-300 shrink-0" />
+                        <span className="text-[10px] font-medium text-slate-200 shrink-0">
+                          音画同步与识别参数
                         </span>
-                        {subtitleModelState.tinyAsrDownloaded ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleSubtitleModelAction('delete', 'tinyasr');
-                            }}
-                            className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
-                              confirmDeleteTarget === 'tinyasr'
-                                ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
-                                : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
-                            }`}
-                          >
-                            <Trash2 className="h-2.5 w-2.5" />
-                            <span>
-                              {confirmDeleteTarget === 'tinyasr' ? '确认删' : '清理'}
+                        <span className="text-[8.5px] text-slate-400 truncate">
+                          预读 {( (subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs) / 1000 ).toFixed(1)}s
+                          {syncOffsetMs !== 0 ? ` · 微调 ${formatSyncOffsetLabel(syncOffsetMs)}` : ''}
+                          {subtitleMeasuredAsrMs > 0 ? ` · ASR ${subtitleMeasuredAsrMs}ms` : ''}
+                          {subtitleMeasuredRtf > 0 ? ` · RTF ${subtitleMeasuredRtf.toFixed(2)}` : ''}
+                        </span>
+                      </div>
+                      <ChevronDown
+                        className={`h-3 w-3 text-slate-400 shrink-0 transition-transform ${
+                          showAdvancedAsrTuning ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+
+                    {showAdvancedAsrTuning && (
+                      <div className="px-2 pb-2 pt-1.5 border-t border-white/10 space-y-2">
+                        {/* Per-model Audio-Video Sync Strategy */}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[9px]">
+                            <span className="text-slate-300 font-medium">音画同步策略</span>
+                            <span className="text-slate-400">
+                              目标预读 {(activeSyncProfile.baseLeadMs / 1000).toFixed(1)}s · 分片 {(activeSyncProfile.softSplitMs / 1000).toFixed(1)}s
                             </span>
-                          </button>
-                        ) : (
-                          !subtitleModelState.tinyAsrDownloading && (
+                          </div>
+                          <div className="grid grid-cols-4 gap-1">
+                            {ASR_SYNC_STRATEGY_OPTIONS.map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setSyncStrategy(opt.id)}
+                                title={opt.hint}
+                                className={`rounded py-1 px-1 text-[9px] font-medium border transition-colors ${
+                                  syncStrategy === opt.id
+                                    ? 'bg-sky-500/25 border-sky-400/50 text-sky-100'
+                                    : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Live Lip-Sync Offset Slider (-2000ms .. +2000ms) */}
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[9px]">
+                            <span className="text-slate-300 font-medium">实时唇音偏移（免重载生效）</span>
+                            <span className="font-mono text-sky-300">
+                              {formatSyncOffsetLabel(syncOffsetMs)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSubtitleLocalModel('tinyasr');
-                                void handleSubtitleModelAction('download', 'tinyasr');
-                              }}
-                              className="inline-flex items-center gap-0.5 rounded bg-violet-500/20 hover:bg-violet-500/30 border border-violet-400/35 px-1.5 py-0.5 text-violet-200 transition-colors shrink-0"
+                              onClick={() => setSyncOffsetMs((v) => Math.max(-2000, v - 200))}
+                              className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
                             >
-                              <Download className="h-2.5 w-2.5" />
-                              <span>下载 INT4</span>
+                              -0.2s
                             </button>
-                          )
+                            <input
+                              type="range"
+                              min={-2000}
+                              max={2000}
+                              step={100}
+                              value={syncOffsetMs}
+                              onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
+                              className="flex-1 h-1.5 accent-sky-400 cursor-pointer"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setSyncOffsetMs((v) => Math.min(2000, v + 200))}
+                              className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
+                            >
+                              +0.2s
+                            </button>
+                            {syncOffsetMs !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSyncOffsetMs(0)}
+                                className="rounded bg-white/5 px-1.5 py-0.5 text-[8.5px] text-slate-300 hover:text-white shrink-0"
+                              >
+                                归零
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Language & VAD Anti-BGM Row */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          <div className="space-y-1">
+                            <div className="text-[9px] text-slate-300 font-medium">识别语种</div>
+                            <div className="grid grid-cols-6 gap-1">
+                              {ASR_LANGUAGE_OPTIONS.map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => setAsrLanguage(opt.id)}
+                                  className={`rounded py-0.5 text-[8.5px] font-medium border transition-colors ${
+                                    asrLanguage === opt.id
+                                      ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-100'
+                                      : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            <div className="text-[9px] text-slate-300 font-medium">VAD 抗背景乐</div>
+                            <div className="grid grid-cols-3 gap-1">
+                              {ASR_VAD_OPTIONS.map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  title={opt.hint}
+                                  onClick={() => setVadMode(opt.id)}
+                                  className={`rounded py-0.5 text-[8.5px] font-medium border transition-colors ${
+                                    vadMode === opt.id
+                                      ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-100'
+                                      : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* CPU Threads & ITN Punctuation Row */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1">
+                            <span className="text-[9px] text-slate-400">推理线程</span>
+                            {[0, 2, 3, 4].map((th) => (
+                              <button
+                                key={th}
+                                type="button"
+                                onClick={() => setAsrThreads(th)}
+                                className={`rounded px-1.5 py-0.5 text-[8.5px] font-medium border transition-colors ${
+                                  asrThreads === th
+                                    ? 'bg-sky-500/25 border-sky-400/50 text-sky-100'
+                                    : 'bg-slate-950/60 border-white/10 text-slate-300 hover:bg-white/5'
+                                }`}
+                              >
+                                {th === 0 ? '自动' : `${th}核`}
+                              </button>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAsrUseItn((v) => !v)}
+                            className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[8.5px] font-medium border transition-colors ${
+                              asrUseItn
+                                ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                                : 'bg-slate-950/60 border-white/10 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <span>ITN 标点：{asrUseItn ? '保留' : '清爽无标点'}</span>
+                          </button>
+                        </div>
+
+                        {(subtitleMeasuredAsrMs > 0 || subtitleMeasuredTranslateMs > 0) && (
+                          <div className="text-[8.5px] text-slate-400 flex flex-wrap items-center gap-2 border-t border-white/5 pt-1">
+                            <span>实测 ASR {subtitleMeasuredAsrMs}ms</span>
+                            {subtitleMeasuredTranslateMs > 0 && (
+                              <span>· 翻译 {subtitleMeasuredTranslateMs}ms</span>
+                            )}
+                            {subtitleMeasuredRtf > 0 && (
+                              <span>· RTF {subtitleMeasuredRtf.toFixed(2)}</span>
+                            )}
+                            <span>· 伺服预读 {(subtitleSyncLeadMs / 1000).toFixed(1)}s</span>
+                          </div>
                         )}
                       </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               )}

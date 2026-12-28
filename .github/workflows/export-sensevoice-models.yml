@@ -1,0 +1,76 @@
+name: Export SenseVoice Anime-JA ONNX Models
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag for exported Sherpa-ONNX models'
+        required: false
+        default: 'models-sensevoice-anime-ja'
+
+permissions:
+  contents: write
+
+jobs:
+  export-anime-ja:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PyTorch CPU, ONNX & Sherpa export dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir \
+            torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir \
+            onnx onnxruntime sentencepiece huggingface_hub pyyaml numpy
+
+      - name: Download masterofaudio2077/sensevoice-small-anime-ja & Sherpa-ONNX exporter
+        run: |
+          mkdir -p /tmp/sv-export/src /tmp/sv-export/out
+          python - <<'PY'
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              repo_id="masterofaudio2077/sensevoice-small-anime-ja",
+              local_dir="/tmp/sv-export/src",
+              allow_patterns=[
+                  "model.pt",
+                  "am.mvn",
+                  "chn_jpn_yue_eng_ko_spectok.bpe.model",
+                  "config.yaml",
+                  "configuration.json",
+              ],
+          )
+          PY
+          git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx.git /tmp/sherpa-onnx
+          cp -r /tmp/sherpa-onnx/scripts/sense-voice/* /tmp/sv-export/src/
+
+      - name: Export Sherpa-ONNX FP32 & INT8 models + tokens.txt
+        run: |
+          cd /tmp/sv-export/src
+          python generate-tokens.py
+          python export-onnx.py
+          ls -lh model.onnx model.int8.onnx tokens.txt
+          mv model.onnx model.int8.onnx tokens.txt /tmp/sv-export/out/
+
+      - name: Publish exported ONNX models to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || 'models-sensevoice-anime-ja' }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "SenseVoice Anime-JA (Sherpa-ONNX)" \
+              --notes "Sherpa-ONNX INT8 (~228MB) and FP32 (~894MB) exports of masterofaudio2077/sensevoice-small-anime-ja for CloudStream Source Forge."
+          fi
+          gh release upload "$TAG" \
+            /tmp/sv-export/out/model.int8.onnx \
+            /tmp/sv-export/out/model.onnx \
+            /tmp/sv-export/out/tokens.txt \
+            --clobber

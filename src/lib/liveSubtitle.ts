@@ -3,15 +3,39 @@ import {
   proxyAwareFetch,
   transcribeNativeSubtitlePcm,
 } from './nativeBrowser';
+import {
+  clampStreamingChunkMs,
+  clampStreamingOverlapMs,
+  clampSyncOffsetMs,
+  normalizeAsrLanguage,
+  normalizeLocalModel,
+  normalizeOpenAsrQuant,
+  normalizeSyncStrategy,
+  normalizeVadMode,
+  type AsrLanguage,
+  type AsrSyncStrategy,
+  type AsrVadMode,
+  type OpenAsrQuant,
+  type SenseVoicePrecision,
+  type SubtitleLocalModel,
+  type TinyAsrDecodeMode,
+} from './asrModels';
+
+export type {
+  AsrLanguage,
+  AsrSyncStrategy,
+  AsrVadMode,
+  OpenAsrQuant,
+  SenseVoicePrecision,
+  SubtitleLocalModel,
+  TinyAsrDecodeMode,
+};
 
 export type SubtitleDisplayMode = 'bilingual' | 'zh' | 'ja';
 export type SubtitleFontSize = 'sm' | 'md' | 'lg';
 export type SubtitleEnginePref = 'auto' | 'local' | 'cloud';
 export type SubtitleCloudProvider = 'free_cloud' | 'custom_backend';
 export type SubtitleActiveEngine = 'system_local' | 'sherpa_local' | 'cloud' | 'none';
-export type SubtitleLocalModel = 'sensevoice' | 'tinyasr';
-export type SenseVoicePrecision = 'int8' | 'fp32';
-export type TinyAsrDecodeMode = 'fast' | 'balanced' | 'accurate';
 
 export interface SubtitleEntry {
   id: string;
@@ -30,6 +54,16 @@ export interface SubtitlePrefs {
   localModel: SubtitleLocalModel;
   senseVoicePrecision: SenseVoicePrecision;
   tinyAsrDecodeMode: TinyAsrDecodeMode;
+  openAsrQuant: OpenAsrQuant;
+  asrLanguage: AsrLanguage;
+  asrUseItn: boolean;
+  asrThreads: number;
+  vadMode: AsrVadMode;
+  streamingChunkMs: number;
+  streamingOverlapMs: number;
+  syncStrategy: AsrSyncStrategy;
+  syncOffsetMs: number;
+  animeCustomUrl: string;
 }
 
 export interface SubtitleSyncCue {
@@ -70,6 +104,16 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     localModel: 'sensevoice',
     senseVoicePrecision: 'int8',
     tinyAsrDecodeMode: 'accurate',
+    openAsrQuant: 'q4_k',
+    asrLanguage: 'ja',
+    asrUseItn: false,
+    asrThreads: 0,
+    vadMode: 'standard',
+    streamingChunkMs: 900,
+    streamingOverlapMs: 320,
+    syncStrategy: 'auto',
+    syncOffsetMs: 0,
+    animeCustomUrl: '',
   };
   try {
     const raw = window.localStorage.getItem(SUBTITLE_PREFS_KEY);
@@ -93,14 +137,27 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
         : 'free_cloud';
     const syncEnabled = typeof parsed.syncEnabled === 'boolean' ? parsed.syncEnabled : true;
     const karaokeEnabled = typeof parsed.karaokeEnabled === 'boolean' ? parsed.karaokeEnabled : true;
-    const localModel: SubtitleLocalModel =
-      parsed.localModel === 'tinyasr' ? 'tinyasr' : 'sensevoice';
+    const localModel: SubtitleLocalModel = normalizeLocalModel(parsed.localModel);
     const senseVoicePrecision: SenseVoicePrecision =
       parsed.senseVoicePrecision === 'fp32' ? 'fp32' : 'int8';
     const tinyAsrDecodeMode: TinyAsrDecodeMode =
       parsed.tinyAsrDecodeMode === 'fast' || parsed.tinyAsrDecodeMode === 'balanced'
         ? parsed.tinyAsrDecodeMode
         : 'accurate';
+    const openAsrQuant: OpenAsrQuant = normalizeOpenAsrQuant(parsed.openAsrQuant);
+    const asrLanguage: AsrLanguage = normalizeAsrLanguage(parsed.asrLanguage);
+    const asrUseItn = typeof parsed.asrUseItn === 'boolean' ? parsed.asrUseItn : false;
+    const asrThreads =
+      typeof parsed.asrThreads === 'number' && Number.isFinite(parsed.asrThreads)
+        ? Math.max(0, Math.min(6, Math.round(parsed.asrThreads)))
+        : 0;
+    const vadMode: AsrVadMode = normalizeVadMode(parsed.vadMode);
+    const streamingChunkMs = clampStreamingChunkMs(parsed.streamingChunkMs);
+    const streamingOverlapMs = clampStreamingOverlapMs(parsed.streamingOverlapMs);
+    const syncStrategy: AsrSyncStrategy = normalizeSyncStrategy(parsed.syncStrategy);
+    const syncOffsetMs = clampSyncOffsetMs(parsed.syncOffsetMs);
+    const animeCustomUrl =
+      typeof parsed.animeCustomUrl === 'string' ? parsed.animeCustomUrl.trim() : '';
     return {
       mode,
       fontSize,
@@ -111,6 +168,16 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
       localModel,
       senseVoicePrecision,
       tinyAsrDecodeMode,
+      openAsrQuant,
+      asrLanguage,
+      asrUseItn,
+      asrThreads,
+      vadMode,
+      streamingChunkMs,
+      streamingOverlapMs,
+      syncStrategy,
+      syncOffsetMs,
+      animeCustomUrl,
     };
   } catch {
     return defaults;
@@ -687,6 +754,11 @@ export interface WebSubtitleTapOptions {
   localModel?: SubtitleLocalModel;
   senseVoicePrecision?: SenseVoicePrecision;
   tinyAsrDecodeMode?: TinyAsrDecodeMode;
+  openAsrQuant?: OpenAsrQuant;
+  asrLanguage?: AsrLanguage;
+  asrUseItn?: boolean;
+  asrThreads?: number;
+  syncOffsetMs?: number;
   /** Optional same-origin proxy URL for non-HLS cross-origin MP4 shadow capture on Web */
   proxyMediaUrl?: string;
   /** Optional media loader to attach HLS/MP4 stream onto the hidden silent look-ahead <video> */
@@ -985,12 +1057,18 @@ export function startWebVideoSubtitleTap(
   const cloudProvider = opts.cloudProvider || 'free_cloud';
   const hasCustomBackend = opts.hasCustomBackend !== false;
   const isNativeApp = Boolean(opts.isNativeApp);
-  const localModel: SubtitleLocalModel = opts.localModel === 'tinyasr' ? 'tinyasr' : 'sensevoice';
+  const localModel: SubtitleLocalModel = normalizeLocalModel(opts.localModel);
   const senseVoicePrecision: SenseVoicePrecision = opts.senseVoicePrecision === 'fp32' ? 'fp32' : 'int8';
   const tinyAsrDecodeMode: TinyAsrDecodeMode =
     opts.tinyAsrDecodeMode === 'fast' || opts.tinyAsrDecodeMode === 'balanced'
       ? opts.tinyAsrDecodeMode
       : 'accurate';
+  const openAsrQuant: OpenAsrQuant = normalizeOpenAsrQuant(opts.openAsrQuant);
+  const asrLanguage: AsrLanguage = normalizeAsrLanguage(opts.asrLanguage);
+  const asrUseItn = Boolean(opts.asrUseItn);
+  const asrThreads =
+    typeof opts.asrThreads === 'number' ? Math.max(0, Math.min(6, Math.round(opts.asrThreads))) : 0;
+  const syncOffsetMs = clampSyncOffsetMs(opts.syncOffsetMs);
 
   let stopped = false;
   let processor: ScriptProcessorNode | null = null;
@@ -1043,12 +1121,14 @@ export function startWebVideoSubtitleTap(
   const SOFT_DIP_THRESHOLD = VAD_THRESHOLD * 1.35;
   const isLocalNativeRoute =
     isNativeSubtitleTranscribeAvailable() &&
-    (enginePref === 'local' || enginePref === 'auto') &&
-    (localModel === 'sensevoice' || localModel === 'tinyasr');
+    (enginePref === 'local' || enginePref === 'auto');
   const getActiveLimits = () =>
     computeAdaptiveSubtitleChunkLimits({
       sampleRate: TARGET_RATE,
-      isFp32: senseVoicePrecision === 'fp32' && localModel === 'sensevoice',
+      isFp32:
+        (senseVoicePrecision === 'fp32' &&
+          (localModel === 'sensevoice' || localModel === 'sensevoice_anime_ja')) ||
+        (localModel === 'openasr' && openAsrQuant === 'fp16'),
       isLocalNative: isLocalNativeRoute,
       measuredLatencyMs,
     });
@@ -1127,6 +1207,10 @@ export function startWebVideoSubtitleTap(
         localModel,
         senseVoicePrecision,
         tinyAsrDecodeMode,
+        openAsrQuant,
+        asrLanguage,
+        asrUseItn,
+        asrThreads,
       });
       if (nativeRes) {
         return nativeRes;
@@ -1740,7 +1824,7 @@ export function startWebVideoSubtitleTap(
       drainPendingUtterances();
     }
     if (lookAheadActive) {
-      const playMs = Math.round(video.currentTime * 1000);
+      const playMs = Math.max(0, Math.round(video.currentTime * 1000) + syncOffsetMs);
       const cue = pickActiveSubtitleCue(cueQueue, playMs, 560, 220);
       if (cue) {
         const dur = Math.max(300, cue.endMs - cue.startMs);

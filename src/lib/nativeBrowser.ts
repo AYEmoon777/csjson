@@ -13,6 +13,15 @@ import {
   type Socks5ProxyConfig,
 } from './proxyConfig.ts';
 import { apiUrl } from './api.ts';
+import type {
+  AsrLanguage,
+  AsrSyncStrategy,
+  AsrVadMode,
+  OpenAsrQuant,
+  SenseVoicePrecision,
+  SubtitleLocalModel,
+  TinyAsrDecodeMode,
+} from './asrModels.ts';
 
 export interface CapturedBrowserStream {
   url: string;
@@ -245,6 +254,12 @@ interface NativeBrowserPluginInterface {
     subtitleSyncBuffering?: boolean;
     subtitleSyncLeadMs?: number;
     subtitleMeasuredLatencyMs?: number;
+    subtitleMeasuredAsrMs?: number;
+    subtitleMeasuredTranslateMs?: number;
+    subtitleMeasuredRtf?: number;
+    subtitleLocalModel?: SubtitleLocalModel;
+    subtitleSyncStrategy?: AsrSyncStrategy;
+    subtitleSyncOffsetMs?: number;
     subtitleKaraokeProgress?: number;
     subtitleSherpaAvailable?: boolean;
     subtitleModelDownloaded?: boolean;
@@ -262,9 +277,18 @@ interface NativeBrowserPluginInterface {
     cloudEndpoint?: string;
     syncEnabled?: boolean;
     karaokeEnabled?: boolean;
-    localModel?: 'sensevoice' | 'tinyasr';
-    senseVoicePrecision?: 'int8' | 'fp32';
-    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
+    localModel?: SubtitleLocalModel;
+    senseVoicePrecision?: SenseVoicePrecision;
+    tinyAsrDecodeMode?: TinyAsrDecodeMode;
+    openAsrQuant?: OpenAsrQuant;
+    asrLanguage?: AsrLanguage;
+    asrUseItn?: boolean;
+    asrThreads?: number;
+    vadMode?: AsrVadMode;
+    streamingChunkMs?: number;
+    streamingOverlapMs?: number;
+    syncStrategy?: AsrSyncStrategy;
+    syncOffsetMs?: number;
   }) => Promise<{
     ok?: boolean;
     enabled?: boolean;
@@ -274,15 +298,27 @@ interface NativeBrowserPluginInterface {
     cloudProvider?: 'free_cloud' | 'custom_backend';
     syncEnabled?: boolean;
     karaokeEnabled?: boolean;
-    localModel?: 'sensevoice' | 'tinyasr';
-    senseVoicePrecision?: 'int8' | 'fp32';
-    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
+    localModel?: SubtitleLocalModel;
+    senseVoicePrecision?: SenseVoicePrecision;
+    tinyAsrDecodeMode?: TinyAsrDecodeMode;
+    openAsrQuant?: OpenAsrQuant;
+    asrLanguage?: AsrLanguage;
+    asrUseItn?: boolean;
+    asrThreads?: number;
+    vadMode?: AsrVadMode;
+    streamingChunkMs?: number;
+    streamingOverlapMs?: number;
+    syncStrategy?: AsrSyncStrategy;
+    syncOffsetMs?: number;
   } | null>;
   skipSubtitleSyncWait?: () => Promise<{ ok?: boolean } | null>;
   manageSubtitleModel?: (options: {
     action: 'status' | 'download' | 'cancel' | 'delete';
-    model?: 'sensevoice' | 'tinyasr';
-    precision?: 'int8' | 'fp32';
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    quant?: OpenAsrQuant;
+    customUrl?: string;
+    githubRepo?: string;
   }) => Promise<{
     ok?: boolean;
     androidSdk?: number;
@@ -298,6 +334,28 @@ interface NativeBrowserPluginInterface {
     int8SizeBytes?: number;
     fp32SizeBytes?: number;
     downloadingPrecision?: string;
+    downloadingVariant?: string;
+    animeInt8Downloaded?: boolean;
+    animeFp32Downloaded?: boolean;
+    animeInt8SizeBytes?: number;
+    animeFp32SizeBytes?: number;
+    openAsrAvailable?: boolean;
+    openAsrDownloaded?: boolean;
+    openAsrQ4kDownloaded?: boolean;
+    openAsrQ80Downloaded?: boolean;
+    openAsrFp16Downloaded?: boolean;
+    openAsrQ4kSizeBytes?: number;
+    openAsrQ80SizeBytes?: number;
+    openAsrFp16SizeBytes?: number;
+    openAsrDownloading?: boolean;
+    openAsrProgress?: number;
+    openAsrStatus?: string;
+    openAsrDownloadingQuant?: string;
+    openAsrSizeBytes?: number;
+    openAsrArch?: string;
+    openAsrThreads?: number;
+    openAsrLastInferMs?: number;
+    openAsrLastAvgRtf?: number;
     tinyAsrAvailable?: boolean;
     tinyAsrDownloaded?: boolean;
     tinyAsrDownloading?: boolean;
@@ -321,9 +379,13 @@ interface NativeBrowserPluginInterface {
     cloudProvider?: 'free_cloud' | 'custom_backend';
     cloudEndpoint?: string;
     prevContext?: string;
-    localModel?: 'sensevoice' | 'tinyasr';
-    senseVoicePrecision?: 'int8' | 'fp32';
-    tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
+    localModel?: SubtitleLocalModel;
+    senseVoicePrecision?: SenseVoicePrecision;
+    tinyAsrDecodeMode?: TinyAsrDecodeMode;
+    openAsrQuant?: OpenAsrQuant;
+    asrLanguage?: AsrLanguage;
+    asrUseItn?: boolean;
+    asrThreads?: number;
   }) => Promise<{
     ja?: string;
     zh?: string;
@@ -1610,6 +1672,12 @@ export interface NativeOverlayStatus {
   subtitleSyncBuffering?: boolean;
   subtitleSyncLeadMs?: number;
   subtitleMeasuredLatencyMs?: number;
+  subtitleMeasuredAsrMs?: number;
+  subtitleMeasuredTranslateMs?: number;
+  subtitleMeasuredRtf?: number;
+  subtitleLocalModel?: SubtitleLocalModel;
+  subtitleSyncStrategy?: AsrSyncStrategy;
+  subtitleSyncOffsetMs?: number;
   subtitleKaraokeProgress?: number;
   subtitleSherpaAvailable?: boolean;
   subtitleModelDownloaded?: boolean;
@@ -1633,6 +1701,28 @@ export interface NativeSubtitleModelState {
   int8SizeBytes: number;
   fp32SizeBytes: number;
   downloadingPrecision: 'int8' | 'fp32' | '';
+  downloadingVariant: 'official' | 'anime_ja' | '';
+  animeInt8Downloaded: boolean;
+  animeFp32Downloaded: boolean;
+  animeInt8SizeBytes: number;
+  animeFp32SizeBytes: number;
+  openAsrAvailable: boolean;
+  openAsrDownloaded: boolean;
+  openAsrQ4kDownloaded: boolean;
+  openAsrQ80Downloaded: boolean;
+  openAsrFp16Downloaded: boolean;
+  openAsrQ4kSizeBytes: number;
+  openAsrQ80SizeBytes: number;
+  openAsrFp16SizeBytes: number;
+  openAsrDownloading: boolean;
+  openAsrProgress: number;
+  openAsrStatus: string;
+  openAsrDownloadingQuant: OpenAsrQuant | '';
+  openAsrSizeBytes: number;
+  openAsrArch?: string;
+  openAsrThreads?: number;
+  openAsrLastInferMs?: number;
+  openAsrLastAvgRtf?: number;
   tinyAsrAvailable: boolean;
   tinyAsrDownloaded: boolean;
   tinyAsrDownloading: boolean;
@@ -1781,6 +1871,24 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
       ...(typeof res?.subtitleMeasuredLatencyMs === 'number' && Number.isFinite(res.subtitleMeasuredLatencyMs)
         ? { subtitleMeasuredLatencyMs: Math.max(0, Math.round(res.subtitleMeasuredLatencyMs)) }
         : {}),
+      ...(typeof res?.subtitleMeasuredAsrMs === 'number' && Number.isFinite(res.subtitleMeasuredAsrMs)
+        ? { subtitleMeasuredAsrMs: Math.max(0, Math.round(res.subtitleMeasuredAsrMs)) }
+        : {}),
+      ...(typeof res?.subtitleMeasuredTranslateMs === 'number' && Number.isFinite(res.subtitleMeasuredTranslateMs)
+        ? { subtitleMeasuredTranslateMs: Math.max(0, Math.round(res.subtitleMeasuredTranslateMs)) }
+        : {}),
+      ...(typeof res?.subtitleMeasuredRtf === 'number' && Number.isFinite(res.subtitleMeasuredRtf)
+        ? { subtitleMeasuredRtf: Math.max(0, res.subtitleMeasuredRtf) }
+        : {}),
+      ...(res?.subtitleLocalModel
+        ? { subtitleLocalModel: res.subtitleLocalModel }
+        : {}),
+      ...(res?.subtitleSyncStrategy
+        ? { subtitleSyncStrategy: res.subtitleSyncStrategy }
+        : {}),
+      ...(typeof res?.subtitleSyncOffsetMs === 'number' && Number.isFinite(res.subtitleSyncOffsetMs)
+        ? { subtitleSyncOffsetMs: Math.round(res.subtitleSyncOffsetMs) }
+        : {}),
       ...(typeof res?.subtitleKaraokeProgress === 'number' && Number.isFinite(res.subtitleKaraokeProgress)
         ? { subtitleKaraokeProgress: Math.max(0, Math.min(1, res.subtitleKaraokeProgress)) }
         : {}),
@@ -1817,9 +1925,18 @@ export async function setNativeFloatingPipSubtitle(options: {
   cloudEndpoint?: string;
   syncEnabled?: boolean;
   karaokeEnabled?: boolean;
-  localModel?: 'sensevoice' | 'tinyasr';
-  senseVoicePrecision?: 'int8' | 'fp32';
-  tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
+  localModel?: SubtitleLocalModel;
+  senseVoicePrecision?: SenseVoicePrecision;
+  tinyAsrDecodeMode?: TinyAsrDecodeMode;
+  openAsrQuant?: OpenAsrQuant;
+  asrLanguage?: AsrLanguage;
+  asrUseItn?: boolean;
+  asrThreads?: number;
+  vadMode?: AsrVadMode;
+  streamingChunkMs?: number;
+  streamingOverlapMs?: number;
+  syncStrategy?: AsrSyncStrategy;
+  syncOffsetMs?: number;
 }): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.setFloatingPipSubtitle !== 'function') return false;
@@ -1836,6 +1953,15 @@ export async function setNativeFloatingPipSubtitle(options: {
       ...(options.localModel ? { localModel: options.localModel } : {}),
       ...(options.senseVoicePrecision ? { senseVoicePrecision: options.senseVoicePrecision } : {}),
       ...(options.tinyAsrDecodeMode ? { tinyAsrDecodeMode: options.tinyAsrDecodeMode } : {}),
+      ...(options.openAsrQuant ? { openAsrQuant: options.openAsrQuant } : {}),
+      ...(options.asrLanguage ? { asrLanguage: options.asrLanguage } : {}),
+      ...(typeof options.asrUseItn === 'boolean' ? { asrUseItn: options.asrUseItn } : {}),
+      ...(typeof options.asrThreads === 'number' ? { asrThreads: options.asrThreads } : {}),
+      ...(options.vadMode ? { vadMode: options.vadMode } : {}),
+      ...(typeof options.streamingChunkMs === 'number' ? { streamingChunkMs: options.streamingChunkMs } : {}),
+      ...(typeof options.streamingOverlapMs === 'number' ? { streamingOverlapMs: options.streamingOverlapMs } : {}),
+      ...(options.syncStrategy ? { syncStrategy: options.syncStrategy } : {}),
+      ...(typeof options.syncOffsetMs === 'number' ? { syncOffsetMs: options.syncOffsetMs } : {}),
     });
     return Boolean(res?.ok ?? true);
   } catch {
@@ -1857,8 +1983,11 @@ export async function skipNativeSubtitleSyncWait(): Promise<boolean> {
 export async function manageNativeSubtitleModel(
   action: 'status' | 'download' | 'cancel' | 'delete',
   options?: {
-    model?: 'sensevoice' | 'tinyasr';
-    precision?: 'int8' | 'fp32';
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    quant?: OpenAsrQuant;
+    customUrl?: string;
+    githubRepo?: string;
   }
 ): Promise<NativeSubtitleModelState | null> {
   const plugin = getNativeBrowserPlugin();
@@ -1868,11 +1997,20 @@ export async function manageNativeSubtitleModel(
       action,
       ...(options?.model ? { model: options.model } : {}),
       ...(options?.precision ? { precision: options.precision } : {}),
+      ...(options?.quant ? { quant: options.quant } : {}),
+      ...(options?.customUrl ? { customUrl: options.customUrl } : {}),
+      ...(options?.githubRepo ? { githubRepo: options.githubRepo } : {}),
     });
     if (!res) return null;
     const dlPrecRaw = typeof res.downloadingPrecision === 'string' ? res.downloadingPrecision : '';
     const downloadingPrecision: 'int8' | 'fp32' | '' =
       dlPrecRaw === 'fp32' ? 'fp32' : dlPrecRaw === 'int8' ? 'int8' : '';
+    const dlVarRaw = typeof res.downloadingVariant === 'string' ? res.downloadingVariant : '';
+    const downloadingVariant: 'official' | 'anime_ja' | '' =
+      dlVarRaw === 'anime_ja' ? 'anime_ja' : dlVarRaw === 'official' ? 'official' : '';
+    const dlQuantRaw = typeof res.openAsrDownloadingQuant === 'string' ? res.openAsrDownloadingQuant : '';
+    const openAsrDownloadingQuant: OpenAsrQuant | '' =
+      dlQuantRaw === 'q4_k' || dlQuantRaw === 'q8_0' || dlQuantRaw === 'fp16' ? dlQuantRaw : '';
     return {
       androidSdk: typeof res.androidSdk === 'number' ? Math.round(res.androidSdk) : 0,
       androidRelease: typeof res.androidRelease === 'string' ? res.androidRelease : '',
@@ -1899,6 +2037,63 @@ export async function manageNativeSubtitleModel(
           ? Math.max(0, Math.round(res.fp32SizeBytes))
           : 0,
       downloadingPrecision,
+      downloadingVariant,
+      animeInt8Downloaded: Boolean(res.animeInt8Downloaded),
+      animeFp32Downloaded: Boolean(res.animeFp32Downloaded),
+      animeInt8SizeBytes:
+        typeof res.animeInt8SizeBytes === 'number' && Number.isFinite(res.animeInt8SizeBytes)
+          ? Math.max(0, Math.round(res.animeInt8SizeBytes))
+          : 0,
+      animeFp32SizeBytes:
+        typeof res.animeFp32SizeBytes === 'number' && Number.isFinite(res.animeFp32SizeBytes)
+          ? Math.max(0, Math.round(res.animeFp32SizeBytes))
+          : 0,
+      openAsrAvailable: Boolean(res.openAsrAvailable),
+      openAsrDownloaded: Boolean(res.openAsrDownloaded),
+      openAsrQ4kDownloaded: Boolean(res.openAsrQ4kDownloaded),
+      openAsrQ80Downloaded: Boolean(res.openAsrQ80Downloaded),
+      openAsrFp16Downloaded: Boolean(res.openAsrFp16Downloaded),
+      openAsrQ4kSizeBytes:
+        typeof res.openAsrQ4kSizeBytes === 'number' && Number.isFinite(res.openAsrQ4kSizeBytes)
+          ? Math.max(0, Math.round(res.openAsrQ4kSizeBytes))
+          : 0,
+      openAsrQ80SizeBytes:
+        typeof res.openAsrQ80SizeBytes === 'number' && Number.isFinite(res.openAsrQ80SizeBytes)
+          ? Math.max(0, Math.round(res.openAsrQ80SizeBytes))
+          : 0,
+      openAsrFp16SizeBytes:
+        typeof res.openAsrFp16SizeBytes === 'number' && Number.isFinite(res.openAsrFp16SizeBytes)
+          ? Math.max(0, Math.round(res.openAsrFp16SizeBytes))
+          : 0,
+      openAsrDownloading: Boolean(res.openAsrDownloading),
+      openAsrProgress:
+        typeof res.openAsrProgress === 'number' && Number.isFinite(res.openAsrProgress)
+          ? Math.max(0, Math.min(100, Math.round(res.openAsrProgress)))
+          : 0,
+      openAsrStatus: typeof res.openAsrStatus === 'string' ? res.openAsrStatus : '',
+      openAsrDownloadingQuant,
+      openAsrSizeBytes:
+        typeof res.openAsrSizeBytes === 'number' && Number.isFinite(res.openAsrSizeBytes)
+          ? Math.max(0, Math.round(res.openAsrSizeBytes))
+          : 0,
+      ...(typeof res.openAsrArch === 'string' && res.openAsrArch
+        ? { openAsrArch: res.openAsrArch }
+        : {}),
+      ...(typeof res.openAsrThreads === 'number' &&
+      Number.isFinite(res.openAsrThreads) &&
+      res.openAsrThreads > 0
+        ? { openAsrThreads: Math.round(res.openAsrThreads) }
+        : {}),
+      ...(typeof res.openAsrLastInferMs === 'number' &&
+      Number.isFinite(res.openAsrLastInferMs) &&
+      res.openAsrLastInferMs > 0
+        ? { openAsrLastInferMs: Math.round(res.openAsrLastInferMs) }
+        : {}),
+      ...(typeof res.openAsrLastAvgRtf === 'number' &&
+      Number.isFinite(res.openAsrLastAvgRtf) &&
+      res.openAsrLastAvgRtf > 0
+        ? { openAsrLastAvgRtf: res.openAsrLastAvgRtf }
+        : {}),
       tinyAsrAvailable: Boolean(res.tinyAsrAvailable),
       tinyAsrDownloaded: Boolean(res.tinyAsrDownloaded),
       tinyAsrDownloading: Boolean(res.tinyAsrDownloading),
@@ -2115,9 +2310,13 @@ export async function transcribeNativeSubtitlePcm(options: {
   cloudProvider?: 'free_cloud' | 'custom_backend';
   cloudEndpoint?: string;
   prevContext?: string;
-  localModel?: 'sensevoice' | 'tinyasr';
-  senseVoicePrecision?: 'int8' | 'fp32';
-  tinyAsrDecodeMode?: 'fast' | 'balanced' | 'accurate';
+  localModel?: SubtitleLocalModel;
+  senseVoicePrecision?: SenseVoicePrecision;
+  tinyAsrDecodeMode?: TinyAsrDecodeMode;
+  openAsrQuant?: OpenAsrQuant;
+  asrLanguage?: AsrLanguage;
+  asrUseItn?: boolean;
+  asrThreads?: number;
 }): Promise<{
   ja: string;
   zh: string;
