@@ -4064,6 +4064,80 @@ public class NativeBrowserPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void openNativeAsrControl(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        Intent intent = new Intent(ctx, NativeAsrControlActivity.class);
+        intent.putExtra(
+                NativeAsrControlActivity.EXTRA_MODEL,
+                LiveSubtitleEngine.normalizeLocalModel(
+                        call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+                )
+        );
+        intent.putExtra(
+                NativeAsrControlActivity.EXTRA_PRECISION,
+                call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
+        );
+        intent.putExtra(
+                NativeAsrControlActivity.EXTRA_OPENASR_QUANT,
+                OpenAsrLocalRecognizer.normalizeQuant(
+                        call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+                )
+        );
+        intent.putExtra(
+                NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS,
+                call.getInt("syncOffsetMs", 0)
+        );
+        intent.putExtra(
+                NativeAsrControlActivity.EXTRA_GITHUB_REPO,
+                call.getString("githubRepo", "")
+        );
+        startActivityForResult(call, intent, "handleNativeAsrControlResult");
+    }
+
+    @ActivityCallback
+    private void handleNativeAsrControlResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+        JSObject ret = new JSObject();
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            ret.put("updated", false);
+            call.resolve(ret);
+            return;
+        }
+        Intent data = result.getData();
+        ret.put("updated", true);
+        ret.put(
+                "model",
+                LiveSubtitleEngine.normalizeLocalModel(
+                        data.getStringExtra(NativeAsrControlActivity.RESULT_MODEL)
+                )
+        );
+        String prec = data.getStringExtra(NativeAsrControlActivity.RESULT_PRECISION);
+        ret.put(
+                "precision",
+                SherpaLocalRecognizer.PRECISION_FP32.equals(prec)
+                        ? SherpaLocalRecognizer.PRECISION_FP32
+                        : SherpaLocalRecognizer.PRECISION_INT8
+        );
+        ret.put(
+                "openAsrQuant",
+                OpenAsrLocalRecognizer.normalizeQuant(
+                        data.getStringExtra(NativeAsrControlActivity.RESULT_OPENASR_QUANT)
+                )
+        );
+        ret.put(
+                "syncOffsetMs",
+                data.getIntExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS, 0)
+        );
+        call.resolve(ret);
+    }
+
     private static final class SubtitleBridgeTask implements Runnable {
         final PluginCall call;
         final Runnable work;

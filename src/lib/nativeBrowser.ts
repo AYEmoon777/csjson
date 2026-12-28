@@ -374,6 +374,19 @@ interface NativeBrowserPluginInterface {
     deviceRamMb?: number;
     lowRamForFp32?: boolean;
   } | null>;
+  openNativeAsrControl?: (options?: {
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    openAsrQuant?: OpenAsrQuant;
+    syncOffsetMs?: number;
+    githubRepo?: string;
+  }) => Promise<{
+    updated?: boolean;
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    openAsrQuant?: OpenAsrQuant;
+    syncOffsetMs?: number;
+  } | null>;
   transcribeSubtitlePcm?: (options: {
     pcmBase64: string;
     enginePref?: 'auto' | 'local' | 'cloud';
@@ -2145,6 +2158,53 @@ export async function manageNativeSubtitleModel(
         ? { deviceRamMb: Math.round(res.deviceRamMb) }
         : {}),
       ...(typeof res.lowRamForFp32 === 'boolean' ? { lowRamForFp32: res.lowRamForFp32 } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface NativeAsrControlResult {
+  updated: boolean;
+  model?: SubtitleLocalModel;
+  precision?: SenseVoicePrecision;
+  openAsrQuant?: OpenAsrQuant;
+  syncOffsetMs?: number;
+}
+
+export function isNativeAsrControlAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.openNativeAsrControl === 'function');
+}
+
+export async function openNativeAsrControlPanel(options?: {
+  model?: SubtitleLocalModel;
+  precision?: SenseVoicePrecision;
+  openAsrQuant?: OpenAsrQuant;
+  syncOffsetMs?: number;
+  githubRepo?: string;
+}): Promise<NativeAsrControlResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.openNativeAsrControl !== 'function') {
+    return null;
+  }
+  try {
+    const res = await plugin.openNativeAsrControl({
+      ...(options?.model ? { model: options.model } : {}),
+      ...(options?.precision ? { precision: options.precision } : {}),
+      ...(options?.openAsrQuant ? { openAsrQuant: options.openAsrQuant } : {}),
+      ...(typeof options?.syncOffsetMs === 'number' ? { syncOffsetMs: options.syncOffsetMs } : {}),
+      ...(options?.githubRepo ? { githubRepo: options.githubRepo } : {}),
+    });
+    if (!res) return null;
+    return {
+      updated: Boolean(res.updated),
+      ...(res.model ? { model: res.model } : {}),
+      ...(res.precision ? { precision: res.precision } : {}),
+      ...(res.openAsrQuant ? { openAsrQuant: res.openAsrQuant } : {}),
+      ...(typeof res.syncOffsetMs === 'number' && Number.isFinite(res.syncOffsetMs)
+        ? { syncOffsetMs: Math.max(-2000, Math.min(2000, Math.round(res.syncOffsetMs))) }
+        : {}),
     };
   } catch {
     return null;

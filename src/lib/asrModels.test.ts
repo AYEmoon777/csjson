@@ -260,7 +260,7 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(exportsMap.includes('Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_*;'));
   assert.ok(!exportsMap.includes('JNI_OnLoad'));
 
-  // Balanced braces across all modified Java & C source files
+  // Balanced braces across all modified Java, Kotlin & C source files
   const filesToCheck = [
     'android-assets/native/openasr-jni/openasr_jni.c',
     'android-assets/java/com/streamforge/cloudstream/ModelDownloadHelper.java',
@@ -269,6 +269,8 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
     'android-assets/java/com/streamforge/cloudstream/LiveSubtitleEngine.java',
     'android-assets/java/com/streamforge/cloudstream/FloatingPipService.java',
     'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java',
+    'android-assets/kotlin/com/streamforge/cloudstream/StreamForgeM3Theme.kt',
+    'android-assets/kotlin/com/streamforge/cloudstream/NativeAsrControlActivity.kt',
   ];
   for (const relPath of filesToCheck) {
     const content = fs.readFileSync(path.join(root, relPath), 'utf8');
@@ -276,10 +278,14 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
     assert.equal(open, close, `Unbalanced braces in ${relPath}: open=${open}, close=${close}`);
   }
 
-  // Verify cross-class static symbol & constant references across all Android Java files
+  // Verify cross-class static symbol & constant references across all Android Java & Kotlin files
   const javaDir = path.join(root, 'android-assets/java/com/streamforge/cloudstream');
+  const kotlinDir = path.join(root, 'android-assets/kotlin/com/streamforge/cloudstream');
   const javaFiles = fs.readdirSync(javaDir).filter((f) => f.endsWith('.java'));
-  const classDefs: Record<string, { src: string; syms: Set<string> }> = {};
+  const kotlinFiles = fs.existsSync(kotlinDir)
+    ? fs.readdirSync(kotlinDir).filter((f) => f.endsWith('.kt'))
+    : [];
+  const classDefs: Record<string, { ext: string; src: string; syms: Set<string> }> = {};
   for (const f of javaFiles) {
     const src = fs.readFileSync(path.join(javaDir, f), 'utf8');
     const cls = f.replace(/\.java$/, '');
@@ -292,10 +298,22 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
     for (const m of src.matchAll(/\b(?:class|interface|enum)\s+(\w+)/g)) {
       syms.add(m[1]);
     }
-    classDefs[cls] = { src, syms };
+    classDefs[cls] = { ext: 'java', src, syms };
+  }
+  for (const f of kotlinFiles) {
+    const src = fs.readFileSync(path.join(kotlinDir, f), 'utf8');
+    const cls = f.replace(/\.kt$/, '');
+    const syms = new Set<string>();
+    for (const m of src.matchAll(/\b(?:const\s+)?(?:val|var|fun)\s+(\w+)/g)) {
+      syms.add(m[1]);
+    }
+    for (const m of src.matchAll(/\b(?:class|object|interface)\s+(\w+)/g)) {
+      syms.add(m[1]);
+    }
+    classDefs[cls] = { ext: 'kt', src, syms };
   }
   const missingSymbols: string[] = [];
-  for (const [cls, { src }] of Object.entries(classDefs)) {
+  for (const [cls, { ext, src }] of Object.entries(classDefs)) {
     const declaredCaps = new Set<string>();
     for (const m of src.matchAll(/\b([A-Z][A-Z0-9_]{3,})\s*=/g)) {
       declaredCaps.add(m[1]);
@@ -307,25 +325,31 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
         let m: RegExpExecArray | null;
         while ((m = re.exec(clean)) !== null) {
           const sym = m[1];
-          if (sym === 'class' || sym === 'this') continue;
+          if (sym === 'class' || sym === 'this' || sym === 'Companion') continue;
           if (!classDefs[target].syms.has(sym)) {
-            missingSymbols.push(`${cls}.java:${idx + 1}: missing ${target}.${sym}`);
+            missingSymbols.push(`${cls}.${ext}:${idx + 1}: missing ${target}.${sym}`);
           }
         }
       }
-      const noQualified = clean.replace(/\b[A-Z]\w+\.[A-Z][A-Z0-9_]+/g, '');
-      for (const m of noQualified.matchAll(
-        /\b(LOCAL_MODEL_[A-Z0-9_]+|SYNC_STRATEGY_[A-Z0-9_]+|VAD_MODE_[A-Z0-9_]+|ENGINE_[A-Z0-9_]+|PREF_[A-Z0-9_]+|CLOUD_PROVIDER_[A-Z0-9_]+|QUANT_[A-Z0-9_]+|VARIANT_[A-Z0-9_]+|PRECISION_[A-Z0-9_]+)\b/g
-      )) {
-        if (!declaredCaps.has(m[1])) {
-          missingSymbols.push(`${cls}.java:${idx + 1}: undeclared constant ${m[1]}`);
+      if (ext === 'java') {
+        const noQualified = clean.replace(/\b[A-Z]\w+\.[A-Z][A-Z0-9_]+/g, '');
+        for (const m of noQualified.matchAll(
+          /\b(LOCAL_MODEL_[A-Z0-9_]+|SYNC_STRATEGY_[A-Z0-9_]+|VAD_MODE_[A-Z0-9_]+|ENGINE_[A-Z0-9_]+|PREF_[A-Z0-9_]+|CLOUD_PROVIDER_[A-Z0-9_]+|QUANT_[A-Z0-9_]+|VARIANT_[A-Z0-9_]+|PRECISION_[A-Z0-9_]+)\b/g
+        )) {
+          if (!declaredCaps.has(m[1])) {
+            missingSymbols.push(`${cls}.java:${idx + 1}: undeclared constant ${m[1]}`);
+          }
         }
       }
     });
   }
-  assert.deepEqual(missingSymbols, [], `Found unresolved Java symbols:\n${missingSymbols.join('\n')}`);
+  assert.deepEqual(
+    missingSymbols,
+    [],
+    `Found unresolved Java/Kotlin symbols:\n${missingSymbols.join('\n')}`
+  );
 
-  // Verify CI workflows contain the OpenASR JNI build and Anime-JA ONNX export pipeline
+  // Verify CI workflows contain OpenASR JNI, Kotlin + Jetpack Compose Material 3 BOM, and Anime-JA ONNX export
   const buildApkYml = fs.readFileSync(path.join(root, '.github/workflows/build-apk.yml'), 'utf8');
   assert.ok(buildApkYml.includes('libopenasr_jni.so'));
   assert.ok(buildApkYml.includes('openasr-jni'));
@@ -336,7 +360,18 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('libc++_shared.so'));
   assert.ok(buildApkYml.includes('lib/arm64-v8a/libopenasr_jni.so'));
   assert.ok(!buildApkYml.includes('-x c android-assets/native/openasr-jni/openasr_jni.c'));
+  assert.ok(buildApkYml.includes('kotlin-gradle-plugin:1.9.22'));
+  assert.ok(buildApkYml.includes('kotlin-android'));
+  assert.ok(buildApkYml.includes('kotlinCompilerExtensionVersion'));
+  assert.ok(buildApkYml.includes('androidx.compose:compose-bom:2024.06.00'));
+  assert.ok(buildApkYml.includes('androidx.compose.material3:material3'));
+  assert.ok(buildApkYml.includes('.NativeAsrControlActivity'));
   assert.ok(openAsrJava.includes('getLibraryLoadError'));
+
+  // Validate inline node -e '...' Gradle/Manifest patch script parses cleanly as JS without unescaped single quotes
+  const nodeScriptMatch = buildApkYml.match(/node -e '([\s\S]*?)'\n\s*chmod \+x android\/gradlew/);
+  assert.ok(nodeScriptMatch, 'Expected inline node -e Gradle/Manifest patch script in build-apk.yml');
+  assert.doesNotThrow(() => new Function(nodeScriptMatch[1]), 'Inline Gradle patch JS failed syntax check');
 
   const exportModelsYml = fs.readFileSync(
     path.join(root, '.github/workflows/export-sensevoice-models.yml'),

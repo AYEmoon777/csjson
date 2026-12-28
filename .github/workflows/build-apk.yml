@@ -429,6 +429,10 @@ jobs:
             cp -r android-assets/java/* android/app/src/main/java/
             echo "Copied native Android InAppBrowserActivity & NativeBrowserPlugin"
           fi
+          if [ -d "android-assets/kotlin" ]; then
+            cp -r android-assets/kotlin/* android/app/src/main/java/
+            echo "Copied Jetpack Compose Material 3 Kotlin sources into android/app/src/main/java/"
+          fi
           node -e '
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
@@ -445,6 +449,10 @@ jobs:
             if (!xml.includes(".InAppBrowserActivity")) {
               const activityTag = "        <activity android:name=\".InAppBrowserActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\" />\n";
               xml = xml.replace("</application>", `${activityTag}    </application>`);
+            }
+            if (!xml.includes(".NativeAsrControlActivity")) {
+              const composeActivityTag = "        <activity android:name=\".NativeAsrControlActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${composeActivityTag}    </application>`);
             }
             if (!xml.includes(".FloatingPipService")) {
               const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
@@ -523,6 +531,19 @@ jobs:
             }
             fs.writeFileSync(manifestPath, xml, "utf8");
 
+            const rootGradlePath = "android/build.gradle";
+            if (fs.existsSync(rootGradlePath)) {
+              let rootGradle = fs.readFileSync(rootGradlePath, "utf8");
+              if (!rootGradle.includes("kotlin-gradle-plugin")) {
+                rootGradle = rootGradle.replace(
+                  /classpath\s+["\x27]com\.android\.tools\.build:gradle:[^"\x27]+["\x27]/,
+                  (m) => `${m}\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22"`
+                );
+                fs.writeFileSync(rootGradlePath, rootGradle, "utf8");
+                console.log("Injected Kotlin Gradle plugin 1.9.22 into android/build.gradle");
+              }
+            }
+
             const gradlePath = "android/app/build.gradle";
             if (fs.existsSync(gradlePath)) {
               let gradle = fs.readFileSync(gradlePath, "utf8");
@@ -532,6 +553,13 @@ jobs:
               const versionName = /^v\d/.test(refName) ? refName.slice(1) : `1.0.${runNumber}`;
               gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
               gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
+              if (!gradle.includes("kotlin-android")) {
+                gradle = gradle.replace(
+                  /apply plugin:\s*["\x27]com\.android\.application["\x27]/,
+                  "apply plugin: \"com.android.application\"\napply plugin: \"kotlin-android\""
+                );
+                console.log("Applied kotlin-android plugin in android/app/build.gradle");
+              }
               if (!gradle.includes("abiFilters")) {
                 gradle = gradle.replace(
                   /defaultConfig\s*\{/,
@@ -545,6 +573,38 @@ jobs:
                   "android {\n    packagingOptions {\n        pickFirst \"**/libc++_shared.so\"\n    }"
                 );
                 console.log("Injected libc++_shared.so pickFirst packaging option into android/app/build.gradle");
+              }
+              if (!gradle.includes("kotlinCompilerExtensionVersion")) {
+                const composeBlock = [
+                  "    compileOptions {",
+                  "        sourceCompatibility JavaVersion.VERSION_17",
+                  "        targetCompatibility JavaVersion.VERSION_17",
+                  "    }",
+                  "    kotlinOptions {",
+                  "        jvmTarget = \"17\"",
+                  "    }",
+                  "    buildFeatures {",
+                  "        compose true",
+                  "    }",
+                  "    composeOptions {",
+                  "        kotlinCompilerExtensionVersion = \"1.5.10\"",
+                  "    }"
+                ].join("\n");
+                gradle = gradle.replace(/android\s*\{/, `android {\n${composeBlock}`);
+                console.log("Enabled Jetpack Compose (Compiler 1.5.10 / JVM 17) in android/app/build.gradle");
+              }
+              if (!gradle.includes("androidx.compose:compose-bom")) {
+                const composeDeps = [
+                  "    implementation platform(\"androidx.compose:compose-bom:2024.06.00\")",
+                  "    implementation \"androidx.compose.ui:ui\"",
+                  "    implementation \"androidx.compose.ui:ui-graphics\"",
+                  "    implementation \"androidx.compose.foundation:foundation\"",
+                  "    implementation \"androidx.compose.material3:material3\"",
+                  "    implementation \"androidx.activity:activity-compose:1.9.0\"",
+                  "    implementation \"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1\""
+                ].join("\n");
+                gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${composeDeps}`);
+                console.log("Injected Jetpack Compose BOM 2024.06.00 + Material 3 dependencies into android/app/build.gradle");
               }
               if (!gradle.includes("media3-exoplayer")) {
                 const media3Deps = [

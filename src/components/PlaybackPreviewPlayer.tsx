@@ -60,7 +60,6 @@ import {
   type AsrSyncStrategy,
   type AsrVadMode,
   type IngestedMediaSegment,
-  type KaraokeProgressState,
   type OpenAsrQuant,
   type SenseVoicePrecision,
   type SubtitleActiveEngine,
@@ -85,13 +84,24 @@ import {
   formatSyncOffsetLabel,
 } from '../lib/asrModels';
 import {
+  createSolidSubtitleOverlayStore,
+  type SolidSubtitleOverlayStore,
+} from '../solid/subtitleOverlayIsland';
+import {
+  createSolidSyncTelemetryStore,
+  type SolidSyncTelemetryStore,
+} from '../solid/telemetryStripIsland';
+import { SolidSubtitleOverlayHost, SolidSyncTelemetryHost } from '../solid/SolidIsland';
+import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
+  isNativeAsrControlAvailable,
   isNativeFloatingPipAvailable,
   isNativeLocalProxyAvailable,
   isNativeSeamlessDockAvailable,
   isNativeSubtitleTranscribeAvailable,
   manageNativeSubtitleModel,
+  openNativeAsrControlPanel,
   openNativeBrowser,
   proxyAwareFetch,
   registerLocalStreamProxy,
@@ -422,7 +432,16 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [subtitleMeasuredAsrMs, setSubtitleMeasuredAsrMs] = useState(0);
   const [subtitleMeasuredTranslateMs, setSubtitleMeasuredTranslateMs] = useState(0);
   const [subtitleMeasuredRtf, setSubtitleMeasuredRtf] = useState(0);
-  const [webKaraokeState, setWebKaraokeState] = useState<KaraokeProgressState | null>(null);
+  // Fine-grained SolidJS reactive stores for 60fps KTV karaoke overlay & live ASR telemetry
+  // (avoids re-rendering this large player component on every karaoke animation tick)
+  const solidSubtitleStoreRef = useRef<SolidSubtitleOverlayStore | null>(null);
+  if (!solidSubtitleStoreRef.current) {
+    solidSubtitleStoreRef.current = createSolidSubtitleOverlayStore();
+  }
+  const solidTelemetryStoreRef = useRef<SolidSyncTelemetryStore | null>(null);
+  if (!solidTelemetryStoreRef.current) {
+    solidTelemetryStoreRef.current = createSolidSyncTelemetryStore();
+  }
   const [subtitleActiveEngine, setSubtitleActiveEngine] = useState<SubtitleActiveEngine>('none');
   const [showCloudSettings, setShowCloudSettings] = useState(false);
   const [cloudBackendInput, setCloudBackendInput] = useState(() => getApiBaseUrl());
@@ -3639,7 +3658,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       setSubtitleStatus('');
       setSubtitleEngine('');
       setSubtitleActiveEngine('none');
-      setWebKaraokeState(null);
+      solidSubtitleStoreRef.current?.setKaraoke(null);
       setSubtitleVisible(false);
     }
   }, [
@@ -3667,12 +3686,30 @@ export const PlaybackPreviewPlayer = forwardRef<
     cloudBackendVersion,
   ]);
 
-  // Web <video> real-time Japanese -> Chinese subtitle audio tap with VOD Look-Ahead Sync & 60fps Karaoke
+  // Keep SolidJS subtitle & telemetry stores synced with low-frequency UI config changes
+  useEffect(() => {
+    solidSubtitleStoreRef.current?.setDisplayConfig({
+      mode: subtitleMode,
+      fontSize: subtitleFontSize,
+      karaokeEnabled: subtitleKaraokeEnabled,
+      bottomClass: isFloating ? 'bottom-3' : controlsVisible ? 'bottom-12' : 'bottom-4',
+    });
+  }, [subtitleMode, subtitleFontSize, subtitleKaraokeEnabled, isFloating, controlsVisible]);
+
+  useEffect(() => {
+    solidSubtitleStoreRef.current?.setCaption(subtitleJa, subtitleZh);
+  }, [subtitleJa, subtitleZh]);
+
+  useEffect(() => {
+    solidSubtitleStoreRef.current?.setVisible(subtitleVisible);
+  }, [subtitleVisible]);
+
+  // Web <video> real-time Japanese -> Chinese subtitle audio tap with VOD Look-Ahead Sync & 60fps SolidJS Karaoke
   useEffect(() => {
     if (useSingleNativeEngine || isPhoneOverlayActive || !subtitleEnabled) {
       webSubtitleTapRef.current?.stop();
       webSubtitleTapRef.current = null;
-      setWebKaraokeState(null);
+      solidSubtitleStoreRef.current?.setKaraoke(null);
       return;
     }
     const video = videoRef.current;
@@ -3715,7 +3752,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             bumpAutoFade();
           } else {
             setSubtitleVisible(false);
-            setWebKaraokeState(null);
+            solidSubtitleStoreRef.current?.setKaraoke(null);
           }
         },
         onStatus: (nextStatus, engine) => {
@@ -3723,13 +3760,13 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (engine) setSubtitleEngine(engine);
         },
         onKaraokeTick: (tick) => {
-          if (tick.visible && (tick.ja || tick.zh)) {
-            setWebKaraokeState(tick.karaoke);
-            setSubtitleVisible(true);
-          } else {
-            setWebKaraokeState(null);
-            setSubtitleVisible(false);
-          }
+          // Push 60fps karaoke frames directly into SolidJS fine-grained signals (zero React re-renders)
+          solidSubtitleStoreRef.current?.setKaraokeTick(
+            tick.visible,
+            tick.ja,
+            tick.zh,
+            tick.karaoke
+          );
         },
         onSyncState: (st) => {
           if (st.leadMs > 0) setSubtitleSyncLeadMs(st.leadMs);
@@ -3797,7 +3834,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       controller.reset();
       setSubtitleJa('');
       setSubtitleZh('');
-      setWebKaraokeState(null);
+      solidSubtitleStoreRef.current?.setKaraoke(null);
       setSubtitleVisible(false);
       if (isHlsJsStream && hlsSegmentCacheRef.current.length > 0) {
         const targetSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
@@ -3814,7 +3851,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       video.removeEventListener('seeking', onSeeking);
       controller.stop();
       webSubtitleTapRef.current = null;
-      setWebKaraokeState(null);
+      solidSubtitleStoreRef.current?.setKaraoke(null);
     };
   }, [
     useSingleNativeEngine,
@@ -3873,6 +3910,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       } catch {
         // ignore orientation unlock restrictions
       }
+      solidSubtitleStoreRef.current?.dispose();
+      solidTelemetryStoreRef.current?.dispose();
     };
   }, []);
 
@@ -3885,52 +3924,82 @@ export const PlaybackPreviewPlayer = forwardRef<
         setSubtitleJa('');
         setSubtitleZh('');
         setSubtitleStatus('');
-        setWebKaraokeState(null);
+        solidSubtitleStoreRef.current?.setKaraoke(null);
         setSubtitleVisible(false);
       }
       return next;
     });
   }
 
-  function renderKaraokeJapanese(text: string, jaOnly: boolean) {
-    if (!subtitleKaraokeEnabled || !webKaraokeState || !text) {
-      return text;
-    }
-    const chars = Array.from(text);
-    if (chars.length === 0) {
-      return text;
-    }
-    const { litCount, activeIndex } = webKaraokeState;
-    return chars.map((ch, idx) => {
-      if (idx < litCount) {
-        return (
-          <span
-            key={idx}
-            className="text-amber-300 font-semibold drop-shadow-[0_0_6px_rgba(251,191,36,0.55)] transition-colors duration-75"
-          >
-            {ch}
-          </span>
-        );
-      }
-      if (idx === activeIndex) {
-        return (
-          <span
-            key={idx}
-            className="text-amber-100 font-bold drop-shadow-[0_0_10px_rgba(253,224,71,0.9)] transition-colors duration-75"
-          >
-            {ch}
-          </span>
-        );
-      }
-      return (
-        <span
-          key={idx}
-          className={jaOnly ? 'text-slate-200/75' : 'text-slate-300/70'}
-        >
-          {ch}
-        </span>
-      );
+  async function handleOpenNativeComposeAsrPanel() {
+    const res = await openNativeAsrControlPanel({
+      model: subtitleLocalModel,
+      precision: senseVoicePrecision,
+      openAsrQuant,
+      syncOffsetMs,
+      githubRepo: loadSavedUpdateRepo(),
     });
+    if (res?.updated) {
+      if (res.model) setSubtitleLocalModel(res.model);
+      if (res.precision) setSenseVoicePrecision(res.precision);
+      if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
+      if (typeof res.syncOffsetMs === 'number') setSyncOffsetMs(res.syncOffsetMs);
+    }
+    const info = await manageNativeSubtitleModel('status');
+    if (info) {
+      setSubtitleModelState({
+        sherpaAvailable: info.sherpaAvailable,
+        downloaded: info.downloaded,
+        downloading: info.downloading,
+        progress: info.progress,
+        status: info.status,
+        sizeBytes: info.sizeBytes,
+        int8Downloaded: info.int8Downloaded,
+        fp32Downloaded: info.fp32Downloaded,
+        int8SizeBytes: info.int8SizeBytes,
+        fp32SizeBytes: info.fp32SizeBytes,
+        downloadingPrecision: info.downloadingPrecision,
+        downloadingVariant: info.downloadingVariant,
+        animeInt8Downloaded: info.animeInt8Downloaded,
+        animeFp32Downloaded: info.animeFp32Downloaded,
+        animeInt8SizeBytes: info.animeInt8SizeBytes,
+        animeFp32SizeBytes: info.animeFp32SizeBytes,
+        openAsrAvailable: info.openAsrAvailable,
+        openAsrLoadError: info.openAsrLoadError || '',
+        openAsrDownloaded: info.openAsrDownloaded,
+        openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
+        openAsrQ80Downloaded: info.openAsrQ80Downloaded,
+        openAsrFp16Downloaded: info.openAsrFp16Downloaded,
+        openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
+        openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
+        openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
+        openAsrDownloading: info.openAsrDownloading,
+        openAsrProgress: info.openAsrProgress,
+        openAsrStatus: info.openAsrStatus,
+        openAsrDownloadingQuant: info.openAsrDownloadingQuant,
+        openAsrSizeBytes: info.openAsrSizeBytes,
+        openAsrArch: info.openAsrArch || '',
+        openAsrThreads: info.openAsrThreads || 0,
+        openAsrLastInferMs: info.openAsrLastInferMs || 0,
+        openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
+        tinyAsrAvailable: info.tinyAsrAvailable,
+        tinyAsrDownloaded: info.tinyAsrDownloaded,
+        tinyAsrDownloading: info.tinyAsrDownloading,
+        tinyAsrProgress: info.tinyAsrProgress,
+        tinyAsrStatus: info.tinyAsrStatus,
+        tinyAsrSizeBytes: info.tinyAsrSizeBytes,
+        tinyAsrArch: info.tinyAsrArch || '',
+        tinyAsrThreads: info.tinyAsrThreads || 0,
+        tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
+        tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
+        activeProvider: info.activeProvider || '',
+        activeThreads: info.activeThreads || 0,
+        lastInferMs: info.lastInferMs || 0,
+        lastAvgRtf: info.lastAvgRtf || 0,
+        deviceRamMb: info.deviceRamMb || 0,
+        lowRamForFp32: Boolean(info.lowRamForFp32),
+      });
+    }
   }
 
   function handleCycleSubtitleFontSize() {
@@ -7200,63 +7269,17 @@ export const PlaybackPreviewPlayer = forwardRef<
               );
             })()}
 
-            {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay with 60fps KTV karaoke highlight */}
-            {!isSpeedBoost2x &&
-              !useSingleNativeEngine &&
-              subtitleEnabled &&
-              !isPhoneOverlayActive &&
-              !isSystemPip &&
-              subtitleVisible &&
-              (subtitleZh || subtitleJa) && (
-                <div
-                  data-testid="web-live-subtitle-overlay"
-                  className={`pointer-events-none absolute inset-x-2.5 flex justify-center z-10 transition-opacity duration-75 ${
-                    isFloating ? 'bottom-3' : controlsVisible ? 'bottom-12' : 'bottom-4'
-                  }`}
-                >
-                  <div className="max-w-[92%] rounded-lg bg-slate-950/84 backdrop-blur-[3px] border border-white/12 px-3 py-1.5 text-center shadow-xl">
-                    {(subtitleMode === 'bilingual' || subtitleMode === 'zh') && (subtitleZh || subtitleJa) && (
-                      <div
-                        className={`font-semibold text-white leading-[1.35] tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
-                          subtitleFontSize === 'sm'
-                            ? 'text-xs'
-                            : subtitleFontSize === 'lg'
-                              ? 'text-base'
-                              : 'text-sm'
-                        }`}
-                      >
-                        {subtitleZh || subtitleJa}
-                      </div>
-                    )}
-                    {subtitleMode === 'bilingual' && subtitleJa && (
-                      <div
-                        className={`text-slate-200/90 leading-[1.32] tracking-[0.015em] mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
-                          subtitleFontSize === 'sm'
-                            ? 'text-[10px]'
-                            : subtitleFontSize === 'lg'
-                              ? 'text-xs'
-                              : 'text-[11px]'
-                        }`}
-                      >
-                        {renderKaraokeJapanese(subtitleJa, false)}
-                      </div>
-                    )}
-                    {subtitleMode === 'ja' && (subtitleJa || subtitleZh) && (
-                      <div
-                        className={`font-semibold text-white leading-[1.35] tracking-[0.02em] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)] ${
-                          subtitleFontSize === 'sm'
-                            ? 'text-xs'
-                            : subtitleFontSize === 'lg'
-                              ? 'text-base'
-                              : 'text-sm'
-                        }`}
-                      >
-                        {subtitleJa ? renderKaraokeJapanese(subtitleJa, true) : subtitleZh}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+            {/* Web <video> real-time Japanese -> Chinese dual subtitle overlay powered by SolidJS fine-grained signals */}
+            <SolidSubtitleOverlayHost
+              store={solidSubtitleStoreRef.current}
+              active={
+                !isSpeedBoost2x &&
+                !useSingleNativeEngine &&
+                subtitleEnabled &&
+                !isPhoneOverlayActive &&
+                !isSystemPip
+              }
+            />
 
             {/* Warmup stays completely invisible over the borderless video; only the Layers button shows a crisp subtle ring */}
 
@@ -7438,6 +7461,12 @@ export const PlaybackPreviewPlayer = forwardRef<
             streamingChunkMs,
             measuredRtf: subtitleMeasuredRtf,
           });
+          solidTelemetryStoreRef.current?.update({
+            leadMs: subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs,
+            syncOffsetMs,
+            measuredAsrMs: subtitleMeasuredAsrMs,
+            measuredRtf: subtitleMeasuredRtf,
+          });
 
           return createPortal(
             <div
@@ -7451,13 +7480,24 @@ export const PlaybackPreviewPlayer = forwardRef<
                 onClick={(e) => e.stopPropagation()}
                 className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
               >
-                {/* Overlay Header: title + translation ON/OFF switch + close button */}
+                {/* Overlay Header: title + Material 3 native sheet trigger + translation ON/OFF switch + close button */}
                 <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Captions className="h-4 w-4 text-emerald-300 shrink-0" />
                     <span className="text-xs font-semibold text-white truncate">实时双语翻译</span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    {isNativeSubtitle && isNativeAsrControlAvailable() && (
+                      <button
+                        type="button"
+                        data-testid="open-native-compose-asr-btn"
+                        onClick={() => void handleOpenNativeComposeAsrPanel()}
+                        title="打开 Jetpack Compose + Material 3 原生控制中心（零 WebView 内存）"
+                        className="px-2 py-0.5 rounded-md border bg-sky-500/15 border-sky-400/35 text-sky-200 hover:bg-sky-500/25 text-[10.5px] font-medium transition-colors"
+                      >
+                        M3 原生
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="subtitle-master-toggle-btn"
@@ -8433,12 +8473,10 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <span className="text-[10px] font-medium text-slate-200 shrink-0">
                           音画同步与识别参数
                         </span>
-                        <span className="text-[8.5px] text-slate-400 truncate tabular-nums">
-                          预读 {( (subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs) / 1000 ).toFixed(1)}s
-                          {syncOffsetMs !== 0 ? ` · 微调 ${formatSyncOffsetLabel(syncOffsetMs)}` : ''}
-                          {subtitleMeasuredAsrMs > 0 ? ` · ASR ${subtitleMeasuredAsrMs}ms` : ''}
-                          {subtitleMeasuredRtf > 0 ? ` · RTF ${subtitleMeasuredRtf.toFixed(2)}` : ''}
-                        </span>
+                        <SolidSyncTelemetryHost
+                          store={solidTelemetryStoreRef.current}
+                          className="text-[8.5px] text-slate-400 truncate tabular-nums"
+                        />
                       </div>
                       <ChevronDown
                         className={`h-3 w-3 text-slate-400 shrink-0 transition-transform ${
