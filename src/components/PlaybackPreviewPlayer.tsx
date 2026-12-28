@@ -27,7 +27,6 @@ import {
   Lock,
   Maximize2,
   Minimize2,
-  MonitorPlay,
   Music2,
   Pause,
   Play,
@@ -97,7 +96,6 @@ import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeAsrControlAvailable,
-  isNativeComposePlayerAvailable,
   isNativeFloatingPipAvailable,
   isNativeLocalProxyAvailable,
   isNativeSeamlessDockAvailable,
@@ -105,7 +103,6 @@ import {
   manageNativeSubtitleModel,
   openNativeAsrControlPanel,
   openNativeBrowser,
-  openNativeComposePlayer,
   proxyAwareFetch,
   registerLocalStreamProxy,
   revealNativeFloatingPip,
@@ -721,14 +718,14 @@ export const PlaybackPreviewPlayer = forwardRef<
     standardPipSupported || Boolean(getWebkitPipVideo(videoRef.current));
 
   const nativeFloatingPipAvailable = isNativeFloatingPipAvailable();
+  const nativeDockCapability = isNativeSeamlessDockAvailable();
   const nativeSeamlessDockAvailable =
-    isNativeSeamlessDockAvailable() && /^https?:\/\//i.test(displayStreamUrl);
-  // In youtubeMode, default to the unified WebView <video> engine for standard MP4/HLS streams,
-  // and automatically promote WebView-unsupported streams (e.g. PikPak category=transcoded MPEG-TS/HEVC,
-  // MKV, FLV, AVI, or HEVC-in-MP4 decode errors) to Media3 ExoPlayer via forceNativeExoFallback!
+    nativeDockCapability && /^https?:\/\//i.test(displayStreamUrl);
+  // On Android with overlay permission granted, always use the single shared Media3 ExoPlayer
+  // (docked inline <-> desktop floating overlay with zero reload, zero handoff, and zero audio gap).
+  // Falls back cleanly to WebView <video> only on Web/iOS or when overlay permission isn't granted.
   const useSingleNativeEngine =
     !pendingMode &&
-    (!youtubeMode || forceNativeExoFallback) &&
     nativeSeamlessDockAvailable &&
     nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
@@ -1844,15 +1841,15 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [stopMotionLoops]);
 
-  // Check Android overlay permission once (and re-check when returning from Settings)
+  // Check Android overlay permission once per mount/resume (device-level, independent of stream URL)
   useEffect(() => {
-    if (!nativeSeamlessDockAvailable) {
+    if (!nativeDockCapability) {
       setNativeOverlayPerm(false);
       return;
     }
     let cancelled = false;
     const checkPerm = async () => {
-      const st = await getNativeOverlayStatus();
+      const st = await getNativeOverlayStatus().catch(() => ({ canDrawOverlays: false }));
       if (!cancelled) {
         const granted = Boolean(st.canDrawOverlays);
         setNativeOverlayPerm(granted);
@@ -1875,7 +1872,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       cancelled = true;
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [nativeSeamlessDockAvailable]);
+  }, [nativeDockCapability]);
 
   // Single-engine native ExoPlayer lifecycle (docked inside videoWrapRef for 0ms zero-reload switching)
   useEffect(() => {
@@ -2291,9 +2288,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync]);
 
-  // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
+  // WebView HLS / native <video> lifecycle (used on Web/iOS or when Android overlay permission isn't granted)
   useEffect(() => {
     if (useSingleNativeEngine || pendingMode) return;
+    if (nativeSeamlessDockAvailable && nativeOverlayPerm === null) return;
     const video = videoRef.current;
     if (!video || !src) return;
     if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
@@ -2656,7 +2654,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, pendingMode, retryNonce, useProxy]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, nativeSeamlessDockAvailable, nativeOverlayPerm, pendingMode, retryNonce, useProxy]);
 
   useEffect(() => {
     if (
@@ -4143,76 +4141,6 @@ export const PlaybackPreviewPlayer = forwardRef<
       });
     }
     return true;
-  }
-
-  async function handleOpenNativeComposePlayer() {
-    if (!displayStreamUrl || !isNativeComposePlayerAvailable()) return;
-    const localVideo = videoRef.current;
-    const startPositionMs =
-      useSingleNativeEngine && nativePosMs > 0
-        ? Math.round(nativePosMs)
-        : localVideo && Number.isFinite(localVideo.currentTime) && localVideo.currentTime > 0
-          ? Math.round(localVideo.currentTime * 1000)
-          : Math.max(0, Math.round(webPosSec * 1000));
-    if (localVideo && !localVideo.paused) {
-      localVideo.pause();
-    }
-    if (useSingleNativeEngine && nativeDockedStartedRef.current) {
-      void controlNativeFloatingPip('pause');
-    }
-    const hdrs: Record<string, string> = {};
-    if (requestHeaders?.referer) hdrs.Referer = requestHeaders.referer;
-    if (requestHeaders?.origin) hdrs.Origin = requestHeaders.origin;
-    if (requestHeaders?.userAgent) hdrs['User-Agent'] = requestHeaders.userAgent;
-    if (requestHeaders?.cookie) hdrs.Cookie = requestHeaders.cookie;
-    const isHlsStream =
-      streamType === 'hls' ||
-      /\.m3u8(?:$|\?)/i.test(displayStreamUrl);
-
-    const res = await openNativeComposePlayer({
-      url: displayStreamUrl,
-      title: title || '原生播放',
-      headers: hdrs,
-      startPositionMs,
-      isHls: isHlsStream,
-      subtitleEnabled,
-      subtitleMode,
-      subtitleFontSize,
-      karaokeEnabled: subtitleKaraokeEnabled,
-      enginePref: subtitleEnginePref,
-      cloudProvider: subtitleCloudProvider,
-      cloudEndpoint: cloudBackendInput.trim() ? apiUrl('/api/live-subtitle/transcribe') : '',
-      model: subtitleLocalModel,
-      precision: senseVoicePrecision,
-      tinyDecodeMode: tinyAsrDecodeMode,
-      openAsrQuant,
-      asrLanguage,
-      vadMode,
-      syncStrategy,
-      syncOffsetMs,
-      githubRepo: loadSavedUpdateRepo(),
-    });
-    if (res?.updated) {
-      if (typeof res.subtitleEnabled === 'boolean') setSubtitleEnabled(res.subtitleEnabled);
-      if (res.subtitleMode) setSubtitleMode(res.subtitleMode);
-      if (res.subtitleFontSize) setSubtitleFontSize(res.subtitleFontSize);
-      if (typeof res.karaokeEnabled === 'boolean') setSubtitleKaraokeEnabled(res.karaokeEnabled);
-      if (res.model) setSubtitleLocalModel(res.model);
-      if (res.precision) setSenseVoicePrecision(res.precision);
-      if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
-      if (res.asrLanguage) setAsrLanguage(res.asrLanguage);
-      if (res.vadMode) setVadMode(res.vadMode);
-      if (res.syncStrategy) setSyncStrategy(res.syncStrategy);
-      if (typeof res.syncOffsetMs === 'number') setSyncOffsetMs(res.syncOffsetMs);
-      if (typeof res.positionMs === 'number' && res.positionMs > 0) {
-        if (localVideo) {
-          applyLocalPositionFromOverlay(res.positionMs);
-        }
-        if (useSingleNativeEngine && nativeDockedStartedRef.current) {
-          void controlNativeFloatingPip('seek', res.positionMs);
-        }
-      }
-    }
   }
 
   function handleCycleSubtitleFontSize() {
@@ -7053,21 +6981,6 @@ export const PlaybackPreviewPlayer = forwardRef<
                         className="h-8 w-8 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
                       >
                         <AppWindow className="h-4 w-4" />
-                      </button>
-                    )}
-                    {!isFullscreen && isNativeComposePlayerAvailable() && Boolean(displayStreamUrl) && (
-                      <button
-                        type="button"
-                        data-testid="preview-native-compose-player-btn"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleOpenNativeComposePlayer();
-                        }}
-                        aria-label="影院全屏"
-                        title="影院全屏"
-                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-emerald-300/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
-                      >
-                        <MonitorPlay className="h-4 w-4" />
                       </button>
                     )}
                     <button
