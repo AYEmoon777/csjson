@@ -96,6 +96,7 @@ import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeAsrControlAvailable,
+  isNativeComposePlayerAvailable,
   isNativeFloatingPipAvailable,
   isNativeLocalProxyAvailable,
   isNativeSeamlessDockAvailable,
@@ -103,6 +104,7 @@ import {
   manageNativeSubtitleModel,
   openNativeAsrControlPanel,
   openNativeBrowser,
+  openNativeComposePlayer,
   proxyAwareFetch,
   registerLocalStreamProxy,
   revealNativeFloatingPip,
@@ -3915,6 +3917,37 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, []);
 
+  useEffect(() => {
+    if (!showSubtitlePanel) return;
+    const profile = computeSyncProfilePreview({
+      model: subtitleLocalModel,
+      svPrecision: senseVoicePrecision,
+      tinyDecodeMode: tinyAsrDecodeMode,
+      openAsrQuant,
+      syncStrategy,
+      streamingChunkMs,
+      measuredRtf: subtitleMeasuredRtf,
+    });
+    solidTelemetryStoreRef.current?.update({
+      leadMs: subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : profile.baseLeadMs,
+      syncOffsetMs,
+      measuredAsrMs: subtitleMeasuredAsrMs,
+      measuredRtf: subtitleMeasuredRtf,
+    });
+  }, [
+    showSubtitlePanel,
+    subtitleSyncLeadMs,
+    syncOffsetMs,
+    subtitleMeasuredAsrMs,
+    subtitleMeasuredRtf,
+    subtitleLocalModel,
+    senseVoicePrecision,
+    tinyAsrDecodeMode,
+    openAsrQuant,
+    syncStrategy,
+    streamingChunkMs,
+  ]);
+
   function handleToggleSubtitle() {
     setSubtitleEnabled((prev) => {
       const next = !prev;
@@ -3937,6 +3970,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       precision: senseVoicePrecision,
       openAsrQuant,
       syncOffsetMs,
+      asrLanguage,
+      vadMode,
+      syncStrategy,
       githubRepo: loadSavedUpdateRepo(),
     });
     if (res?.updated) {
@@ -3944,6 +3980,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (res.precision) setSenseVoicePrecision(res.precision);
       if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
       if (typeof res.syncOffsetMs === 'number') setSyncOffsetMs(res.syncOffsetMs);
+      if (res.asrLanguage) setAsrLanguage(res.asrLanguage);
+      if (res.vadMode) setVadMode(res.vadMode);
+      if (res.syncStrategy) setSyncStrategy(res.syncStrategy);
     }
     const info = await manageNativeSubtitleModel('status');
     if (info) {
@@ -3999,6 +4038,76 @@ export const PlaybackPreviewPlayer = forwardRef<
         deviceRamMb: info.deviceRamMb || 0,
         lowRamForFp32: Boolean(info.lowRamForFp32),
       });
+    }
+  }
+
+  async function handleOpenNativeComposePlayer() {
+    if (!displayStreamUrl || !isNativeComposePlayerAvailable()) return;
+    const localVideo = videoRef.current;
+    const startPositionMs =
+      useSingleNativeEngine && nativePosMs > 0
+        ? Math.round(nativePosMs)
+        : localVideo && Number.isFinite(localVideo.currentTime) && localVideo.currentTime > 0
+          ? Math.round(localVideo.currentTime * 1000)
+          : Math.max(0, Math.round(webPosSec * 1000));
+    if (localVideo && !localVideo.paused) {
+      localVideo.pause();
+    }
+    if (useSingleNativeEngine && nativeDockedStartedRef.current) {
+      void controlNativeFloatingPip('pause');
+    }
+    const hdrs: Record<string, string> = {};
+    if (requestHeaders?.referer) hdrs.Referer = requestHeaders.referer;
+    if (requestHeaders?.origin) hdrs.Origin = requestHeaders.origin;
+    if (requestHeaders?.userAgent) hdrs['User-Agent'] = requestHeaders.userAgent;
+    if (requestHeaders?.cookie) hdrs.Cookie = requestHeaders.cookie;
+    const isHlsStream =
+      streamType === 'hls' ||
+      /\.m3u8(?:$|\?)/i.test(displayStreamUrl);
+
+    const res = await openNativeComposePlayer({
+      url: displayStreamUrl,
+      title: title || '原生播放',
+      headers: hdrs,
+      startPositionMs,
+      isHls: isHlsStream,
+      subtitleEnabled,
+      subtitleMode,
+      subtitleFontSize,
+      karaokeEnabled: subtitleKaraokeEnabled,
+      enginePref: subtitleEnginePref,
+      cloudProvider: subtitleCloudProvider,
+      cloudEndpoint: cloudBackendInput.trim() ? apiUrl('/api/live-subtitle/transcribe') : '',
+      model: subtitleLocalModel,
+      precision: senseVoicePrecision,
+      tinyDecodeMode: tinyAsrDecodeMode,
+      openAsrQuant,
+      asrLanguage,
+      vadMode,
+      syncStrategy,
+      syncOffsetMs,
+      githubRepo: loadSavedUpdateRepo(),
+    });
+    if (res?.updated) {
+      if (typeof res.subtitleEnabled === 'boolean') setSubtitleEnabled(res.subtitleEnabled);
+      if (res.subtitleMode) setSubtitleMode(res.subtitleMode);
+      if (res.subtitleFontSize) setSubtitleFontSize(res.subtitleFontSize);
+      if (typeof res.karaokeEnabled === 'boolean') setSubtitleKaraokeEnabled(res.karaokeEnabled);
+      if (res.model) setSubtitleLocalModel(res.model);
+      if (res.precision) setSenseVoicePrecision(res.precision);
+      if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
+      if (res.asrLanguage) setAsrLanguage(res.asrLanguage);
+      if (res.vadMode) setVadMode(res.vadMode);
+      if (res.syncStrategy) setSyncStrategy(res.syncStrategy);
+      if (typeof res.syncOffsetMs === 'number') setSyncOffsetMs(res.syncOffsetMs);
+      if (typeof res.positionMs === 'number' && res.positionMs > 0) {
+        if (localVideo) {
+          applyLocalPositionFromOverlay(res.positionMs);
+        }
+        if (useSingleNativeEngine && nativeDockedStartedRef.current) {
+          void controlNativeFloatingPip('seek', res.positionMs);
+        }
+      }
     }
   }
 
@@ -6790,6 +6899,21 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <AppWindow className="h-4 w-4" />
                       </button>
                     )}
+                    {!isFullscreen && isNativeComposePlayerAvailable() && Boolean(displayStreamUrl) && (
+                      <button
+                        type="button"
+                        data-testid="preview-native-compose-player-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleOpenNativeComposePlayer();
+                        }}
+                        aria-label="原生影院全屏"
+                        title="Kotlin + Compose Material 3 原生影院播放器（零 WebView 渲染）"
+                        className="h-7 px-2 inline-flex items-center justify-center rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/30 active:scale-95 text-[11px] font-medium transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      >
+                        原生播放
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -7461,27 +7585,21 @@ export const PlaybackPreviewPlayer = forwardRef<
             streamingChunkMs,
             measuredRtf: subtitleMeasuredRtf,
           });
-          solidTelemetryStoreRef.current?.update({
-            leadMs: subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs,
-            syncOffsetMs,
-            measuredAsrMs: subtitleMeasuredAsrMs,
-            measuredRtf: subtitleMeasuredRtf,
-          });
 
           return createPortal(
             <div
               data-testid="live-subtitle-overlay-root"
-              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-14 sm:pt-16 pb-6"
+              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-12 sm:pt-16 pb-4"
               onClick={() => setShowSubtitlePanel(false)}
             >
               <div className="absolute inset-0 bg-black/60" />
               <div
                 data-testid="live-subtitle-toolbar"
                 onClick={(e) => e.stopPropagation()}
-                className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
+                className="relative w-full max-w-lg max-h-[82dvh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] border border-white/15 shadow-2xl px-3 pb-3.5 space-y-2 select-none text-white"
               >
-                {/* Overlay Header: title + Material 3 native sheet trigger + translation ON/OFF switch + close button */}
-                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
+                {/* Overlay Header: sticky for mobile landscape scrolling */}
+                <div className="sticky top-0 z-10 -mx-3 px-3 pt-2.5 pb-2 bg-slate-950/95 backdrop-blur-sm flex items-center justify-between gap-2 border-b border-white/10">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Captions className="h-4 w-4 text-emerald-300 shrink-0" />
                     <span className="text-xs font-semibold text-white truncate">实时双语翻译</span>

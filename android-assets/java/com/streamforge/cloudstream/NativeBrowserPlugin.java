@@ -3844,101 +3844,109 @@ public class NativeBrowserPlugin extends Plugin {
 
     @PluginMethod
     public void setFloatingPipSubtitle(PluginCall call) {
-        boolean enabled = call.getBoolean("enabled", false);
-        String mode = call.getString("mode", FloatingPipService.getSubtitleMode());
-        String fontSize = call.getString("fontSize", FloatingPipService.getSubtitleFontSize());
-        String enginePref = call.getString("enginePref", FloatingPipService.getSubtitleEnginePref());
-        String cloudProvider = call.getString("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
-        String cloudEndpoint = call.hasOption("cloudEndpoint")
-                ? call.getString("cloudEndpoint", "")
-                : FloatingPipService.getSubtitleCloudEndpoint();
-        boolean syncEnabled = call.hasOption("syncEnabled")
-                ? call.getBoolean("syncEnabled", true)
-                : FloatingPipService.isSubtitleSyncEnabled();
-        boolean karaokeEnabled = call.hasOption("karaokeEnabled")
-                ? call.getBoolean("karaokeEnabled", true)
-                : FloatingPipService.isSubtitleKaraokeEnabled();
-        String localModel = call.hasOption("localModel")
-                ? call.getString("localModel", FloatingPipService.getSubtitleLocalModel())
-                : FloatingPipService.getSubtitleLocalModel();
-        String senseVoicePrecision = call.hasOption("senseVoicePrecision")
-                ? call.getString("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision())
-                : FloatingPipService.getSubtitleSenseVoicePrecision();
-        String tinyAsrDecodeMode = call.hasOption("tinyAsrDecodeMode")
-                ? call.getString("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode())
-                : FloatingPipService.getSubtitleTinyAsrDecodeMode();
-        String openAsrQuant = call.hasOption("openAsrQuant")
-                ? call.getString("openAsrQuant", FloatingPipService.getSubtitleOpenAsrQuant())
-                : FloatingPipService.getSubtitleOpenAsrQuant();
-        String asrLanguage = call.hasOption("asrLanguage")
-                ? call.getString("asrLanguage", FloatingPipService.getSubtitleAsrLanguage())
-                : FloatingPipService.getSubtitleAsrLanguage();
-        boolean asrUseItn = call.hasOption("asrUseItn")
-                ? call.getBoolean("asrUseItn", FloatingPipService.isSubtitleAsrUseItn())
-                : FloatingPipService.isSubtitleAsrUseItn();
-        int asrThreads = call.hasOption("asrThreads")
-                ? call.getInt("asrThreads", FloatingPipService.getSubtitleAsrThreads())
-                : FloatingPipService.getSubtitleAsrThreads();
-        String vadMode = call.hasOption("vadMode")
-                ? call.getString("vadMode", FloatingPipService.getSubtitleVadMode())
-                : FloatingPipService.getSubtitleVadMode();
-        int streamingChunkMs = call.hasOption("streamingChunkMs")
-                ? call.getInt("streamingChunkMs", FloatingPipService.getSubtitleStreamingChunkMs())
-                : FloatingPipService.getSubtitleStreamingChunkMs();
-        int streamingOverlapMs = call.hasOption("streamingOverlapMs")
-                ? call.getInt("streamingOverlapMs", FloatingPipService.getSubtitleStreamingOverlapMs())
-                : FloatingPipService.getSubtitleStreamingOverlapMs();
-        String syncStrategy = call.hasOption("syncStrategy")
-                ? call.getString("syncStrategy", FloatingPipService.getSubtitleSyncStrategy())
-                : FloatingPipService.getSubtitleSyncStrategy();
-        int syncOffsetMs = call.hasOption("syncOffsetMs")
-                ? call.getInt("syncOffsetMs", FloatingPipService.getSubtitleSyncOffsetMs())
-                : FloatingPipService.getSubtitleSyncOffsetMs();
+        try {
+            boolean enabled = call.getBoolean("enabled", false);
+            String mode = call.getString("mode", FloatingPipService.getSubtitleMode());
+            String fontSize = call.getString("fontSize", FloatingPipService.getSubtitleFontSize());
+            String enginePref = call.getString("enginePref", FloatingPipService.getSubtitleEnginePref());
+            String cloudProvider = call.getString("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
+            String cloudEndpoint = call.hasOption("cloudEndpoint")
+                    ? call.getString("cloudEndpoint", "")
+                    : FloatingPipService.getSubtitleCloudEndpoint();
+            boolean syncEnabled = call.hasOption("syncEnabled")
+                    ? call.getBoolean("syncEnabled", true)
+                    : FloatingPipService.isSubtitleSyncEnabled();
+            boolean karaokeEnabled = call.hasOption("karaokeEnabled")
+                    ? call.getBoolean("karaokeEnabled", true)
+                    : FloatingPipService.isSubtitleKaraokeEnabled();
+            String localModel = call.hasOption("localModel")
+                    ? call.getString("localModel", FloatingPipService.getSubtitleLocalModel())
+                    : FloatingPipService.getSubtitleLocalModel();
+            String senseVoicePrecision = call.hasOption("senseVoicePrecision")
+                    ? call.getString("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision())
+                    : FloatingPipService.getSubtitleSenseVoicePrecision();
+            String tinyAsrDecodeMode = call.hasOption("tinyAsrDecodeMode")
+                    ? call.getString("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode())
+                    : FloatingPipService.getSubtitleTinyAsrDecodeMode();
+            String openAsrQuant = call.hasOption("openAsrQuant")
+                    ? call.getString("openAsrQuant", FloatingPipService.getSubtitleOpenAsrQuant())
+                    : FloatingPipService.getSubtitleOpenAsrQuant();
+            String asrLanguage = call.hasOption("asrLanguage")
+                    ? call.getString("asrLanguage", FloatingPipService.getSubtitleAsrLanguage())
+                    : FloatingPipService.getSubtitleAsrLanguage();
+            boolean asrUseItn = call.hasOption("asrUseItn")
+                    ? call.getBoolean("asrUseItn", FloatingPipService.isSubtitleAsrUseItn())
+                    : FloatingPipService.isSubtitleAsrUseItn();
+            int asrThreads = call.hasOption("asrThreads")
+                    ? call.getInt("asrThreads", FloatingPipService.getSubtitleAsrThreads())
+                    : FloatingPipService.getSubtitleAsrThreads();
+            String vadMode = call.hasOption("vadMode")
+                    ? call.getString("vadMode", FloatingPipService.getSubtitleVadMode())
+                    : FloatingPipService.getSubtitleVadMode();
+            int streamingChunkMs = call.hasOption("streamingChunkMs")
+                    ? call.getInt("streamingChunkMs", FloatingPipService.getSubtitleStreamingChunkMs())
+                    : FloatingPipService.getSubtitleStreamingChunkMs();
+            int streamingOverlapMs = call.hasOption("streamingOverlapMs")
+                    ? call.getInt("streamingOverlapMs", FloatingPipService.getSubtitleStreamingOverlapMs())
+                    : FloatingPipService.getSubtitleStreamingOverlapMs();
+            String syncStrategy = call.hasOption("syncStrategy")
+                    ? call.getString("syncStrategy", FloatingPipService.getSubtitleSyncStrategy())
+                    : FloatingPipService.getSubtitleSyncStrategy();
+            int syncOffsetMs = call.hasOption("syncOffsetMs")
+                    ? call.getInt("syncOffsetMs", FloatingPipService.getSubtitleSyncOffsetMs())
+                    : FloatingPipService.getSubtitleSyncOffsetMs();
 
-        boolean ok = FloatingPipService.setSubtitleConfigStatic(
-                enabled,
-                mode,
-                fontSize,
-                enginePref,
-                cloudProvider,
-                cloudEndpoint,
-                syncEnabled,
-                karaokeEnabled,
-                localModel,
-                senseVoicePrecision,
-                tinyAsrDecodeMode,
-                openAsrQuant,
-                asrLanguage,
-                asrUseItn,
-                asrThreads,
-                vadMode,
-                streamingChunkMs,
-                streamingOverlapMs,
-                syncStrategy,
-                syncOffsetMs
-        );
-        JSObject ret = new JSObject();
-        ret.put("ok", ok);
-        ret.put("enabled", FloatingPipService.isSubtitleEnabled());
-        ret.put("mode", FloatingPipService.getSubtitleMode());
-        ret.put("fontSize", FloatingPipService.getSubtitleFontSize());
-        ret.put("enginePref", FloatingPipService.getSubtitleEnginePref());
-        ret.put("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
-        ret.put("syncEnabled", FloatingPipService.isSubtitleSyncEnabled());
-        ret.put("karaokeEnabled", FloatingPipService.isSubtitleKaraokeEnabled());
-        ret.put("localModel", FloatingPipService.getSubtitleLocalModel());
-        ret.put("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision());
-        ret.put("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode());
-        ret.put("openAsrQuant", FloatingPipService.getSubtitleOpenAsrQuant());
-        ret.put("asrLanguage", FloatingPipService.getSubtitleAsrLanguage());
-        ret.put("asrUseItn", FloatingPipService.isSubtitleAsrUseItn());
-        ret.put("asrThreads", FloatingPipService.getSubtitleAsrThreads());
-        ret.put("vadMode", FloatingPipService.getSubtitleVadMode());
-        ret.put("streamingChunkMs", FloatingPipService.getSubtitleStreamingChunkMs());
-        ret.put("streamingOverlapMs", FloatingPipService.getSubtitleStreamingOverlapMs());
-        ret.put("syncStrategy", FloatingPipService.getSubtitleSyncStrategy());
-        ret.put("syncOffsetMs", FloatingPipService.getSubtitleSyncOffsetMs());
-        call.resolve(ret);
+            boolean ok = FloatingPipService.setSubtitleConfigStatic(
+                    enabled,
+                    mode,
+                    fontSize,
+                    enginePref,
+                    cloudProvider,
+                    cloudEndpoint,
+                    syncEnabled,
+                    karaokeEnabled,
+                    localModel,
+                    senseVoicePrecision,
+                    tinyAsrDecodeMode,
+                    openAsrQuant,
+                    asrLanguage,
+                    asrUseItn,
+                    asrThreads,
+                    vadMode,
+                    streamingChunkMs,
+                    streamingOverlapMs,
+                    syncStrategy,
+                    syncOffsetMs
+            );
+            JSObject ret = new JSObject();
+            ret.put("ok", ok);
+            ret.put("enabled", FloatingPipService.isSubtitleEnabled());
+            ret.put("mode", FloatingPipService.getSubtitleMode());
+            ret.put("fontSize", FloatingPipService.getSubtitleFontSize());
+            ret.put("enginePref", FloatingPipService.getSubtitleEnginePref());
+            ret.put("cloudProvider", FloatingPipService.getSubtitleCloudProvider());
+            ret.put("syncEnabled", FloatingPipService.isSubtitleSyncEnabled());
+            ret.put("karaokeEnabled", FloatingPipService.isSubtitleKaraokeEnabled());
+            ret.put("localModel", FloatingPipService.getSubtitleLocalModel());
+            ret.put("senseVoicePrecision", FloatingPipService.getSubtitleSenseVoicePrecision());
+            ret.put("tinyAsrDecodeMode", FloatingPipService.getSubtitleTinyAsrDecodeMode());
+            ret.put("openAsrQuant", FloatingPipService.getSubtitleOpenAsrQuant());
+            ret.put("asrLanguage", FloatingPipService.getSubtitleAsrLanguage());
+            ret.put("asrUseItn", FloatingPipService.isSubtitleAsrUseItn());
+            ret.put("asrThreads", FloatingPipService.getSubtitleAsrThreads());
+            ret.put("vadMode", FloatingPipService.getSubtitleVadMode());
+            ret.put("streamingChunkMs", FloatingPipService.getSubtitleStreamingChunkMs());
+            ret.put("streamingOverlapMs", FloatingPipService.getSubtitleStreamingOverlapMs());
+            ret.put("syncStrategy", FloatingPipService.getSubtitleSyncStrategy());
+            ret.put("syncOffsetMs", FloatingPipService.getSubtitleSyncOffsetMs());
+            call.resolve(ret);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(getContext(), "plugin_bridge", "error", "setFloatingPipSubtitle", t, Thread.currentThread().getName());
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+            call.resolve(ret);
+        }
     }
 
     @PluginMethod
@@ -3956,112 +3964,117 @@ public class NativeBrowserPlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
-        String action = call.getString("action", "status");
-        String model = LiveSubtitleEngine.normalizeLocalModel(
-                call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
-        );
-        String precision = call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8);
-        String quant = call.hasOption("quant")
-                ? call.getString("quant", OpenAsrLocalRecognizer.QUANT_Q4_K)
-                : precision;
-        String customUrl = call.getString("customUrl", "");
-        String githubRepo = call.getString("githubRepo", "");
+        try {
+            String action = call.getString("action", "status");
+            String model = LiveSubtitleEngine.normalizeLocalModel(
+                    call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+            );
+            String precision = call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8);
+            String quant = call.hasOption("quant")
+                    ? call.getString("quant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+                    : precision;
+            String customUrl = call.getString("customUrl", "");
+            String githubRepo = call.getString("githubRepo", "");
 
-        boolean isTiny = LiveSubtitleEngine.LOCAL_MODEL_TINYASR.equals(model);
-        boolean isOpenAsr = LiveSubtitleEngine.LOCAL_MODEL_OPENASR.equals(model);
-        boolean isAnime = LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA.equals(model);
-        String sherpaVariant = isAnime ? SherpaLocalRecognizer.VARIANT_ANIME_JA : SherpaLocalRecognizer.VARIANT_OFFICIAL;
+            boolean isTiny = LiveSubtitleEngine.LOCAL_MODEL_TINYASR.equals(model);
+            boolean isOpenAsr = LiveSubtitleEngine.LOCAL_MODEL_OPENASR.equals(model);
+            boolean isAnime = LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA.equals(model);
+            String sherpaVariant = isAnime ? SherpaLocalRecognizer.VARIANT_ANIME_JA : SherpaLocalRecognizer.VARIANT_OFFICIAL;
 
-        if ("download".equalsIgnoreCase(action)) {
-            if (isTiny) {
-                TinyAsrLocalRecognizer.startModelDownload(ctx);
-            } else if (isOpenAsr) {
-                OpenAsrLocalRecognizer.startModelDownload(ctx, quant);
-            } else {
-                SherpaLocalRecognizer.startModelDownload(ctx, precision, sherpaVariant, customUrl, githubRepo);
+            if ("download".equalsIgnoreCase(action)) {
+                if (isTiny) {
+                    TinyAsrLocalRecognizer.startModelDownload(ctx);
+                } else if (isOpenAsr) {
+                    OpenAsrLocalRecognizer.startModelDownload(ctx, quant);
+                } else {
+                    SherpaLocalRecognizer.startModelDownload(ctx, precision, sherpaVariant, customUrl, githubRepo);
+                }
+            } else if ("cancel".equalsIgnoreCase(action)) {
+                if (isTiny) {
+                    TinyAsrLocalRecognizer.cancelDownload(ctx);
+                } else if (isOpenAsr) {
+                    OpenAsrLocalRecognizer.cancelDownload(ctx);
+                } else {
+                    SherpaLocalRecognizer.cancelDownload(ctx);
+                }
+            } else if ("delete".equalsIgnoreCase(action)) {
+                if (isTiny) {
+                    TinyAsrLocalRecognizer.deleteModel(ctx);
+                } else if (isOpenAsr) {
+                    String deleteQuant = (call.hasOption("quant") || call.hasOption("precision")) ? quant : null;
+                    OpenAsrLocalRecognizer.deleteModel(ctx, deleteQuant);
+                } else {
+                    String deleteTarget = call.hasOption("precision") ? precision : null;
+                    SherpaLocalRecognizer.deleteModel(ctx, deleteTarget, sherpaVariant);
+                }
+                FloatingPipService.notifySubtitleModelChangedStatic();
             }
-        } else if ("cancel".equalsIgnoreCase(action)) {
-            if (isTiny) {
-                TinyAsrLocalRecognizer.cancelDownload(ctx);
-            } else if (isOpenAsr) {
-                OpenAsrLocalRecognizer.cancelDownload(ctx);
-            } else {
-                SherpaLocalRecognizer.cancelDownload(ctx);
-            }
-        } else if ("delete".equalsIgnoreCase(action)) {
-            if (isTiny) {
-                TinyAsrLocalRecognizer.deleteModel(ctx);
-            } else if (isOpenAsr) {
-                String deleteQuant = (call.hasOption("quant") || call.hasOption("precision")) ? quant : null;
-                OpenAsrLocalRecognizer.deleteModel(ctx, deleteQuant);
-            } else {
-                String deleteTarget = call.hasOption("precision") ? precision : null;
-                SherpaLocalRecognizer.deleteModel(ctx, deleteTarget, sherpaVariant);
-            }
-            FloatingPipService.notifySubtitleModelChangedStatic();
+
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("androidSdk", Build.VERSION.SDK_INT);
+            ret.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
+            // Backward-compatible top-level SenseVoice Official fields
+            ret.put("sherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
+            ret.put("downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx));
+            ret.put("downloading", SherpaLocalRecognizer.isDownloading());
+            ret.put("progress", SherpaLocalRecognizer.getDownloadProgress());
+            ret.put("status", SherpaLocalRecognizer.getDownloadStatus());
+            ret.put("sizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx));
+            // SenseVoice Official per-precision fields
+            ret.put("int8Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL));
+            ret.put("fp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
+            ret.put("int8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL));
+            ret.put("fp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
+            ret.put("downloadingPrecision", SherpaLocalRecognizer.getDownloadingPrecision());
+            ret.put("downloadingVariant", SherpaLocalRecognizer.getDownloadingVariant());
+            // SenseVoice Anime-JA fine-tuned variant fields
+            ret.put("animeInt8Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
+            ret.put("animeFp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
+            ret.put("animeInt8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
+            ret.put("animeFp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
+            // OpenASR (.oasr) Q4_K / Q8_0 / FP16 fields & runtime telemetry
+            ret.put("openAsrAvailable", OpenAsrLocalRecognizer.isLibraryAvailable());
+            ret.put("openAsrDownloaded", OpenAsrLocalRecognizer.isAnyModelDownloaded(ctx));
+            ret.put("openAsrQ4kDownloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
+            ret.put("openAsrQ80Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
+            ret.put("openAsrFp16Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_FP16));
+            ret.put("openAsrQ4kSizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
+            ret.put("openAsrQ80SizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
+            ret.put("openAsrFp16SizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_FP16));
+            ret.put("openAsrDownloading", OpenAsrLocalRecognizer.isDownloading());
+            ret.put("openAsrProgress", OpenAsrLocalRecognizer.getDownloadProgress());
+            ret.put("openAsrStatus", OpenAsrLocalRecognizer.getDownloadStatus());
+            ret.put("openAsrDownloadingQuant", OpenAsrLocalRecognizer.getDownloadingQuant());
+            ret.put("openAsrSizeBytes", OpenAsrLocalRecognizer.getTotalDownloadedSizeBytes(ctx));
+            ret.put("openAsrArch", OpenAsrLocalRecognizer.getLastRuntimeArch());
+            ret.put("openAsrThreads", OpenAsrLocalRecognizer.getLastActiveThreads());
+            ret.put("openAsrLastInferMs", OpenAsrLocalRecognizer.getLastInferMsStatic());
+            ret.put("openAsrLastAvgRtf", (double) OpenAsrLocalRecognizer.getLastAvgRtfStatic());
+            ret.put("openAsrLoadError", OpenAsrLocalRecognizer.getLibraryLoadError());
+            // Telegram TinyASR INT4 fields & runtime telemetry
+            ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
+            ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
+            ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
+            ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
+            ret.put("tinyAsrStatus", TinyAsrLocalRecognizer.getDownloadStatus());
+            ret.put("tinyAsrSizeBytes", TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx));
+            ret.put("tinyAsrArch", TinyAsrLocalRecognizer.getLastRuntimeArch());
+            ret.put("tinyAsrThreads", TinyAsrLocalRecognizer.getLastActiveThreads());
+            ret.put("tinyAsrLastInferMs", TinyAsrLocalRecognizer.getLastInferMsStatic());
+            ret.put("tinyAsrLastAvgRtf", (double) TinyAsrLocalRecognizer.getLastAvgRtfStatic());
+            // SenseVoice runtime performance telemetry
+            ret.put("activeProvider", SherpaLocalRecognizer.getLastActiveProvider());
+            ret.put("activeThreads", SherpaLocalRecognizer.getLastActiveThreads());
+            ret.put("lastInferMs", SherpaLocalRecognizer.getLastInferMsStatic());
+            ret.put("lastAvgRtf", (double) SherpaLocalRecognizer.getLastAvgRtfStatic());
+            ret.put("deviceRamMb", SherpaLocalRecognizer.getDeviceTotalRamMb(ctx));
+            ret.put("lowRamForFp32", SherpaLocalRecognizer.isLowRamForFp32(ctx));
+            call.resolve(ret);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "manageSubtitleModel", t, Thread.currentThread().getName());
+            call.reject("Model action failed: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
         }
-
-        JSObject ret = new JSObject();
-        ret.put("ok", true);
-        ret.put("androidSdk", Build.VERSION.SDK_INT);
-        ret.put("androidRelease", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "");
-        // Backward-compatible top-level SenseVoice Official fields
-        ret.put("sherpaAvailable", SherpaLocalRecognizer.isLibraryAvailable());
-        ret.put("downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx));
-        ret.put("downloading", SherpaLocalRecognizer.isDownloading());
-        ret.put("progress", SherpaLocalRecognizer.getDownloadProgress());
-        ret.put("status", SherpaLocalRecognizer.getDownloadStatus());
-        ret.put("sizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx));
-        // SenseVoice Official per-precision fields
-        ret.put("int8Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL));
-        ret.put("fp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
-        ret.put("int8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL));
-        ret.put("fp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
-        ret.put("downloadingPrecision", SherpaLocalRecognizer.getDownloadingPrecision());
-        ret.put("downloadingVariant", SherpaLocalRecognizer.getDownloadingVariant());
-        // SenseVoice Anime-JA fine-tuned variant fields
-        ret.put("animeInt8Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
-        ret.put("animeFp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
-        ret.put("animeInt8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
-        ret.put("animeFp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
-        // OpenASR (.oasr) Q4_K / Q8_0 / FP16 fields & runtime telemetry
-        ret.put("openAsrAvailable", OpenAsrLocalRecognizer.isLibraryAvailable());
-        ret.put("openAsrDownloaded", OpenAsrLocalRecognizer.isAnyModelDownloaded(ctx));
-        ret.put("openAsrQ4kDownloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
-        ret.put("openAsrQ80Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
-        ret.put("openAsrFp16Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_FP16));
-        ret.put("openAsrQ4kSizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
-        ret.put("openAsrQ80SizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
-        ret.put("openAsrFp16SizeBytes", OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_FP16));
-        ret.put("openAsrDownloading", OpenAsrLocalRecognizer.isDownloading());
-        ret.put("openAsrProgress", OpenAsrLocalRecognizer.getDownloadProgress());
-        ret.put("openAsrStatus", OpenAsrLocalRecognizer.getDownloadStatus());
-        ret.put("openAsrDownloadingQuant", OpenAsrLocalRecognizer.getDownloadingQuant());
-        ret.put("openAsrSizeBytes", OpenAsrLocalRecognizer.getTotalDownloadedSizeBytes(ctx));
-        ret.put("openAsrArch", OpenAsrLocalRecognizer.getLastRuntimeArch());
-        ret.put("openAsrThreads", OpenAsrLocalRecognizer.getLastActiveThreads());
-        ret.put("openAsrLastInferMs", OpenAsrLocalRecognizer.getLastInferMsStatic());
-        ret.put("openAsrLastAvgRtf", (double) OpenAsrLocalRecognizer.getLastAvgRtfStatic());
-        ret.put("openAsrLoadError", OpenAsrLocalRecognizer.getLibraryLoadError());
-        // Telegram TinyASR INT4 fields & runtime telemetry
-        ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
-        ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
-        ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
-        ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
-        ret.put("tinyAsrStatus", TinyAsrLocalRecognizer.getDownloadStatus());
-        ret.put("tinyAsrSizeBytes", TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx));
-        ret.put("tinyAsrArch", TinyAsrLocalRecognizer.getLastRuntimeArch());
-        ret.put("tinyAsrThreads", TinyAsrLocalRecognizer.getLastActiveThreads());
-        ret.put("tinyAsrLastInferMs", TinyAsrLocalRecognizer.getLastInferMsStatic());
-        ret.put("tinyAsrLastAvgRtf", (double) TinyAsrLocalRecognizer.getLastAvgRtfStatic());
-        // SenseVoice runtime performance telemetry
-        ret.put("activeProvider", SherpaLocalRecognizer.getLastActiveProvider());
-        ret.put("activeThreads", SherpaLocalRecognizer.getLastActiveThreads());
-        ret.put("lastInferMs", SherpaLocalRecognizer.getLastInferMsStatic());
-        ret.put("lastAvgRtf", (double) SherpaLocalRecognizer.getLastAvgRtfStatic());
-        ret.put("deviceRamMb", SherpaLocalRecognizer.getDeviceTotalRamMb(ctx));
-        ret.put("lowRamForFp32", SherpaLocalRecognizer.isLowRamForFp32(ctx));
-        call.resolve(ret);
     }
 
     @PluginMethod
@@ -4071,32 +4084,53 @@ public class NativeBrowserPlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
-        Intent intent = new Intent(ctx, NativeAsrControlActivity.class);
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_MODEL,
-                LiveSubtitleEngine.normalizeLocalModel(
-                        call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
-                )
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_PRECISION,
-                call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_OPENASR_QUANT,
-                OpenAsrLocalRecognizer.normalizeQuant(
-                        call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
-                )
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS,
-                call.getInt("syncOffsetMs", 0)
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_GITHUB_REPO,
-                call.getString("githubRepo", "")
-        );
-        startActivityForResult(call, intent, "handleNativeAsrControlResult");
+        try {
+            Intent intent = new Intent(ctx, NativeAsrControlActivity.class);
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_MODEL,
+                    LiveSubtitleEngine.normalizeLocalModel(
+                            call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_PRECISION,
+                    call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_OPENASR_QUANT,
+                    OpenAsrLocalRecognizer.normalizeQuant(
+                            call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS,
+                    call.getInt("syncOffsetMs", 0)
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_ASR_LANGUAGE,
+                    SherpaLocalRecognizer.normalizeLanguage(call.getString("asrLanguage", "ja"))
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_VAD_MODE,
+                    LiveSubtitleEngine.normalizeVadMode(
+                            call.getString("vadMode", LiveSubtitleEngine.VAD_MODE_STANDARD)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_SYNC_STRATEGY,
+                    LiveSubtitleEngine.normalizeSyncStrategy(
+                            call.getString("syncStrategy", LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_GITHUB_REPO,
+                    call.getString("githubRepo", "")
+            );
+            startActivityForResult(call, intent, "handleNativeAsrControlResult");
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "openNativeAsrControl", t, Thread.currentThread().getName());
+            call.reject("无法打开原生语音控制面板：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+        }
     }
 
     @ActivityCallback
@@ -4134,6 +4168,170 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put(
                 "syncOffsetMs",
                 data.getIntExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS, 0)
+        );
+        ret.put(
+                "asrLanguage",
+                SherpaLocalRecognizer.normalizeLanguage(
+                        data.getStringExtra(NativeAsrControlActivity.RESULT_ASR_LANGUAGE)
+                )
+        );
+        ret.put(
+                "vadMode",
+                LiveSubtitleEngine.normalizeVadMode(
+                        data.getStringExtra(NativeAsrControlActivity.RESULT_VAD_MODE)
+                )
+        );
+        ret.put(
+                "syncStrategy",
+                LiveSubtitleEngine.normalizeSyncStrategy(
+                        data.getStringExtra(NativeAsrControlActivity.RESULT_SYNC_STRATEGY)
+                )
+        );
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openNativeComposePlayer(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        String url = call.getString("url", "");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("Missing stream url");
+            return;
+        }
+        try {
+            Intent intent = new Intent(ctx, NativeComposePlayerActivity.class);
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_URL, url.trim());
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_TITLE, call.getString("title", ""));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, call.getString("headersJson", ""));
+            long startPos = 0L;
+            Integer startPosInt = call.getInt("startPositionMs");
+            if (startPosInt != null && startPosInt > 0) {
+                startPos = startPosInt.longValue();
+            }
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, startPos);
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, Boolean.TRUE.equals(call.getBoolean("isHls", false)));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, Boolean.TRUE.equals(call.getBoolean("subtitleEnabled", false)));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_MODE, call.getString("subtitleMode", "bilingual"));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_FONT_SIZE, call.getString("subtitleFontSize", "md"));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_KARAOKE_ENABLED, Boolean.TRUE.equals(call.getBoolean("karaokeEnabled", true)));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_ENGINE_PREF, call.getString("enginePref", LiveSubtitleEngine.PREF_AUTO));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_CLOUD_PROVIDER, call.getString("cloudProvider", LiveSubtitleEngine.CLOUD_PROVIDER_FREE));
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_CLOUD_ENDPOINT, call.getString("cloudEndpoint", ""));
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_MODEL,
+                    LiveSubtitleEngine.normalizeLocalModel(
+                            call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+                    )
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_PRECISION,
+                    call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_TINY_DECODE_MODE,
+                    call.getString("tinyDecodeMode", TinyAsrLocalRecognizer.DECODE_ACCURATE)
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_OPENASR_QUANT,
+                    OpenAsrLocalRecognizer.normalizeQuant(
+                            call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+                    )
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_ASR_LANGUAGE,
+                    SherpaLocalRecognizer.normalizeLanguage(call.getString("asrLanguage", "ja"))
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_VAD_MODE,
+                    LiveSubtitleEngine.normalizeVadMode(
+                            call.getString("vadMode", LiveSubtitleEngine.VAD_MODE_STANDARD)
+                    )
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_SYNC_STRATEGY,
+                    LiveSubtitleEngine.normalizeSyncStrategy(
+                            call.getString("syncStrategy", LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
+                    )
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS,
+                    call.getInt("syncOffsetMs", 0)
+            );
+            intent.putExtra(
+                    NativeComposePlayerActivity.EXTRA_GITHUB_REPO,
+                    call.getString("githubRepo", "")
+            );
+            startActivityForResult(call, intent, "handleNativeComposePlayerResult");
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "openNativeComposePlayer", t, Thread.currentThread().getName());
+            call.reject("无法启动原生播放器：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+        }
+    }
+
+    @ActivityCallback
+    private void handleNativeComposePlayerResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+        JSObject ret = new JSObject();
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null) {
+            ret.put("closed", true);
+            ret.put("updated", false);
+            call.resolve(ret);
+            return;
+        }
+        Intent data = result.getData();
+        ret.put("closed", true);
+        ret.put("updated", true);
+        ret.put("positionMs", data.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, 0L));
+        ret.put("subtitleEnabled", data.getBooleanExtra(NativeComposePlayerActivity.RESULT_SUBTITLE_ENABLED, false));
+        ret.put("subtitleMode", data.getStringExtra(NativeComposePlayerActivity.RESULT_SUBTITLE_MODE));
+        ret.put("subtitleFontSize", data.getStringExtra(NativeComposePlayerActivity.RESULT_SUBTITLE_FONT_SIZE));
+        ret.put("karaokeEnabled", data.getBooleanExtra(NativeComposePlayerActivity.RESULT_KARAOKE_ENABLED, true));
+        ret.put(
+                "model",
+                LiveSubtitleEngine.normalizeLocalModel(
+                        data.getStringExtra(NativeComposePlayerActivity.RESULT_MODEL)
+                )
+        );
+        String prec = data.getStringExtra(NativeComposePlayerActivity.RESULT_PRECISION);
+        ret.put(
+                "precision",
+                SherpaLocalRecognizer.PRECISION_FP32.equals(prec)
+                        ? SherpaLocalRecognizer.PRECISION_FP32
+                        : SherpaLocalRecognizer.PRECISION_INT8
+        );
+        ret.put(
+                "openAsrQuant",
+                OpenAsrLocalRecognizer.normalizeQuant(
+                        data.getStringExtra(NativeComposePlayerActivity.RESULT_OPENASR_QUANT)
+                )
+        );
+        ret.put(
+                "asrLanguage",
+                SherpaLocalRecognizer.normalizeLanguage(
+                        data.getStringExtra(NativeComposePlayerActivity.RESULT_ASR_LANGUAGE)
+                )
+        );
+        ret.put(
+                "vadMode",
+                LiveSubtitleEngine.normalizeVadMode(
+                        data.getStringExtra(NativeComposePlayerActivity.RESULT_VAD_MODE)
+                )
+        );
+        ret.put(
+                "syncStrategy",
+                LiveSubtitleEngine.normalizeSyncStrategy(
+                        data.getStringExtra(NativeComposePlayerActivity.RESULT_SYNC_STRATEGY)
+                )
+        );
+        ret.put(
+                "syncOffsetMs",
+                data.getIntExtra(NativeComposePlayerActivity.RESULT_SYNC_OFFSET_MS, 0)
         );
         call.resolve(ret);
     }
@@ -4249,11 +4447,14 @@ public class NativeBrowserPlugin extends Plugin {
                         ret.put("error", res.optString("error", ""));
                     }
                     call.resolve(ret);
-                } catch (Exception e) {
+                } catch (Throwable e) {
+                    CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "transcribeSubtitlePcm", e, Thread.currentThread().getName());
                     JSObject ret = new JSObject();
                     ret.put("ja", "");
                     ret.put("zh", "");
-                    ret.put("error", "识别失败：" + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+                    ret.put("error", e instanceof OutOfMemoryError
+                            ? "内存不足，请切换更轻量离线模型或云端识别"
+                            : ("识别失败：" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName())));
                     call.resolve(ret);
                 }
             }

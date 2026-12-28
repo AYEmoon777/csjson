@@ -1,0 +1,1468 @@
+package com.streamforge.cloudstream
+
+import android.app.Activity
+import android.app.PictureInPictureParams
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Rational
+import android.view.SurfaceView
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.audio.AudioProcessor
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Pure Kotlin + Jetpack Compose + Material 3 full-screen cinema player.
+ *
+ * Runs Media3 ExoPlayer + LiveSubtitleEngine (offline Sherpa-ONNX / OpenASR / TinyASR)
+ * + 60fps native KTV bilingual subtitles completely outside Chromium WebView, eliminating
+ * WebView reconciliation & JS bridge overhead during playback.
+ */
+@OptIn(UnstableApi::class)
+class NativeComposePlayerActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_URL = "url"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_HEADERS_JSON = "headersJson"
+        const val EXTRA_START_POSITION_MS = "startPositionMs"
+        const val EXTRA_IS_HLS = "isHls"
+        const val EXTRA_SUBTITLE_ENABLED = "subtitleEnabled"
+        const val EXTRA_SUBTITLE_MODE = "subtitleMode"
+        const val EXTRA_SUBTITLE_FONT_SIZE = "subtitleFontSize"
+        const val EXTRA_KARAOKE_ENABLED = "karaokeEnabled"
+        const val EXTRA_ENGINE_PREF = "enginePref"
+        const val EXTRA_CLOUD_PROVIDER = "cloudProvider"
+        const val EXTRA_CLOUD_ENDPOINT = "cloudEndpoint"
+        const val EXTRA_MODEL = "model"
+        const val EXTRA_PRECISION = "precision"
+        const val EXTRA_TINY_DECODE_MODE = "tinyDecodeMode"
+        const val EXTRA_OPENASR_QUANT = "openAsrQuant"
+        const val EXTRA_ASR_LANGUAGE = "asrLanguage"
+        const val EXTRA_VAD_MODE = "vadMode"
+        const val EXTRA_SYNC_STRATEGY = "syncStrategy"
+        const val EXTRA_SYNC_OFFSET_MS = "syncOffsetMs"
+        const val EXTRA_GITHUB_REPO = "githubRepo"
+
+        const val RESULT_POSITION_MS = "positionMs"
+        const val RESULT_SUBTITLE_ENABLED = "subtitleEnabled"
+        const val RESULT_SUBTITLE_MODE = "subtitleMode"
+        const val RESULT_SUBTITLE_FONT_SIZE = "subtitleFontSize"
+        const val RESULT_KARAOKE_ENABLED = "karaokeEnabled"
+        const val RESULT_MODEL = "model"
+        const val RESULT_PRECISION = "precision"
+        const val RESULT_OPENASR_QUANT = "openAsrQuant"
+        const val RESULT_ASR_LANGUAGE = "asrLanguage"
+        const val RESULT_VAD_MODE = "vadMode"
+        const val RESULT_SYNC_STRATEGY = "syncStrategy"
+        const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
+    }
+
+    private var exoPlayer: ExoPlayer? = null
+    private var subtitleEngine: LiveSubtitleEngine? = null
+    private var inPipModeState = mutableStateOf(false)
+
+    // Live mutable settings shared with ActivityResult & onFinish
+    private val subtitleEnabledState = mutableStateOf(false)
+    private val subtitleModeState = mutableStateOf("bilingual")
+    private val subtitleFontSizeState = mutableStateOf("md")
+    private val karaokeEnabledState = mutableStateOf(true)
+    private val localModelState = mutableStateOf(LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+    private val precisionState = mutableStateOf(SherpaLocalRecognizer.PRECISION_INT8)
+    private val openAsrQuantState = mutableStateOf(OpenAsrLocalRecognizer.QUANT_Q4_K)
+    private val asrLanguageState = mutableStateOf("ja")
+    private val vadModeState = mutableStateOf(LiveSubtitleEngine.VAD_MODE_STANDARD)
+    private val syncStrategyState = mutableStateOf(LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
+    private val syncOffsetMsState = mutableIntStateOf(0)
+
+    private var enginePref = LiveSubtitleEngine.PREF_AUTO
+    private var cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE
+    private var cloudEndpoint = ""
+    private var tinyDecodeMode = TinyAsrLocalRecognizer.DECODE_ACCURATE
+    private var githubRepo = ""
+    private var videoWidth = 16
+    private var videoHeight = 9
+
+    private val asrControlLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val d = result.data!!
+            d.getStringExtra(NativeAsrControlActivity.RESULT_MODEL)?.let {
+                localModelState.value = LiveSubtitleEngine.normalizeLocalModel(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_PRECISION)?.let {
+                precisionState.value = SherpaLocalRecognizer.normalizePrecision(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_OPENASR_QUANT)?.let {
+                openAsrQuantState.value = OpenAsrLocalRecognizer.normalizeQuant(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_ASR_LANGUAGE)?.let {
+                asrLanguageState.value = SherpaLocalRecognizer.normalizeLanguage(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_VAD_MODE)?.let {
+                vadModeState.value = LiveSubtitleEngine.normalizeVadMode(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_SYNC_STRATEGY)?.let {
+                syncStrategyState.value = LiveSubtitleEngine.normalizeSyncStrategy(it)
+            }
+            if (d.hasExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS)) {
+                syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(
+                    d.getIntExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS, 0)
+                )
+            }
+            pushSubtitleConfigToEngine()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        CrashLogManager.install(this)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyDarkCinemaSystemBars(this, immersiveFullscreen = true)
+
+        val streamUrl = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
+        if (streamUrl.isEmpty()) {
+            setResult(Activity.RESULT_CANCELED)
+            finish()
+            return
+        }
+
+        val title = intent.getStringExtra(EXTRA_TITLE)?.trim().orEmpty().ifBlank { "原生播放" }
+        val headersMap = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
+        val startPosMs = max(0L, intent.getLongExtra(EXTRA_START_POSITION_MS, 0L))
+        val isHlsHint = intent.getBooleanExtra(EXTRA_IS_HLS, false) ||
+            streamUrl.lowercase().contains(".m3u8")
+
+        subtitleEnabledState.value = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, false)
+        subtitleModeState.value = intent.getStringExtra(EXTRA_SUBTITLE_MODE)?.takeIf {
+            it == "bilingual" || it == "zh" || it == "ja"
+        } ?: "bilingual"
+        subtitleFontSizeState.value = intent.getStringExtra(EXTRA_SUBTITLE_FONT_SIZE)?.takeIf {
+            it == "sm" || it == "md" || it == "lg"
+        } ?: "md"
+        karaokeEnabledState.value = intent.getBooleanExtra(EXTRA_KARAOKE_ENABLED, true)
+
+        enginePref = LiveSubtitleEngine.normalizeEnginePreference(
+            intent.getStringExtra(EXTRA_ENGINE_PREF) ?: LiveSubtitleEngine.PREF_AUTO
+        )
+        cloudProvider = LiveSubtitleEngine.normalizeCloudProvider(
+            intent.getStringExtra(EXTRA_CLOUD_PROVIDER) ?: LiveSubtitleEngine.CLOUD_PROVIDER_FREE
+        )
+        cloudEndpoint = intent.getStringExtra(EXTRA_CLOUD_ENDPOINT) ?: ""
+        localModelState.value = LiveSubtitleEngine.normalizeLocalModel(
+            intent.getStringExtra(EXTRA_MODEL) ?: LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE
+        )
+        precisionState.value = SherpaLocalRecognizer.normalizePrecision(
+            intent.getStringExtra(EXTRA_PRECISION) ?: SherpaLocalRecognizer.PRECISION_INT8
+        )
+        tinyDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(
+            intent.getStringExtra(EXTRA_TINY_DECODE_MODE) ?: TinyAsrLocalRecognizer.DECODE_ACCURATE
+        )
+        openAsrQuantState.value = OpenAsrLocalRecognizer.normalizeQuant(
+            intent.getStringExtra(EXTRA_OPENASR_QUANT) ?: OpenAsrLocalRecognizer.QUANT_Q4_K
+        )
+        asrLanguageState.value = SherpaLocalRecognizer.normalizeLanguage(
+            intent.getStringExtra(EXTRA_ASR_LANGUAGE) ?: "ja"
+        )
+        vadModeState.value = LiveSubtitleEngine.normalizeVadMode(
+            intent.getStringExtra(EXTRA_VAD_MODE) ?: LiveSubtitleEngine.VAD_MODE_STANDARD
+        )
+        syncStrategyState.value = LiveSubtitleEngine.normalizeSyncStrategy(
+            intent.getStringExtra(EXTRA_SYNC_STRATEGY) ?: LiveSubtitleEngine.SYNC_STRATEGY_AUTO
+        )
+        syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(
+            intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0)
+        )
+        githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
+
+        val engineStatusState = mutableStateOf("")
+        val engineLabelState = mutableStateOf("")
+
+        val engine = LiveSubtitleEngine(
+            this,
+            LiveSubtitleEngine.Listener { _, _, _, statusText, engineLabel, _ ->
+                if (!isFinishing && !isDestroyed) {
+                    engineStatusState.value = statusText ?: ""
+                    engineLabelState.value = engineLabel ?: ""
+                }
+            },
+        )
+        subtitleEngine = engine
+        pushSubtitleConfigToEngine()
+
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setAudioProcessors(arrayOf<AudioProcessor>(engine.audioProcessor))
+                    .build()
+            }
+        }
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(8000, 24000, 1000, 1500)
+            .build()
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12000)
+            .setReadTimeoutMs(18000)
+
+        val userAgent = headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value
+        if (!userAgent.isNullOrBlank()) {
+            httpFactory.setUserAgent(userAgent)
+        }
+        if (headersMap.isNotEmpty()) {
+            httpFactory.setDefaultRequestProperties(headersMap)
+        }
+
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
+        if (isHlsHint) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val mediaItem = mediaItemBuilder.build()
+        val mediaSource = if (isHlsHint) {
+            HlsMediaSource.Factory(httpFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+        } else {
+            DefaultMediaSourceFactory(this)
+                .setDataSourceFactory(httpFactory)
+                .createMediaSource(mediaItem)
+        }
+
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttrs, true)
+            .build()
+        player.setSeekParameters(if (isHlsHint) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+        player.setMediaSource(mediaSource)
+        if (startPosMs > 0L) {
+            player.seekTo(startPosMs)
+        }
+        player.playWhenReady = true
+        player.prepare()
+        exoPlayer = player
+
+        try {
+            engine.setEnabled(subtitleEnabledState.value)
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "initEngineSetEnabled", t, Thread.currentThread().name)
+            subtitleEnabledState.value = false
+            engineStatusState.value = "字幕初始化异常：${t.message ?: t.javaClass.simpleName}"
+        }
+
+        setContent {
+            StreamForgeM3Theme {
+                NativeComposePlayerScreen(
+                    player = player,
+                    subtitleEngine = engine,
+                    title = title,
+                    inPipMode = inPipModeState.value,
+                    subtitleEnabled = subtitleEnabledState.value,
+                    subtitleMode = subtitleModeState.value,
+                    subtitleFontSize = subtitleFontSizeState.value,
+                    karaokeEnabled = karaokeEnabledState.value,
+                    localModel = localModelState.value,
+                    precision = precisionState.value,
+                    openAsrQuant = openAsrQuantState.value,
+                    asrLanguage = asrLanguageState.value,
+                    vadMode = vadModeState.value,
+                    syncStrategy = syncStrategyState.value,
+                    syncOffsetMs = syncOffsetMsState.intValue,
+                    engineStatus = engineStatusState.value,
+                    engineLabel = engineLabelState.value,
+                    onVideoSizeChanged = { w, h ->
+                        if (w > 0 && h > 0) {
+                            videoWidth = w
+                            videoHeight = h
+                        }
+                    },
+                    onToggleSubtitle = { next ->
+                        subtitleEnabledState.value = next
+                        try {
+                            engine.setEnabled(next)
+                        } catch (t: Throwable) {
+                            CrashLogManager.recordThrowable(this, "compose_player", "error", "onToggleSubtitle", t, Thread.currentThread().name)
+                            subtitleEnabledState.value = false
+                            engineStatusState.value = "字幕切换异常：${t.message ?: t.javaClass.simpleName}"
+                        }
+                    },
+                    onSubtitleModeChange = { subtitleModeState.value = it },
+                    onSubtitleFontSizeChange = { subtitleFontSizeState.value = it },
+                    onKaraokeChange = { karaokeEnabledState.value = it },
+                    onModelChange = {
+                        localModelState.value = it
+                        pushSubtitleConfigToEngine()
+                    },
+                    onLanguageChange = {
+                        asrLanguageState.value = SherpaLocalRecognizer.normalizeLanguage(it)
+                        pushSubtitleConfigToEngine()
+                    },
+                    onVadModeChange = {
+                        vadModeState.value = LiveSubtitleEngine.normalizeVadMode(it)
+                        pushSubtitleConfigToEngine()
+                    },
+                    onSyncOffsetChange = {
+                        syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(it)
+                        pushSubtitleConfigToEngine()
+                    },
+                    onOpenFullAsrCenter = {
+                        try {
+                            val intent = Intent(this, NativeAsrControlActivity::class.java).apply {
+                                putExtra(NativeAsrControlActivity.EXTRA_MODEL, localModelState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_PRECISION, precisionState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_OPENASR_QUANT, openAsrQuantState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS, syncOffsetMsState.intValue)
+                                putExtra(NativeAsrControlActivity.EXTRA_ASR_LANGUAGE, asrLanguageState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_VAD_MODE, vadModeState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_SYNC_STRATEGY, syncStrategyState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_GITHUB_REPO, githubRepo)
+                            }
+                            asrControlLauncher.launch(intent)
+                        } catch (t: Throwable) {
+                            CrashLogManager.recordThrowable(this, "compose_player", "error", "openFullAsrCenter", t, Thread.currentThread().name)
+                            engineStatusState.value = "无法打开模型管理：${t.message ?: t.javaClass.simpleName}"
+                        }
+                    },
+                    onToggleOrientation = { toggleScreenOrientation() },
+                    onEnterPip = { enterSystemPip() },
+                    onClose = { finishWithResult() },
+                )
+            }
+        }
+    }
+
+    private fun pushSubtitleConfigToEngine() {
+        try {
+            subtitleEngine?.setEngineConfig(
+                enginePref,
+                cloudProvider,
+                cloudEndpoint,
+                localModelState.value,
+                precisionState.value,
+                tinyDecodeMode,
+                openAsrQuantState.value,
+                asrLanguageState.value,
+                false,
+                0,
+                vadModeState.value,
+                900,
+                320,
+                syncStrategyState.value,
+                syncOffsetMsState.intValue,
+            )
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "pushSubtitleConfigToEngine", t, Thread.currentThread().name)
+        }
+    }
+
+    private fun toggleScreenOrientation() {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        requestedOrientation = if (isLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    private fun enterSystemPip() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val safeW = videoWidth.coerceIn(1, 3840)
+                val safeH = videoHeight.coerceIn(1, 2160)
+                val ratio = Rational(safeW, safeH)
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(ratio)
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+                // Ignore if device disables PiP
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPipModeState.value = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            applyDarkCinemaSystemBars(this, immersiveFullscreen = true)
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (exoPlayer?.isPlaying == true && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            enterSystemPip()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isInPictureInPictureMode) {
+            exoPlayer?.pause()
+        }
+    }
+
+    private fun finishWithResult() {
+        val posMs = max(0L, exoPlayer?.currentPosition ?: 0L)
+        val result = Intent().apply {
+            putExtra(RESULT_POSITION_MS, posMs)
+            putExtra(RESULT_SUBTITLE_ENABLED, subtitleEnabledState.value)
+            putExtra(RESULT_SUBTITLE_MODE, subtitleModeState.value)
+            putExtra(RESULT_SUBTITLE_FONT_SIZE, subtitleFontSizeState.value)
+            putExtra(RESULT_KARAOKE_ENABLED, karaokeEnabledState.value)
+            putExtra(RESULT_MODEL, localModelState.value)
+            putExtra(RESULT_PRECISION, precisionState.value)
+            putExtra(RESULT_OPENASR_QUANT, openAsrQuantState.value)
+            putExtra(RESULT_ASR_LANGUAGE, asrLanguageState.value)
+            putExtra(RESULT_VAD_MODE, vadModeState.value)
+            putExtra(RESULT_SYNC_STRATEGY, syncStrategyState.value)
+            putExtra(RESULT_SYNC_OFFSET_MS, syncOffsetMsState.intValue)
+        }
+        setResult(Activity.RESULT_OK, result)
+        finish()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        finishWithResult()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            subtitleEngine?.release()
+        } catch (_: Exception) {
+        }
+        subtitleEngine = null
+        try {
+            exoPlayer?.release()
+        } catch (_: Exception) {
+        }
+        exoPlayer = null
+    }
+
+    private fun parseHeadersJson(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "")
+                if (k.isNotBlank() && v.isNotBlank()) {
+                    map[k] = v
+                }
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NativeComposePlayerScreen(
+    player: ExoPlayer,
+    subtitleEngine: LiveSubtitleEngine,
+    title: String,
+    inPipMode: Boolean,
+    subtitleEnabled: Boolean,
+    subtitleMode: String,
+    subtitleFontSize: String,
+    karaokeEnabled: Boolean,
+    localModel: String,
+    precision: String,
+    openAsrQuant: String,
+    asrLanguage: String,
+    vadMode: String,
+    syncStrategy: String,
+    syncOffsetMs: Int,
+    engineStatus: String,
+    engineLabel: String,
+    onVideoSizeChanged: (Int, Int) -> Unit,
+    onToggleSubtitle: (Boolean) -> Unit,
+    onSubtitleModeChange: (String) -> Unit,
+    onSubtitleFontSizeChange: (String) -> Unit,
+    onKaraokeChange: (Boolean) -> Unit,
+    onModelChange: (String) -> Unit,
+    onLanguageChange: (String) -> Unit,
+    onVadModeChange: (String) -> Unit,
+    onSyncOffsetChange: (Int) -> Unit,
+    onOpenFullAsrCenter: () -> Unit,
+    onToggleOrientation: () -> Unit,
+    onEnterPip: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var isPlaying by remember { mutableStateOf(player.isPlaying) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var playbackError by remember { mutableStateOf("") }
+    var positionMs by remember { mutableLongStateOf(max(0L, player.currentPosition)) }
+    var durationMs by remember { mutableLongStateOf(max(0L, player.duration)) }
+    var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
+    var fillScreen by remember { mutableStateOf(false) }
+    var speed by remember { mutableFloatStateOf(1.0f) }
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsLocked by remember { mutableStateOf(false) }
+    var hudInteractionTick by remember { mutableIntStateOf(0) }
+    var seekToast by remember { mutableStateOf("") }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubValueMs by remember { mutableLongStateOf(0L) }
+    var showSubtitleSheet by remember { mutableStateOf(false) }
+
+    // 60fps native KTV bilingual subtitle frame directly from LiveSubtitleEngine
+    var activeSubtitle by remember {
+        mutableStateOf<LiveSubtitleEngine.ActiveSubtitleFrame?>(null)
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playbackError = ""
+                    if (player.duration > 0L) {
+                        durationMs = player.duration
+                    }
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) /
+                        videoSize.height.toFloat()
+                    if (ratio in 0.3f..4.0f) {
+                        videoAspectRatio = ratio
+                    }
+                    onVideoSizeChanged(videoSize.width, videoSize.height)
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                playbackError = error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+        }
+    }
+
+    // Auto-hide transport HUD after 3.5s while playing
+    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet) {
+            delay(3500L)
+            controlsVisible = false
+        }
+    }
+
+    // Clear seek gesture toast
+    LaunchedEffect(seekToast) {
+        if (seekToast.isNotBlank()) {
+            delay(900L)
+            seekToast = ""
+        }
+    }
+
+    // 250ms transport position + audio-clock anchor sync loop
+    LaunchedEffect(player, subtitleEngine) {
+        while (true) {
+            try {
+                val pos = max(0L, player.currentPosition)
+                val dur = if (player.duration > 0L) player.duration else durationMs
+                if (!isScrubbing) {
+                    positionMs = pos
+                }
+                durationMs = dur
+                subtitleEngine.audioProcessor.updateMediaClockAnchor(pos, player.isPlaying)
+            } catch (_: Throwable) {
+                // Ignore transient player teardown races
+            }
+            delay(250L)
+        }
+    }
+
+    // 60fps native Compose KTV karaoke sampling loop (active only when subtitles enabled)
+    LaunchedEffect(subtitleEnabled, player, subtitleEngine) {
+        if (!subtitleEnabled) {
+            activeSubtitle = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            try {
+                val pos = max(0L, player.currentPosition)
+                activeSubtitle = subtitleEngine.sampleActiveCue(pos)
+            } catch (_: Throwable) {
+                // Keep playback running if subtitle engine resets
+            }
+            delay(16L)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        // 1. Hardware Video SurfaceView sized cleanly to video aspect ratio or full-bleed crop
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(controlsLocked, inPipMode) {
+                    detectTapGestures(
+                        onTap = {
+                            if (inPipMode) return@detectTapGestures
+                            controlsVisible = !controlsVisible
+                            hudInteractionTick++
+                        },
+                        onDoubleTap = { offset ->
+                            if (controlsLocked || inPipMode) return@detectTapGestures
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            when {
+                                offset.x < widthPx * 0.35f -> {
+                                    val target = max(0L, player.currentPosition - 10_000L)
+                                    player.seekTo(target)
+                                    subtitleEngine.onSeek()
+                                    positionMs = target
+                                    seekToast = "快退 10 秒"
+                                }
+                                offset.x > widthPx * 0.65f -> {
+                                    val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                    val target = min(maxDur, player.currentPosition + 10_000L)
+                                    player.seekTo(target)
+                                    subtitleEngine.onSeek()
+                                    positionMs = target
+                                    seekToast = "快进 10 秒"
+                                }
+                                else -> {
+                                    if (player.isPlaying) player.pause() else player.play()
+                                    controlsVisible = true
+                                    hudInteractionTick++
+                                }
+                            }
+                        },
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val containerW = maxWidth
+            val containerH = maxHeight
+            val containerRatio = if (containerH.value > 0f) containerW.value / containerH.value else 16f / 9f
+            val (surfaceW, surfaceH) = if (fillScreen) {
+                if (containerRatio > videoAspectRatio) {
+                    containerW to (containerW / videoAspectRatio)
+                } else {
+                    (containerH * videoAspectRatio) to containerH
+                }
+            } else {
+                if (containerRatio > videoAspectRatio) {
+                    (containerH * videoAspectRatio) to containerH
+                } else {
+                    containerW to (containerW / videoAspectRatio)
+                }
+            }
+
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        keepScreenOn = true
+                        player.setVideoSurfaceView(this)
+                    }
+                },
+                modifier = Modifier
+                    .width(surfaceW)
+                    .height(surfaceH),
+            )
+        }
+
+        // 2. Buffering spinner or error overlay
+        if (isBuffering && playbackError.isEmpty()) {
+            CircularProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(42.dp),
+                strokeWidth = 3.dp,
+            )
+        }
+
+        if (playbackError.isNotEmpty() && !inPipMode) {
+            Surface(
+                color = StreamForgeColors.SubtitleScrim,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 24.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "原生播放器加载失败",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Text(
+                        text = playbackError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onClose) {
+                            Text("返回")
+                        }
+                        Button(
+                            onClick = {
+                                playbackError = ""
+                                isBuffering = true
+                                player.prepare()
+                                player.play()
+                            },
+                        ) {
+                            Text("重试")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Double-tap seek feedback toast
+        AnimatedVisibility(
+            visible = seekToast.isNotBlank() && !inPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(bottom = 72.dp),
+        ) {
+            Surface(
+                color = StreamForgeColors.SubtitleScrim,
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                Text(
+                    text = seekToast,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        // 4. 60fps Native Jetpack Compose KTV Bilingual Subtitle Overlay
+        val sub = activeSubtitle
+        val targetBottomOffset = when {
+            inPipMode -> 8.dp
+            controlsVisible && !controlsLocked -> 122.dp
+            else -> 24.dp
+        }
+        val bottomOffset by animateDpAsState(targetValue = targetBottomOffset, label = "subBottomOffset")
+        if (subtitleEnabled && sub != null && sub.hasCue && (sub.ja.isNotBlank() || sub.zh.isNotBlank())) {
+            NativeKtvSubtitleOverlay(
+                frame = sub,
+                mode = subtitleMode,
+                fontSize = subtitleFontSize,
+                karaokeEnabled = karaokeEnabled,
+                compact = inPipMode,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = if (inPipMode) 8.dp else 20.dp, vertical = bottomOffset),
+            )
+        }
+
+        // 5. Locked-screen minimal unlock pill
+        if (!inPipMode && controlsLocked && controlsVisible) {
+            FilledTonalButton(
+                onClick = {
+                    controlsLocked = false
+                    hudInteractionTick++
+                },
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 18.dp),
+            ) {
+                Text("已锁定 · 点击解锁")
+            }
+        }
+
+        // 6. Cinema Transport Top & Bottom HUD
+        AnimatedVisibility(
+            visible = controlsVisible && !controlsLocked && !inPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                // Top gradient bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xD9020617), Color.Transparent),
+                            )
+                        )
+                        .statusBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TextButton(onClick = onClose) {
+                        Text("← 返回", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (subtitleEnabled) {
+                            val subMeta = buildString {
+                                append(engineLabel.ifBlank { "实时字幕" })
+                                if (engineStatus.isNotBlank()) {
+                                    append(" · ")
+                                    append(engineStatus)
+                                }
+                            }
+                            Text(
+                                text = subMeta,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        TextButton(onClick = onEnterPip) {
+                            Text("画中画", color = Color(0xFFE2E8F0))
+                        }
+                    }
+                    TextButton(onClick = onToggleOrientation) {
+                        Text("旋转", color = Color(0xFFE2E8F0))
+                    }
+                    TextButton(
+                        onClick = {
+                            controlsLocked = true
+                            controlsVisible = false
+                        },
+                    ) {
+                        Text("锁屏", color = Color(0xFFE2E8F0))
+                    }
+                }
+
+                // Bottom gradient transport bar
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color(0xE6020617)),
+                            )
+                        )
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val sliderDuration = max(1L, durationMs)
+                    val displayPos = if (isScrubbing) scrubValueMs else positionMs
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = formatClockMs(displayPos),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color.White,
+                        )
+                        Slider(
+                            value = displayPos.coerceIn(0L, sliderDuration).toFloat(),
+                            onValueChange = { v ->
+                                isScrubbing = true
+                                scrubValueMs = v.toLong()
+                                hudInteractionTick++
+                            },
+                            onValueChangeFinished = {
+                                val target = scrubValueMs.coerceIn(0L, sliderDuration)
+                                player.seekTo(target)
+                                subtitleEngine.onSeek()
+                                positionMs = target
+                                isScrubbing = false
+                                hudInteractionTick++
+                            },
+                            valueRange = 0f..sliderDuration.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.25f),
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (durationMs > 0L) formatClockMs(durationMs) else "--:--",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFFCBD5E1),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (player.isPlaying) player.pause() else player.play()
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text(if (isPlaying) "暂停" else "播放", fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val target = max(0L, player.currentPosition - 10_000L)
+                                player.seekTo(target)
+                                subtitleEngine.onSeek()
+                                positionMs = target
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("-10s", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                val target = min(maxDur, player.currentPosition + 10_000L)
+                                player.seekTo(target)
+                                subtitleEngine.onSeek()
+                                positionMs = target
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("+10s", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                                val idx = speeds.indexOfFirst { kotlin.math.abs(it - speed) < 0.05f }
+                                val next = speeds[(idx + 1) % speeds.size]
+                                speed = next
+                                player.setPlaybackSpeed(next)
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("${speed}×", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                fillScreen = !fillScreen
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text(if (fillScreen) "撑满" else "适配", color = Color.White)
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                onToggleSubtitle(!subtitleEnabled)
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (subtitleEnabled) {
+                                                StreamForgeColors.ReadyGreen
+                                            } else {
+                                                StreamForgeColors.MutedSlate
+                                            }
+                                        ),
+                                )
+                                Text(if (subtitleEnabled) "字幕开" else "字幕关")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showSubtitleSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("字幕与语音", color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. In-Player Material 3 ModalBottomSheet for Instant Subtitle & ASR Tuning
+        if (showSubtitleSheet && !inPipMode) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showSubtitleSheet = false },
+                sheetState = sheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "实时双语字幕与离线语音",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Text(
+                                text = "${asrLanguage.uppercase()} · ${if (vadMode == LiveSubtitleEngine.VAD_MODE_ANIME_BGM) "抗BGM" else if (vadMode == LiveSubtitleEngine.VAD_MODE_SENSITIVE) "敏感" else "标准"} · $syncStrategy · ${precision.uppercase()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Switch(
+                            checked = subtitleEnabled,
+                            onCheckedChange = onToggleSubtitle,
+                        )
+                    }
+
+                    if (engineLabel.isNotBlank() || engineStatus.isNotBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (subtitleEnabled) StreamForgeColors.ReadyGreen else StreamForgeColors.MutedSlate
+                                        ),
+                                )
+                                Text(
+                                    text = buildString {
+                                        if (engineLabel.isNotBlank()) append(engineLabel)
+                                        if (engineStatus.isNotBlank()) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append(engineStatus)
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("bilingual" to "双语", "zh" to "仅中文", "ja" to "仅原文").forEach { (id, label) ->
+                            FilterChip(
+                                selected = subtitleMode == id,
+                                onClick = { onSubtitleModeChange(id) },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        listOf("sm" to "小字", "md" to "中字", "lg" to "大字").forEach { (id, label) ->
+                            FilterChip(
+                                selected = subtitleFontSize == id,
+                                onClick = { onSubtitleFontSizeChange(id) },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        FilterChip(
+                            selected = karaokeEnabled,
+                            onClick = { onKaraokeChange(!karaokeEnabled) },
+                            label = { Text("KTV", maxLines = 1) },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "语种",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        listOf("ja" to "JA", "auto" to "AUTO", "zh" to "ZH", "en" to "EN").forEach { (id, label) ->
+                            FilterChip(
+                                selected = asrLanguage.equals(id, ignoreCase = true),
+                                onClick = { onLanguageChange(id) },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "VAD",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        listOf(
+                            LiveSubtitleEngine.VAD_MODE_STANDARD to "标准",
+                            LiveSubtitleEngine.VAD_MODE_ANIME_BGM to "抗BGM",
+                            LiveSubtitleEngine.VAD_MODE_SENSITIVE to "敏感",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = vadMode == id,
+                                onClick = { onVadModeChange(id) },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "离线识别引擎",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE to "原版 SV",
+                            LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA to "Anime-JA",
+                            LiveSubtitleEngine.LOCAL_MODEL_STREAMING_SENSEVOICE to "流式版",
+                            LiveSubtitleEngine.LOCAL_MODEL_OPENASR to "OpenASR (${openAsrQuant.uppercase()})",
+                            LiveSubtitleEngine.LOCAL_MODEL_TINYASR to "TinyASR",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = localModel == id,
+                                onClick = { onModelChange(id) },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "唇音同步偏移",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            text = formatPlayerOffsetLabel(syncOffsetMs),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    Slider(
+                        value = syncOffsetMs.toFloat(),
+                        onValueChange = { raw ->
+                            onSyncOffsetChange(((raw / 100f).roundToInt() * 100).coerceIn(-2000, 2000))
+                        },
+                        valueRange = -2000f..2000f,
+                        steps = 39,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showSubtitleSheet = false
+                                onOpenFullAsrCenter()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("完整模型与语种管理", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Button(
+                            onClick = { showSubtitleSheet = false },
+                            modifier = Modifier.weight(0.75f),
+                        ) {
+                            Text("完成")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeKtvSubtitleOverlay(
+    frame: LiveSubtitleEngine.ActiveSubtitleFrame,
+    mode: String,
+    fontSize: String,
+    karaokeEnabled: Boolean,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val primarySp = when {
+        compact -> 11.5.sp
+        fontSize == "sm" -> 13.5.sp
+        fontSize == "lg" -> 18.sp
+        else -> 15.5.sp
+    }
+    val secondarySp = when {
+        compact -> 10.sp
+        fontSize == "sm" -> 11.5.sp
+        fontSize == "lg" -> 14.5.sp
+        else -> 13.sp
+    }
+    val jaText = frame.ja.orEmpty()
+    val zhText = frame.zh.orEmpty()
+
+    Surface(
+        color = StreamForgeColors.SubtitleScrim,
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 8.dp else 14.dp,
+                vertical = if (compact) 4.dp else 7.dp,
+            ),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if ((mode == "bilingual" || mode == "zh") && (zhText.isNotBlank() || jaText.isNotBlank())) {
+                Text(
+                    text = zhText.ifBlank { jaText },
+                    color = Color.White,
+                    fontSize = primarySp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = primarySp * 1.32f,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            if ((mode == "bilingual" || mode == "ja") && jaText.isNotBlank()) {
+                val targetSp = if (mode == "ja") primarySp else secondarySp
+                if (karaokeEnabled) {
+                    val litCount = frame.litCount.coerceIn(0, jaText.length)
+                    val activeIdx = frame.activeCharIndex.coerceIn(-1, jaText.length - 1)
+                    val annotated = remember(jaText, litCount, activeIdx) {
+                        buildAnnotatedString {
+                            for (i in jaText.indices) {
+                                val color = when {
+                                    i < litCount -> StreamForgeColors.KaraokeLit
+                                    i == activeIdx -> StreamForgeColors.KaraokeActive
+                                    else -> StreamForgeColors.KaraokeUnlit
+                                }
+                                val weight = if (i <= activeIdx || i < litCount) {
+                                    FontWeight.SemiBold
+                                } else {
+                                    FontWeight.Normal
+                                }
+                                withStyle(SpanStyle(color = color, fontWeight = weight)) {
+                                    append(jaText[i])
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = annotated,
+                        fontSize = targetSp,
+                        lineHeight = targetSp * 1.3f,
+                        textAlign = TextAlign.Center,
+                    )
+                } else {
+                    Text(
+                        text = jaText,
+                        color = if (mode == "ja") Color.White else Color(0xFFE2E8F0),
+                        fontSize = targetSp,
+                        fontWeight = if (mode == "ja") FontWeight.SemiBold else FontWeight.Normal,
+                        lineHeight = targetSp * 1.3f,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatClockMs(ms: Long): String {
+    val totalSec = max(0L, ms / 1000L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val s = totalSec % 60L
+    return if (h > 0L) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    }
+}
+
+private fun formatPlayerOffsetLabel(offsetMs: Int): String {
+    if (offsetMs == 0) return "0.0s (默认)"
+    val sec = String.format(java.util.Locale.US, "%.1f", offsetMs / 1000f)
+    return if (offsetMs > 0) "+${sec}s (提前)" else "${sec}s (延后)"
+}

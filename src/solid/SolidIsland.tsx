@@ -33,7 +33,7 @@ interface SolidSyncTelemetryHostProps {
 }
 
 /**
- * Memoized React host for the SolidJS live ASR telemetry text strip.
+ * Memoized React host for the zero-dependency direct-DOM live ASR telemetry strip.
  */
 export const SolidSyncTelemetryHost = React.memo(function SolidSyncTelemetryHost({
   store,
@@ -47,5 +47,5 @@ export const SolidSyncTelemetryHost = React.memo(function SolidSyncTelemetryHost
     return store.mount(el);
   }, [store]);
 
-  return <span ref={spanRef} data-renderer="solid-js" className={className} />;
+  return <span ref={spanRef} data-renderer="direct-dom" className={className} />;
 });

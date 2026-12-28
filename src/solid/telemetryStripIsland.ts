@@ -1,4 +1,3 @@
-import { createMemo, createRenderEffect, createRoot, createSignal, flush } from 'solid-js';
 import { formatSyncOffsetLabel } from '../lib/asrModels';
 
 export interface SolidSyncTelemetryInput {
@@ -15,10 +14,25 @@ export interface SolidSyncTelemetryStore {
   dispose: () => void;
 }
 
+function formatSyncTelemetryText(input: SolidSyncTelemetryInput): string {
+  const leadSec = (Math.max(0, input.leadMs) / 1000).toFixed(1);
+  const parts = [`预读 ${leadSec}s`];
+  if (input.syncOffsetMs !== 0) {
+    parts.push(`微调 ${formatSyncOffsetLabel(input.syncOffsetMs)}`);
+  }
+  if (input.measuredAsrMs > 0) {
+    parts.push(`ASR ${Math.round(input.measuredAsrMs)}ms`);
+  }
+  if (input.measuredRtf > 0) {
+    parts.push(`RTF ${input.measuredRtf.toFixed(2)}`);
+  }
+  return parts.join(' · ');
+}
+
 /**
- * Fine-grained SolidJS 2.0 reactive island for live ASR sync telemetry
- * (`预读 X.Xs · 微调 ... · ASR XXXms · RTF 0.XX`), updating a single text node
- * directly via SolidJS signals, `createMemo`, and two-phase `createRenderEffect`.
+ * Zero-dependency direct-DOM controller for live ASR sync telemetry
+ * (`预读 X.Xs · 微调 ... · ASR XXXms · RTF 0.XX`), mutating a single Text node
+ * directly without triggering React reconciliation or loading a second JS runtime.
  */
 export function createSolidSyncTelemetryStore(
   initial: SolidSyncTelemetryInput = {
@@ -28,62 +42,17 @@ export function createSolidSyncTelemetryStore(
     measuredRtf: 0,
   }
 ): SolidSyncTelemetryStore {
-  let rootDispose: (() => void) | null = null;
-
-  const state = createRoot((dispose) => {
-    rootDispose = dispose;
-    const [leadMs, setLeadMs] = createSignal(initial.leadMs);
-    const [syncOffsetMs, setSyncOffsetMs] = createSignal(initial.syncOffsetMs);
-    const [measuredAsrMs, setMeasuredAsrMs] = createSignal(initial.measuredAsrMs);
-    const [measuredRtf, setMeasuredRtf] = createSignal(initial.measuredRtf);
-
-    const formatted = createMemo(() => {
-      const leadSec = (Math.max(0, leadMs()) / 1000).toFixed(1);
-      const offset = syncOffsetMs();
-      const asrMs = measuredAsrMs();
-      const rtf = measuredRtf();
-      const parts = [`预读 ${leadSec}s`];
-      if (offset !== 0) {
-        parts.push(`微调 ${formatSyncOffsetLabel(offset)}`);
-      }
-      if (asrMs > 0) {
-        parts.push(`ASR ${Math.round(asrMs)}ms`);
-      }
-      if (rtf > 0) {
-        parts.push(`RTF ${rtf.toFixed(2)}`);
-      }
-      return parts.join(' · ');
-    });
-
-    return {
-      setLeadMs,
-      setSyncOffsetMs,
-      setMeasuredAsrMs,
-      setMeasuredRtf,
-      formatted,
-    };
-  });
+  let formattedText = formatSyncTelemetryText(initial);
+  let textNode: Text | null = null;
+  let disposed = false;
 
   function mount(container: HTMLElement): () => void {
-    let mountDispose: (() => void) | null = null;
-    createRoot((dispose) => {
-      mountDispose = dispose;
-      const textNode = document.createTextNode(state.formatted());
-      container.replaceChildren(textNode);
-      createRenderEffect(
-        () => state.formatted(),
-        (nextText) => {
-          if (textNode.nodeValue !== nextText) {
-            textNode.nodeValue = nextText;
-          }
-        }
-      );
-    });
-    flush();
+    const node = document.createTextNode(formattedText);
+    textNode = node;
+    container.replaceChildren(node);
     return () => {
-      if (mountDispose) {
-        mountDispose();
-        mountDispose = null;
+      if (textNode === node) {
+        textNode = null;
       }
       container.replaceChildren();
     };
@@ -91,21 +60,21 @@ export function createSolidSyncTelemetryStore(
 
   return {
     update(next) {
-      state.setLeadMs(next.leadMs);
-      state.setSyncOffsetMs(next.syncOffsetMs);
-      state.setMeasuredAsrMs(next.measuredAsrMs);
-      state.setMeasuredRtf(next.measuredRtf);
-      flush();
+      if (disposed) return;
+      const nextText = formatSyncTelemetryText(next);
+      if (nextText === formattedText) return;
+      formattedText = nextText;
+      if (textNode && textNode.nodeValue !== nextText) {
+        textNode.nodeValue = nextText;
+      }
     },
     getFormattedText() {
-      return state.formatted();
+      return formattedText;
     },
     mount,
     dispose() {
-      if (rootDispose) {
-        rootDispose();
-        rootDispose = null;
-      }
+      disposed = true;
+      textNode = null;
     },
   };
 }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -62,9 +63,9 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 /**
- * Zero-WebView native Jetpack Compose + Material 3 offline ASR & audio-video sync control center.
+ * Zero-WebView native Kotlin + Jetpack Compose + Material 3 offline ASR & lip-sync control center.
  * Talks directly to SherpaLocalRecognizer, OpenAsrLocalRecognizer, and TinyAsrLocalRecognizer
- * without waking WebView reconciliation, and returns updated preferences cleanly to the caller.
+ * with full model management, language/VAD/sync strategy tuning, and live lip-sync offset control.
  */
 class NativeAsrControlActivity : ComponentActivity() {
 
@@ -73,16 +74,24 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val EXTRA_PRECISION = "precision"
         const val EXTRA_OPENASR_QUANT = "openAsrQuant"
         const val EXTRA_SYNC_OFFSET_MS = "syncOffsetMs"
+        const val EXTRA_ASR_LANGUAGE = "asrLanguage"
+        const val EXTRA_VAD_MODE = "vadMode"
+        const val EXTRA_SYNC_STRATEGY = "syncStrategy"
         const val EXTRA_GITHUB_REPO = "githubRepo"
 
         const val RESULT_MODEL = "model"
         const val RESULT_PRECISION = "precision"
         const val RESULT_OPENASR_QUANT = "openAsrQuant"
         const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
+        const val RESULT_ASR_LANGUAGE = "asrLanguage"
+        const val RESULT_VAD_MODE = "vadMode"
+        const val RESULT_SYNC_STRATEGY = "syncStrategy"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogManager.install(this)
+        applyDarkCinemaSystemBars(this, immersiveFullscreen = false)
 
         val initialModel = LiveSubtitleEngine.normalizeLocalModel(
             intent.getStringExtra(EXTRA_MODEL) ?: LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE
@@ -94,6 +103,15 @@ class NativeAsrControlActivity : ComponentActivity() {
             intent.getStringExtra(EXTRA_OPENASR_QUANT) ?: OpenAsrLocalRecognizer.QUANT_Q4_K
         )
         val initialOffsetMs = intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0).coerceIn(-2000, 2000)
+        val initialLanguage = SherpaLocalRecognizer.normalizeLanguage(
+            intent.getStringExtra(EXTRA_ASR_LANGUAGE) ?: "ja"
+        )
+        val initialVadMode = LiveSubtitleEngine.normalizeVadMode(
+            intent.getStringExtra(EXTRA_VAD_MODE) ?: LiveSubtitleEngine.VAD_MODE_STANDARD
+        )
+        val initialSyncStrategy = LiveSubtitleEngine.normalizeSyncStrategy(
+            intent.getStringExtra(EXTRA_SYNC_STRATEGY) ?: LiveSubtitleEngine.SYNC_STRATEGY_AUTO
+        )
         val githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
 
         setContent {
@@ -103,13 +121,23 @@ class NativeAsrControlActivity : ComponentActivity() {
                     initialPrecision = initialPrecision,
                     initialQuant = initialQuant,
                     initialOffsetMs = initialOffsetMs,
+                    initialLanguage = initialLanguage,
+                    initialVadMode = initialVadMode,
+                    initialSyncStrategy = initialSyncStrategy,
                     githubRepo = githubRepo,
-                    onApplyAndClose = { model, precision, quant, offsetMs ->
+                    onCancel = {
+                        setResult(Activity.RESULT_CANCELED)
+                        finish()
+                    },
+                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy ->
                         val result = Intent().apply {
                             putExtra(RESULT_MODEL, model)
                             putExtra(RESULT_PRECISION, precision)
                             putExtra(RESULT_OPENASR_QUANT, quant)
                             putExtra(RESULT_SYNC_OFFSET_MS, offsetMs)
+                            putExtra(RESULT_ASR_LANGUAGE, language)
+                            putExtra(RESULT_VAD_MODE, vadMode)
+                            putExtra(RESULT_SYNC_STRATEGY, syncStrategy)
                         }
                         setResult(Activity.RESULT_OK, result)
                         finish()
@@ -250,14 +278,29 @@ private fun NativeAsrControlScreen(
     initialPrecision: String,
     initialQuant: String,
     initialOffsetMs: Int,
+    initialLanguage: String,
+    initialVadMode: String,
+    initialSyncStrategy: String,
     githubRepo: String,
-    onApplyAndClose: (model: String, precision: String, quant: String, offsetMs: Int) -> Unit,
+    onCancel: () -> Unit,
+    onApplyAndClose: (
+        model: String,
+        precision: String,
+        quant: String,
+        offsetMs: Int,
+        language: String,
+        vadMode: String,
+        syncStrategy: String,
+    ) -> Unit,
 ) {
     val context = LocalContext.current
     var selectedModel by remember { mutableStateOf(initialModel) }
     var selectedPrecision by remember { mutableStateOf(initialPrecision) }
     var selectedQuant by remember { mutableStateOf(initialQuant) }
     var syncOffsetMs by remember { mutableIntStateOf(initialOffsetMs) }
+    var selectedLanguage by remember { mutableStateOf(initialLanguage) }
+    var selectedVadMode by remember { mutableStateOf(initialVadMode) }
+    var selectedSyncStrategy by remember { mutableStateOf(initialSyncStrategy) }
     var snapshot by remember { mutableStateOf(readNativeAsrSnapshot(context)) }
     var confirmDeleteKey by remember { mutableStateOf("") }
 
@@ -291,22 +334,58 @@ private fun NativeAsrControlScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = "Jetpack Compose · Material 3 原生直控",
+                            text = "${snapshot.primaryAbi} · ${snapshot.ramMb} MB RAM · Material 3 原生直控",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
-                actions = {
-                    TextButton(
-                        onClick = {
-                            onApplyAndClose(selectedModel, selectedPrecision, selectedQuant, syncOffsetMs)
-                        },
-                    ) {
-                        Text("应用并返回", fontWeight = FontWeight.SemiBold)
-                    }
-                },
             )
+        },
+        bottomBar = {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 4.dp,
+            ) {
+                Column(modifier = Modifier.navigationBarsPadding()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(44.dp),
+                        ) {
+                            Text("返回")
+                        }
+                        Button(
+                            onClick = {
+                                onApplyAndClose(
+                                    selectedModel,
+                                    selectedPrecision,
+                                    selectedQuant,
+                                    syncOffsetMs,
+                                    selectedLanguage,
+                                    selectedVadMode,
+                                    selectedSyncStrategy,
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(2f)
+                                .height(44.dp),
+                        ) {
+                            Text("应用并同步到播放器", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
         },
     ) { innerPadding ->
         Column(
@@ -314,10 +393,9 @@ private fun NativeAsrControlScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // 1. Active downloads progress banners (if any)
             if (snapshot.sherpaDownloading) {
                 DownloadProgressCard(
                     title = snapshot.sherpaStatus.ifBlank { "正在下载 SenseVoice (${snapshot.sherpaProgress}%)" },
@@ -343,7 +421,7 @@ private fun NativeAsrControlScreen(
                 )
             }
 
-            // 2. 5-Engine Selector Strip + Active Engine Detail Card
+            // 1. 5-Engine Selector & Active Model Card
             ElevatedCard(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -353,25 +431,14 @@ private fun NativeAsrControlScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "本地离线模型与量化精度",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = "${snapshot.primaryAbi} · ${snapshot.ramMb}MB RAM",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "本地离线模型与量化精度",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
 
                     Row(
                         modifier = Modifier
@@ -395,9 +462,9 @@ private fun NativeAsrControlScreen(
                                             .clip(CircleShape)
                                             .background(
                                                 when {
-                                                    ready -> Color(0xFF34D399)
-                                                    selected -> Color(0xFFFBBF24)
-                                                    else -> Color(0xFF475569)
+                                                    ready -> StreamForgeColors.ReadyGreen
+                                                    selected -> StreamForgeColors.WarnAmber
+                                                    else -> StreamForgeColors.MutedSlate
                                                 }
                                             ),
                                     )
@@ -498,6 +565,101 @@ private fun NativeAsrControlScreen(
                 }
             }
 
+            // 2. Recognition Language, VAD & Sync Strategy Card
+            ElevatedCard(
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "识别语种与抗噪策略",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+
+                    Text(
+                        text = "识别语种",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "ja" to "日语",
+                            "zh" to "中文",
+                            "yue" to "粤语",
+                            "en" to "英语",
+                            "ko" to "韩语",
+                            "auto" to "自动",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = selectedLanguage == id,
+                                onClick = { selectedLanguage = id },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "人声检测（VAD）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            LiveSubtitleEngine.VAD_MODE_STANDARD to "标准",
+                            LiveSubtitleEngine.VAD_MODE_ANIME_BGM to "动漫抗BGM",
+                            LiveSubtitleEngine.VAD_MODE_SENSITIVE to "高灵敏",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = selectedVadMode == id,
+                                onClick = { selectedVadMode = id },
+                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "音画同步策略",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            LiveSubtitleEngine.SYNC_STRATEGY_AUTO to "自动匹配",
+                            LiveSubtitleEngine.SYNC_STRATEGY_LOW_LATENCY to "低延迟",
+                            LiveSubtitleEngine.SYNC_STRATEGY_BALANCED to "均衡",
+                            LiveSubtitleEngine.SYNC_STRATEGY_HIGH_ACCURACY to "高精度",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = selectedSyncStrategy == id,
+                                onClick = { selectedSyncStrategy = id },
+                                label = { Text(label, maxLines = 1) },
+                            )
+                        }
+                    }
+                }
+            }
+
             // 3. Lip-Sync Offset Card
             ElevatedCard(
                 colors = CardDefaults.elevatedCardColors(
@@ -508,7 +670,7 @@ private fun NativeAsrControlScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
@@ -531,8 +693,7 @@ private fun NativeAsrControlScreen(
                     Slider(
                         value = syncOffsetMs.toFloat(),
                         onValueChange = { raw ->
-                            val snapped = ((raw / 100f).roundToInt() * 100).coerceIn(-2000, 2000)
-                            syncOffsetMs = snapped
+                            syncOffsetMs = ((raw / 100f).roundToInt() * 100).coerceIn(-2000, 2000)
                         },
                         valueRange = -2000f..2000f,
                         steps = 39,
@@ -579,7 +740,7 @@ private fun NativeAsrControlScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
@@ -640,7 +801,7 @@ private fun NativeAsrControlScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(6.dp))
         }
     }
 }
@@ -661,7 +822,7 @@ private fun DownloadProgressCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
@@ -741,7 +902,7 @@ private fun SherpaDetailSection(
             FilterChip(
                 selected = selectedPrecision == id,
                 onClick = { onSelectPrecision(id) },
-                label = { Text(label) },
+                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -753,7 +914,7 @@ private fun SherpaDetailSection(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = if (ready) "已就绪 · ${sizeMb}MB" else "未下载",
+            text = if (ready) "已就绪 · ${sizeMb} MB" else "未下载",
             style = MaterialTheme.typography.bodySmall,
             color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -818,7 +979,7 @@ private fun OpenAsrDetailSection(
             FilterChip(
                 selected = selectedQuant == id,
                 onClick = { onSelectQuant(id) },
-                label = { Text(label, maxLines = 1) },
+                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -865,7 +1026,7 @@ private fun OpenAsrDetailSection(
     ) {
         Text(
             text = if (ready) {
-                "${if (snapshot.openAsrAvailable) "已就绪" else "已缓存"} · ${sizeMb}MB"
+                "${if (snapshot.openAsrAvailable) "已就绪" else "已缓存"} · ${sizeMb} MB"
             } else {
                 "未下载"
             },
@@ -917,7 +1078,7 @@ private fun TinyAsrDetailSection(
     ) {
         Text(
             text = if (snapshot.tinyReady) {
-                "${if (snapshot.tinyAvailable) "已就绪" else "已缓存"} · ${snapshot.tinyMb}MB"
+                "${if (snapshot.tinyAvailable) "已就绪" else "已缓存"} · ${snapshot.tinyMb} MB"
             } else {
                 "未下载"
             },
@@ -968,7 +1129,7 @@ private fun RuntimeStatusRow(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(if (ready) Color(0xFF34D399) else Color(0xFFFBBF24)),
+                    .background(if (ready) StreamForgeColors.ReadyGreen else StreamForgeColors.WarnAmber),
             )
             Text(
                 text = name,

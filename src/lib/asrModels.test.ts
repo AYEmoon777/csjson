@@ -271,6 +271,7 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
     'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java',
     'android-assets/kotlin/com/streamforge/cloudstream/StreamForgeM3Theme.kt',
     'android-assets/kotlin/com/streamforge/cloudstream/NativeAsrControlActivity.kt',
+    'android-assets/kotlin/com/streamforge/cloudstream/NativeComposePlayerActivity.kt',
   ];
   for (const relPath of filesToCheck) {
     const content = fs.readFileSync(path.join(root, relPath), 'utf8');
@@ -366,6 +367,8 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('androidx.compose:compose-bom:2024.06.00'));
   assert.ok(buildApkYml.includes('androidx.compose.material3:material3'));
   assert.ok(buildApkYml.includes('.NativeAsrControlActivity'));
+  assert.ok(buildApkYml.includes('.NativeComposePlayerActivity'));
+  assert.ok(buildApkYml.includes('supportsPictureInPicture'));
   assert.ok(openAsrJava.includes('getLibraryLoadError'));
 
   // Validate inline node -e '...' Gradle/Manifest patch script parses cleanly as JS without unescaped single quotes

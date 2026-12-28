@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
+import android.app.ActivityManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -5217,95 +5218,63 @@ public class FloatingPipService extends Service {
 
     private void ensureSubtitleEngine() {
         if (subtitleEngine != null) return;
-        subtitleEngine = new LiveSubtitleEngine(this, new LiveSubtitleEngine.Listener() {
-            @Override
-            public void onSubtitleUpdate(
-                    String jaText,
-                    String zhText,
-                    boolean isFinal,
-                    String statusText,
-                    String engineLabel,
-                    String activeEngineId
-            ) {
-                sSubtitleEngine = engineLabel != null ? engineLabel : "";
-                sSubtitleActiveEngine = activeEngineId != null ? activeEngineId : LiveSubtitleEngine.ENGINE_NONE;
-                sSubtitleStatus = statusText != null ? statusText : "";
-                boolean lookAhead = subtitleEngine != null && subtitleEngine.isLookAheadActive();
-                if (!lookAhead) {
-                    sSubtitleJa = jaText != null ? jaText : "";
-                    sSubtitleZh = zhText != null ? zhText : "";
-                    sSubtitleSeq++;
-                    renderNativeSubtitleOverlay();
-                } else if (sSubtitleJa.isEmpty() && sSubtitleZh.isEmpty()) {
-                    renderNativeSubtitleOverlay();
-                }
-                if (sSubtitleEnabled) {
-                    syncShadowLookAheadState(false);
-                }
-            }
-        });
-        subtitleEngine.setSyncListener(new LiveSubtitleEngine.SyncListener() {
-            @Override
-            public void onSyncCueReady(
-                    final long cueStartMs,
-                    final long cueEndMs,
-                    final int measuredLatencyMs,
-                    final int targetLeadMs
-            ) {
-                sSubtitleMeasuredLatencyMs = measuredLatencyMs;
-                sSubtitleSyncLeadMs = targetLeadMs;
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (!sRunning || !sSubtitleEnabled) return;
-                        if (subtitleSyncPrebuffering && cueEndMs >= syncPrebufferTargetPosMs - 400L) {
-                            finishNativeSyncPrebuffer(true);
+        try {
+            subtitleEngine = new LiveSubtitleEngine(this, new LiveSubtitleEngine.Listener() {
+                @Override
+                public void onSubtitleUpdate(
+                        String jaText,
+                        String zhText,
+                        boolean isFinal,
+                        String statusText,
+                        String engineLabel,
+                        String activeEngineId
+                ) {
+                    try {
+                        sSubtitleEngine = engineLabel != null ? engineLabel : "";
+                        sSubtitleActiveEngine = activeEngineId != null ? activeEngineId : LiveSubtitleEngine.ENGINE_NONE;
+                        sSubtitleStatus = statusText != null ? statusText : "";
+                        boolean lookAhead = subtitleEngine != null && subtitleEngine.isLookAheadActive();
+                        if (!lookAhead) {
+                            sSubtitleJa = jaText != null ? jaText : "";
+                            sSubtitleZh = zhText != null ? zhText : "";
+                            sSubtitleSeq++;
+                            renderNativeSubtitleOverlay();
+                        } else if (sSubtitleJa.isEmpty() && sSubtitleZh.isEmpty()) {
+                            renderNativeSubtitleOverlay();
                         }
+                        if (sSubtitleEnabled) {
+                            syncShadowLookAheadState(false);
+                        }
+                    } catch (Throwable t) {
+                        CrashLogManager.recordThrowable(FloatingPipService.this, "pip_subtitle", "warn", "onSubtitleUpdate", t, Thread.currentThread().getName());
                     }
-                });
-            }
-        });
-        subtitleEngine.setEngineConfig(
-                sSubtitleEnginePref,
-                sSubtitleCloudProvider,
-                sSubtitleCloudEndpoint,
-                sSubtitleLocalModel,
-                sSubtitleSenseVoicePrecision,
-                sSubtitleTinyAsrDecodeMode,
-                sSubtitleOpenAsrQuant,
-                sSubtitleAsrLanguage,
-                sSubtitleAsrUseItn,
-                sSubtitleAsrThreads,
-                sSubtitleVadMode,
-                sSubtitleStreamingChunkMs,
-                sSubtitleStreamingOverlapMs,
-                sSubtitleSyncStrategy,
-                sSubtitleSyncOffsetMs
-        );
-    }
-
-    private void applySubtitleConfig(
-            boolean enabled,
-            String mode,
-            String fontSize,
-            String enginePref,
-            String cloudProvider,
-            String cloudEndpoint,
-            boolean syncEnabled,
-            boolean karaokeEnabled
-    ) {
-        boolean prevEnabled = sSubtitleEnabled;
-        boolean prevSync = sSubtitleSyncEnabled;
-        sSubtitleEnabled = enabled;
-        sSubtitleMode = mode;
-        sSubtitleFontSize = fontSize;
-        sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
-        sSubtitleCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(cloudProvider);
-        sSubtitleCloudEndpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
-        sSubtitleSyncEnabled = syncEnabled;
-        sSubtitleKaraokeEnabled = karaokeEnabled;
-        ensureSubtitleEngine();
-        if (subtitleEngine != null) {
+                }
+            });
+            subtitleEngine.setSyncListener(new LiveSubtitleEngine.SyncListener() {
+                @Override
+                public void onSyncCueReady(
+                        final long cueStartMs,
+                        final long cueEndMs,
+                        final int measuredLatencyMs,
+                        final int targetLeadMs
+                ) {
+                    sSubtitleMeasuredLatencyMs = measuredLatencyMs;
+                    sSubtitleSyncLeadMs = targetLeadMs;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (!sRunning || !sSubtitleEnabled) return;
+                                if (subtitleSyncPrebuffering && cueEndMs >= syncPrebufferTargetPosMs - 400L) {
+                                    finishNativeSyncPrebuffer(true);
+                                }
+                            } catch (Throwable t) {
+                                CrashLogManager.recordThrowable(FloatingPipService.this, "pip_subtitle", "warn", "onSyncCueReady", t, Thread.currentThread().getName());
+                            }
+                        }
+                    });
+                }
+            });
             subtitleEngine.setEngineConfig(
                     sSubtitleEnginePref,
                     sSubtitleCloudProvider,
@@ -5323,24 +5292,75 @@ public class FloatingPipService extends Service {
                     sSubtitleSyncStrategy,
                     sSubtitleSyncOffsetMs
             );
-            subtitleEngine.setEnabled(enabled);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(this, "pip_subtitle", "error", "ensureSubtitleEngine", t, Thread.currentThread().getName());
+            subtitleEngine = null;
+            sSubtitleStatus = "字幕引擎初始化失败：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
         }
-        if (enabled) {
-            startSubtitleKaraokeLoop();
-            boolean shouldPrebuffer = (!prevEnabled || !prevSync) && syncEnabled;
-            syncShadowLookAheadState(shouldPrebuffer);
-        } else {
-            stopSubtitleKaraokeLoop();
-            releaseShadowSubtitlePlayer();
-            finishNativeSyncPrebuffer(false);
+    }
+
+    private void applySubtitleConfig(
+            boolean enabled,
+            String mode,
+            String fontSize,
+            String enginePref,
+            String cloudProvider,
+            String cloudEndpoint,
+            boolean syncEnabled,
+            boolean karaokeEnabled
+    ) {
+        try {
+            boolean prevEnabled = sSubtitleEnabled;
+            boolean prevSync = sSubtitleSyncEnabled;
+            sSubtitleEnabled = enabled;
+            sSubtitleMode = mode;
+            sSubtitleFontSize = fontSize;
+            sSubtitleEnginePref = LiveSubtitleEngine.normalizeEnginePreference(enginePref);
+            sSubtitleCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(cloudProvider);
+            sSubtitleCloudEndpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
+            sSubtitleSyncEnabled = syncEnabled;
+            sSubtitleKaraokeEnabled = karaokeEnabled;
+            ensureSubtitleEngine();
+            if (subtitleEngine != null) {
+                subtitleEngine.setEngineConfig(
+                        sSubtitleEnginePref,
+                        sSubtitleCloudProvider,
+                        sSubtitleCloudEndpoint,
+                        sSubtitleLocalModel,
+                        sSubtitleSenseVoicePrecision,
+                        sSubtitleTinyAsrDecodeMode,
+                        sSubtitleOpenAsrQuant,
+                        sSubtitleAsrLanguage,
+                        sSubtitleAsrUseItn,
+                        sSubtitleAsrThreads,
+                        sSubtitleVadMode,
+                        sSubtitleStreamingChunkMs,
+                        sSubtitleStreamingOverlapMs,
+                        sSubtitleSyncStrategy,
+                        sSubtitleSyncOffsetMs
+                );
+                subtitleEngine.setEnabled(enabled);
+            }
+            if (enabled) {
+                startSubtitleKaraokeLoop();
+                boolean shouldPrebuffer = (!prevEnabled || !prevSync) && syncEnabled;
+                syncShadowLookAheadState(shouldPrebuffer);
+            } else {
+                stopSubtitleKaraokeLoop();
+                releaseShadowSubtitlePlayer();
+                finishNativeSyncPrebuffer(false);
+            }
+            lastRenderedJa = "";
+            lastRenderedZh = "";
+            lastRenderedLit = -1;
+            lastRenderedActive = -1;
+            updateSubtitleTypography();
+            renderNativeSubtitleOverlay();
+            refreshNotificationNow();
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(this, "pip_subtitle", "error", "applySubtitleConfig", t, Thread.currentThread().getName());
+            sSubtitleStatus = "字幕切换异常：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
         }
-        lastRenderedJa = "";
-        lastRenderedZh = "";
-        lastRenderedLit = -1;
-        lastRenderedActive = -1;
-        updateSubtitleTypography();
-        renderNativeSubtitleOverlay();
-        refreshNotificationNow();
     }
 
     private void startSubtitleKaraokeLoop() {
@@ -5357,15 +5377,30 @@ public class FloatingPipService extends Service {
         sSubtitleKaraokeProgress = 0f;
     }
 
+    private boolean isLowMemoryForShadowPlayer() {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            if (am.isLowRamDevice()) return true;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            // Skip concurrent second ExoPlayer decoder when free RAM drops below 650MB
+            return mi.availMem > 0L && mi.availMem < 650L * 1024L * 1024L;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private boolean canUseLookAheadSync() {
         if (!sRunning || !sSubtitleEnabled || !sSubtitleSyncEnabled) return false;
         if (exoPlayer == null || subtitleEngine == null || lastPlayUrl == null || lastPlayUrl.isEmpty()) return false;
         if (!subtitleEngine.isChunkedEngineActive()) return false;
+        if (shadowSubtitlePlayer == null && isLowMemoryForShadowPlayer()) return false;
         try {
             if (exoPlayer.isCurrentMediaItemLive()) return false;
             long dur = exoPlayer.getDuration();
             return dur != C.TIME_UNSET && dur > 15000L;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -5500,7 +5535,8 @@ public class FloatingPipService extends Service {
             }
             shadow.setPlayWhenReady(true);
             shadow.prepare();
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(this, "pip_subtitle", "warn", "startShadowSubtitlePlayer", t, Thread.currentThread().getName());
             releaseShadowSubtitlePlayer();
             if (subtitleEngine != null) {
                 subtitleEngine.setLookAheadActive(false);
@@ -5688,56 +5724,60 @@ public class FloatingPipService extends Service {
     }
 
     private void onSubtitleKaraokeTick() {
-        if (exoPlayer == null || subtitleEngine == null) return;
-        long mainPos = 0L;
-        boolean mainPlaying = false;
         try {
-            mainPos = Math.max(0L, exoPlayer.getCurrentPosition());
-            mainPlaying = exoPlayer.isPlaying();
-        } catch (Exception ignored) {
-        }
-        subtitleEngine.getAudioProcessor().updateMediaClockAnchor(mainPos, mainPlaying);
-
-        ExoPlayer shadow = shadowSubtitlePlayer;
-        if (shadow != null) {
+            if (exoPlayer == null || subtitleEngine == null) return;
+            long mainPos = 0L;
+            boolean mainPlaying = false;
             try {
-                long shadowPos = Math.max(0L, shadow.getCurrentPosition());
-                boolean shadowPlaying = shadow.isPlaying();
-                subtitleEngine.getLookAheadAudioProcessor().updateMediaClockAnchor(shadowPos, shadowPlaying);
-            } catch (Exception ignored) {
+                mainPos = Math.max(0L, exoPlayer.getCurrentPosition());
+                mainPlaying = exoPlayer.isPlaying();
+            } catch (Throwable ignored) {
             }
-        }
+            subtitleEngine.getAudioProcessor().updateMediaClockAnchor(mainPos, mainPlaying);
 
-        subtitleTickCounter++;
-        if (subtitleTickCounter % 10 == 0) {
-            reconcileShadowSubtitleSync();
-        }
-
-        LiveSubtitleEngine.ActiveSubtitleFrame frame = subtitleEngine.sampleActiveCue(mainPos);
-        boolean lookAhead = subtitleEngine.isLookAheadActive();
-
-        if (lookAhead) {
-            boolean textChanged = !frame.ja.equals(sSubtitleJa) || !frame.zh.equals(sSubtitleZh);
-            if (textChanged) {
-                sSubtitleJa = frame.ja;
-                sSubtitleZh = frame.zh;
-                sSubtitleSeq++;
+            ExoPlayer shadow = shadowSubtitlePlayer;
+            if (shadow != null) {
+                try {
+                    long shadowPos = Math.max(0L, shadow.getCurrentPosition());
+                    boolean shadowPlaying = shadow.isPlaying();
+                    subtitleEngine.getLookAheadAudioProcessor().updateMediaClockAnchor(shadowPos, shadowPlaying);
+                } catch (Throwable ignored) {
+                }
             }
-        }
-        sSubtitleKaraokeProgress = frame.hasCue ? frame.progress : 0f;
 
-        boolean visualChanged = !frame.ja.equals(lastRenderedJa)
-                || !frame.zh.equals(lastRenderedZh)
-                || frame.litCount != lastRenderedLit
-                || frame.activeCharIndex != lastRenderedActive
-                || sSubtitleKaraokeEnabled != lastRenderedKaraoke;
-        if (visualChanged) {
-            lastRenderedJa = frame.ja;
-            lastRenderedZh = frame.zh;
-            lastRenderedLit = frame.litCount;
-            lastRenderedActive = frame.activeCharIndex;
-            lastRenderedKaraoke = sSubtitleKaraokeEnabled;
-            renderSubtitleFrameToOverlay(frame);
+            subtitleTickCounter++;
+            if (subtitleTickCounter % 10 == 0) {
+                reconcileShadowSubtitleSync();
+            }
+
+            LiveSubtitleEngine.ActiveSubtitleFrame frame = subtitleEngine.sampleActiveCue(mainPos);
+            boolean lookAhead = subtitleEngine.isLookAheadActive();
+
+            if (lookAhead) {
+                boolean textChanged = !frame.ja.equals(sSubtitleJa) || !frame.zh.equals(sSubtitleZh);
+                if (textChanged) {
+                    sSubtitleJa = frame.ja;
+                    sSubtitleZh = frame.zh;
+                    sSubtitleSeq++;
+                }
+            }
+            sSubtitleKaraokeProgress = frame.hasCue ? frame.progress : 0f;
+
+            boolean visualChanged = !frame.ja.equals(lastRenderedJa)
+                    || !frame.zh.equals(lastRenderedZh)
+                    || frame.litCount != lastRenderedLit
+                    || frame.activeCharIndex != lastRenderedActive
+                    || sSubtitleKaraokeEnabled != lastRenderedKaraoke;
+            if (visualChanged) {
+                lastRenderedJa = frame.ja;
+                lastRenderedZh = frame.zh;
+                lastRenderedLit = frame.litCount;
+                lastRenderedActive = frame.activeCharIndex;
+                lastRenderedKaraoke = sSubtitleKaraokeEnabled;
+                renderSubtitleFrameToOverlay(frame);
+            }
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(this, "pip_subtitle", "warn", "onSubtitleKaraokeTick", t, Thread.currentThread().getName());
         }
     }
 
@@ -5750,27 +5790,31 @@ public class FloatingPipService extends Service {
         if (!sSubtitleKaraokeEnabled || ja == null || ja.isEmpty()) {
             return ja != null ? ja : "";
         }
-        int len = ja.length();
-        int safeLit = Math.max(0, Math.min(len, litCount));
-        SpannableStringBuilder ssb = new SpannableStringBuilder(ja);
-        int spokenColor = Color.parseColor("#FDE047"); // Warm luminous karaoke gold
-        int activeColor = Color.parseColor("#FFFFFF"); // Crisp glowing active syllable
-        int upcomingColor = jaOnlyMode ? Color.parseColor("#CBD5E1") : Color.parseColor("#94A3B8");
+        try {
+            int len = ja.length();
+            int safeLit = Math.max(0, Math.min(len, litCount));
+            SpannableStringBuilder ssb = new SpannableStringBuilder(ja);
+            int spokenColor = Color.parseColor("#FDE047"); // Warm luminous karaoke gold
+            int activeColor = Color.parseColor("#FFFFFF"); // Crisp glowing active syllable
+            int upcomingColor = jaOnlyMode ? Color.parseColor("#CBD5E1") : Color.parseColor("#94A3B8");
 
-        if (safeLit > 0) {
-            ssb.setSpan(new ForegroundColorSpan(spokenColor), 0, safeLit, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ssb.setSpan(new StyleSpan(Typeface.BOLD), 0, safeLit, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (safeLit > 0) {
+                ssb.setSpan(new ForegroundColorSpan(spokenColor), 0, safeLit, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new StyleSpan(Typeface.BOLD), 0, safeLit, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            int restStart = safeLit;
+            if (activeIdx >= safeLit && activeIdx < len) {
+                ssb.setSpan(new ForegroundColorSpan(activeColor), activeIdx, activeIdx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new StyleSpan(Typeface.BOLD), activeIdx, activeIdx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                restStart = activeIdx + 1;
+            }
+            if (restStart < len) {
+                ssb.setSpan(new ForegroundColorSpan(upcomingColor), restStart, len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            return ssb;
+        } catch (Throwable ignored) {
+            return ja;
         }
-        int restStart = safeLit;
-        if (activeIdx >= safeLit && activeIdx < len) {
-            ssb.setSpan(new ForegroundColorSpan(activeColor), activeIdx, activeIdx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            ssb.setSpan(new StyleSpan(Typeface.BOLD), activeIdx, activeIdx + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            restStart = activeIdx + 1;
-        }
-        if (restStart < len) {
-            ssb.setSpan(new ForegroundColorSpan(upcomingColor), restStart, len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        return ssb;
     }
 
     private void renderSubtitleFrameToOverlay(LiveSubtitleEngine.ActiveSubtitleFrame frame) {

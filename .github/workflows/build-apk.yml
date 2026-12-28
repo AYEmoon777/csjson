@@ -2,8 +2,12 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
-    tags: [ 'v*' ]
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+    types: [ opened, synchronize, reopened ]
   workflow_dispatch:
     inputs:
       build_type:
@@ -445,6 +449,10 @@ jobs:
             if (!xml.includes(".NativeAsrControlActivity")) {
               const composeActivityTag = "        <activity android:name=\".NativeAsrControlActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
               xml = xml.replace("</application>", `${composeActivityTag}    </application>`);
+            }
+            if (!xml.includes(".NativeComposePlayerActivity")) {
+              const composePlayerTag = "        <activity android:name=\".NativeComposePlayerActivity\" android:configChanges=\"orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden\" android:exported=\"false\" android:supportsPictureInPicture=\"true\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${composePlayerTag}    </application>`);
             }
             if (!xml.includes(".FloatingPipService")) {
               const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
@@ -1340,7 +1348,7 @@ jobs:
           NODE_CHANGELOG
 
       - name: Publish GitHub Release
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
+        if: ${{ github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.publish_release != false) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

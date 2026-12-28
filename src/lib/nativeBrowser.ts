@@ -379,12 +379,56 @@ interface NativeBrowserPluginInterface {
     precision?: SenseVoicePrecision;
     openAsrQuant?: OpenAsrQuant;
     syncOffsetMs?: number;
+    asrLanguage?: AsrLanguage;
+    vadMode?: AsrVadMode;
+    syncStrategy?: AsrSyncStrategy;
     githubRepo?: string;
   }) => Promise<{
     updated?: boolean;
     model?: SubtitleLocalModel;
     precision?: SenseVoicePrecision;
     openAsrQuant?: OpenAsrQuant;
+    syncOffsetMs?: number;
+    asrLanguage?: AsrLanguage;
+    vadMode?: AsrVadMode;
+    syncStrategy?: AsrSyncStrategy;
+  } | null>;
+  openNativeComposePlayer?: (options: {
+    url: string;
+    title?: string;
+    headersJson?: string;
+    startPositionMs?: number;
+    isHls?: boolean;
+    subtitleEnabled?: boolean;
+    subtitleMode?: 'bilingual' | 'zh' | 'ja';
+    subtitleFontSize?: 'sm' | 'md' | 'lg';
+    karaokeEnabled?: boolean;
+    enginePref?: 'auto' | 'local' | 'cloud';
+    cloudProvider?: 'free_cloud' | 'custom_backend';
+    cloudEndpoint?: string;
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    tinyDecodeMode?: TinyAsrDecodeMode;
+    openAsrQuant?: OpenAsrQuant;
+    asrLanguage?: AsrLanguage;
+    vadMode?: AsrVadMode;
+    syncStrategy?: AsrSyncStrategy;
+    syncOffsetMs?: number;
+    githubRepo?: string;
+  }) => Promise<{
+    closed?: boolean;
+    updated?: boolean;
+    positionMs?: number;
+    subtitleEnabled?: boolean;
+    subtitleMode?: 'bilingual' | 'zh' | 'ja';
+    subtitleFontSize?: 'sm' | 'md' | 'lg';
+    karaokeEnabled?: boolean;
+    model?: SubtitleLocalModel;
+    precision?: SenseVoicePrecision;
+    openAsrQuant?: OpenAsrQuant;
+    asrLanguage?: AsrLanguage;
+    vadMode?: AsrVadMode;
+    syncStrategy?: AsrSyncStrategy;
     syncOffsetMs?: number;
   } | null>;
   transcribeSubtitlePcm?: (options: {
@@ -2170,6 +2214,9 @@ export interface NativeAsrControlResult {
   precision?: SenseVoicePrecision;
   openAsrQuant?: OpenAsrQuant;
   syncOffsetMs?: number;
+  asrLanguage?: AsrLanguage;
+  vadMode?: AsrVadMode;
+  syncStrategy?: AsrSyncStrategy;
 }
 
 export function isNativeAsrControlAvailable(): boolean {
@@ -2182,6 +2229,9 @@ export async function openNativeAsrControlPanel(options?: {
   precision?: SenseVoicePrecision;
   openAsrQuant?: OpenAsrQuant;
   syncOffsetMs?: number;
+  asrLanguage?: AsrLanguage;
+  vadMode?: AsrVadMode;
+  syncStrategy?: AsrSyncStrategy;
   githubRepo?: string;
 }): Promise<NativeAsrControlResult | null> {
   const plugin = getNativeBrowserPlugin();
@@ -2194,6 +2244,9 @@ export async function openNativeAsrControlPanel(options?: {
       ...(options?.precision ? { precision: options.precision } : {}),
       ...(options?.openAsrQuant ? { openAsrQuant: options.openAsrQuant } : {}),
       ...(typeof options?.syncOffsetMs === 'number' ? { syncOffsetMs: options.syncOffsetMs } : {}),
+      ...(options?.asrLanguage ? { asrLanguage: options.asrLanguage } : {}),
+      ...(options?.vadMode ? { vadMode: options.vadMode } : {}),
+      ...(options?.syncStrategy ? { syncStrategy: options.syncStrategy } : {}),
       ...(options?.githubRepo ? { githubRepo: options.githubRepo } : {}),
     });
     if (!res) return null;
@@ -2202,6 +2255,124 @@ export async function openNativeAsrControlPanel(options?: {
       ...(res.model ? { model: res.model } : {}),
       ...(res.precision ? { precision: res.precision } : {}),
       ...(res.openAsrQuant ? { openAsrQuant: res.openAsrQuant } : {}),
+      ...(typeof res.syncOffsetMs === 'number' && Number.isFinite(res.syncOffsetMs)
+        ? { syncOffsetMs: Math.max(-2000, Math.min(2000, Math.round(res.syncOffsetMs))) }
+        : {}),
+      ...(res.asrLanguage ? { asrLanguage: res.asrLanguage } : {}),
+      ...(res.vadMode ? { vadMode: res.vadMode } : {}),
+      ...(res.syncStrategy ? { syncStrategy: res.syncStrategy } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface NativeComposePlayerOptions {
+  url: string;
+  title?: string;
+  headers?: Record<string, string>;
+  startPositionMs?: number;
+  isHls?: boolean;
+  subtitleEnabled?: boolean;
+  subtitleMode?: 'bilingual' | 'zh' | 'ja';
+  subtitleFontSize?: 'sm' | 'md' | 'lg';
+  karaokeEnabled?: boolean;
+  enginePref?: 'auto' | 'local' | 'cloud';
+  cloudProvider?: 'free_cloud' | 'custom_backend';
+  cloudEndpoint?: string;
+  model?: SubtitleLocalModel;
+  precision?: SenseVoicePrecision;
+  tinyDecodeMode?: TinyAsrDecodeMode;
+  openAsrQuant?: OpenAsrQuant;
+  asrLanguage?: AsrLanguage;
+  vadMode?: AsrVadMode;
+  syncStrategy?: AsrSyncStrategy;
+  syncOffsetMs?: number;
+  githubRepo?: string;
+}
+
+export interface NativeComposePlayerResult {
+  closed: boolean;
+  updated: boolean;
+  positionMs?: number;
+  subtitleEnabled?: boolean;
+  subtitleMode?: 'bilingual' | 'zh' | 'ja';
+  subtitleFontSize?: 'sm' | 'md' | 'lg';
+  karaokeEnabled?: boolean;
+  model?: SubtitleLocalModel;
+  precision?: SenseVoicePrecision;
+  openAsrQuant?: OpenAsrQuant;
+  asrLanguage?: AsrLanguage;
+  vadMode?: AsrVadMode;
+  syncStrategy?: AsrSyncStrategy;
+  syncOffsetMs?: number;
+}
+
+export function isNativeComposePlayerAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.openNativeComposePlayer === 'function');
+}
+
+export async function openNativeComposePlayer(
+  options: NativeComposePlayerOptions
+): Promise<NativeComposePlayerResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.openNativeComposePlayer !== 'function') {
+    return null;
+  }
+  const cleanUrl = (options.url || '').trim();
+  if (!cleanUrl) return null;
+  try {
+    const headersJson =
+      options.headers && Object.keys(options.headers).length > 0
+        ? JSON.stringify(options.headers)
+        : undefined;
+    const res = await plugin.openNativeComposePlayer({
+      url: cleanUrl,
+      ...(options.title ? { title: options.title } : {}),
+      ...(headersJson ? { headersJson } : {}),
+      ...(typeof options.startPositionMs === 'number' && options.startPositionMs > 0
+        ? { startPositionMs: Math.round(options.startPositionMs) }
+        : {}),
+      ...(typeof options.isHls === 'boolean' ? { isHls: options.isHls } : {}),
+      ...(typeof options.subtitleEnabled === 'boolean'
+        ? { subtitleEnabled: options.subtitleEnabled }
+        : {}),
+      ...(options.subtitleMode ? { subtitleMode: options.subtitleMode } : {}),
+      ...(options.subtitleFontSize ? { subtitleFontSize: options.subtitleFontSize } : {}),
+      ...(typeof options.karaokeEnabled === 'boolean'
+        ? { karaokeEnabled: options.karaokeEnabled }
+        : {}),
+      ...(options.enginePref ? { enginePref: options.enginePref } : {}),
+      ...(options.cloudProvider ? { cloudProvider: options.cloudProvider } : {}),
+      ...(options.cloudEndpoint ? { cloudEndpoint: options.cloudEndpoint } : {}),
+      ...(options.model ? { model: options.model } : {}),
+      ...(options.precision ? { precision: options.precision } : {}),
+      ...(options.tinyDecodeMode ? { tinyDecodeMode: options.tinyDecodeMode } : {}),
+      ...(options.openAsrQuant ? { openAsrQuant: options.openAsrQuant } : {}),
+      ...(options.asrLanguage ? { asrLanguage: options.asrLanguage } : {}),
+      ...(options.vadMode ? { vadMode: options.vadMode } : {}),
+      ...(options.syncStrategy ? { syncStrategy: options.syncStrategy } : {}),
+      ...(typeof options.syncOffsetMs === 'number' ? { syncOffsetMs: options.syncOffsetMs } : {}),
+      ...(options.githubRepo ? { githubRepo: options.githubRepo } : {}),
+    });
+    if (!res) return null;
+    return {
+      closed: Boolean(res.closed ?? true),
+      updated: Boolean(res.updated),
+      ...(typeof res.positionMs === 'number' && Number.isFinite(res.positionMs)
+        ? { positionMs: Math.max(0, Math.round(res.positionMs)) }
+        : {}),
+      ...(typeof res.subtitleEnabled === 'boolean' ? { subtitleEnabled: res.subtitleEnabled } : {}),
+      ...(res.subtitleMode ? { subtitleMode: res.subtitleMode } : {}),
+      ...(res.subtitleFontSize ? { subtitleFontSize: res.subtitleFontSize } : {}),
+      ...(typeof res.karaokeEnabled === 'boolean' ? { karaokeEnabled: res.karaokeEnabled } : {}),
+      ...(res.model ? { model: res.model } : {}),
+      ...(res.precision ? { precision: res.precision } : {}),
+      ...(res.openAsrQuant ? { openAsrQuant: res.openAsrQuant } : {}),
+      ...(res.asrLanguage ? { asrLanguage: res.asrLanguage } : {}),
+      ...(res.vadMode ? { vadMode: res.vadMode } : {}),
+      ...(res.syncStrategy ? { syncStrategy: res.syncStrategy } : {}),
       ...(typeof res.syncOffsetMs === 'number' && Number.isFinite(res.syncOffsetMs)
         ? { syncOffsetMs: Math.max(-2000, Math.min(2000, Math.round(res.syncOffsetMs))) }
         : {}),

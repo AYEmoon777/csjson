@@ -704,74 +704,80 @@ public class LiveSubtitleEngine {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                if (released) return;
-                boolean onlyLiveTuningChanged =
-                        nextPref.equals(enginePreference)
-                                && nextProvider.equals(cloudProvider)
-                                && nextEndpoint.equals(cloudEndpoint)
-                                && nextLocalModel.equals(localModel)
-                                && nextSvPrecision.equals(senseVoicePrecision)
-                                && nextOpenAsrQuant.equals(openAsrQuant)
-                                && nextLang.equals(asrLanguage)
-                                && nextAsrUseItn == asrUseItn
-                                && nextThreads == asrThreads;
+                try {
+                    if (released) return;
+                    boolean onlyLiveTuningChanged =
+                            nextPref.equals(enginePreference)
+                                    && nextProvider.equals(cloudProvider)
+                                    && nextEndpoint.equals(cloudEndpoint)
+                                    && nextLocalModel.equals(localModel)
+                                    && nextSvPrecision.equals(senseVoicePrecision)
+                                    && nextOpenAsrQuant.equals(openAsrQuant)
+                                    && nextLang.equals(asrLanguage)
+                                    && nextAsrUseItn == asrUseItn
+                                    && nextThreads == asrThreads;
 
-                boolean tinyDecodeChanged = !nextTinyDecodeMode.equals(tinyAsrDecodeMode);
-                boolean syncOrVadChanged = !nextVadMode.equals(vadMode)
-                        || nextStreamChunk != streamingChunkMs
-                        || nextStreamOverlap != streamingOverlapMs
-                        || !nextSyncStrategy.equals(syncStrategy);
+                    boolean tinyDecodeChanged = !nextTinyDecodeMode.equals(tinyAsrDecodeMode);
+                    boolean syncOrVadChanged = !nextVadMode.equals(vadMode)
+                            || nextStreamChunk != streamingChunkMs
+                            || nextStreamOverlap != streamingOverlapMs
+                            || !nextSyncStrategy.equals(syncStrategy);
 
-                boolean requiresReload = !onlyLiveTuningChanged;
+                    boolean requiresReload = !onlyLiveTuningChanged;
 
-                enginePreference = nextPref;
-                cloudProvider = nextProvider;
-                cloudEndpoint = nextEndpoint;
-                localModel = nextLocalModel;
-                senseVoicePrecision = nextSvPrecision;
-                tinyAsrDecodeMode = nextTinyDecodeMode;
-                openAsrQuant = nextOpenAsrQuant;
-                asrLanguage = nextLang;
-                asrUseItn = nextAsrUseItn;
-                asrThreads = nextThreads;
-                vadMode = nextVadMode;
-                streamingChunkMs = nextStreamChunk;
-                streamingOverlapMs = nextStreamOverlap;
-                syncStrategy = nextSyncStrategy;
+                    enginePreference = nextPref;
+                    cloudProvider = nextProvider;
+                    cloudEndpoint = nextEndpoint;
+                    localModel = nextLocalModel;
+                    senseVoicePrecision = nextSvPrecision;
+                    tinyAsrDecodeMode = nextTinyDecodeMode;
+                    openAsrQuant = nextOpenAsrQuant;
+                    asrLanguage = nextLang;
+                    asrUseItn = nextAsrUseItn;
+                    asrThreads = nextThreads;
+                    vadMode = nextVadMode;
+                    streamingChunkMs = nextStreamChunk;
+                    streamingOverlapMs = nextStreamOverlap;
+                    syncStrategy = nextSyncStrategy;
 
-                tinyAsrRecognizer.setDecodeMode(nextTinyDecodeMode);
-                openAsrRecognizer.setDecodeParams(nextLang, nextThreads);
+                    tinyAsrRecognizer.setDecodeMode(nextTinyDecodeMode);
+                    openAsrRecognizer.setDecodeParams(nextLang, nextThreads);
 
-                if (syncOrVadChanged || requiresReload) {
-                    SyncProfile profile = getActiveSyncProfile();
-                    targetLeadMs = profile.baseLeadMs;
-                }
-
-                if (!requiresReload) {
-                    if (tinyDecodeChanged && enabled
-                            && LOCAL_MODEL_TINYASR.equals(localModel)
-                            && ENGINE_SHERPA_LOCAL.equals(activeEngineId)
-                            && tinyAsrRecognizer.isInitialized()) {
-                        String modeLabel = TinyAsrLocalRecognizer.getDecodeModeLabel(nextTinyDecodeMode);
-                        currentEngineLabel = "TinyASR INT4 · " + modeLabel;
-                        String arch = tinyAsrRecognizer.getActiveArch();
-                        int th = tinyAsrRecognizer.getActiveThreads();
-                        String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
-                        currentStatus = "TinyASR 离线监听中（" + modeLabel + hwTag + "）";
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                    if (syncOrVadChanged || requiresReload) {
+                        SyncProfile profile = getActiveSyncProfile();
+                        targetLeadMs = profile.baseLeadMs;
                     }
-                    return;
-                }
 
-                Arrays.fill(freeTierCooldownUntilMs, 0L);
-                if (enabled) {
-                    onDeviceFallbackUsed = false;
-                    consecutiveChineseSysResults = 0;
-                    lastJaText = "";
-                    lastZhText = "";
-                    lastTranslatedJa = "";
-                    lastStreamingCommittedText = "";
-                    startRecognitionSession();
+                    if (!requiresReload) {
+                        if (tinyDecodeChanged && enabled
+                                && LOCAL_MODEL_TINYASR.equals(localModel)
+                                && ENGINE_SHERPA_LOCAL.equals(activeEngineId)
+                                && tinyAsrRecognizer.isInitialized()) {
+                            String modeLabel = TinyAsrLocalRecognizer.getDecodeModeLabel(nextTinyDecodeMode);
+                            currentEngineLabel = "TinyASR INT4 · " + modeLabel;
+                            String arch = tinyAsrRecognizer.getActiveArch();
+                            int th = tinyAsrRecognizer.getActiveThreads();
+                            String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                            currentStatus = "TinyASR 离线监听中（" + modeLabel + hwTag + "）";
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                        return;
+                    }
+
+                    Arrays.fill(freeTierCooldownUntilMs, 0L);
+                    if (enabled) {
+                        onDeviceFallbackUsed = false;
+                        consecutiveChineseSysResults = 0;
+                        lastJaText = "";
+                        lastZhText = "";
+                        lastTranslatedJa = "";
+                        lastStreamingCommittedText = "";
+                        startRecognitionSession();
+                    }
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "setEngineConfig", t, Thread.currentThread().getName());
+                    currentStatus = "字幕配置应用异常：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
                 }
             }
         });
@@ -782,37 +788,51 @@ public class LiveSubtitleEngine {
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                if (released) return;
-                if (enabled == enable) return;
-                enabled = enable;
-                if (enable) {
-                    audioProcessor.setCaptureEnabled(!lookAheadActive);
-                    lookAheadAudioProcessor.setCaptureEnabled(lookAheadActive);
-                    onDeviceFallbackUsed = false;
-                    consecutiveChineseSysResults = 0;
-                    lastJaText = "";
-                    lastZhText = "";
-                    lastTranslatedJa = "";
-                    directCueStartWallMs = 0L;
-                    directCueEnergyCurve = null;
-                    clearCueQueue();
-                    ensureTranslateExecutor();
-                    startRecognitionSession();
-                } else {
+                try {
+                    if (released) return;
+                    if (enabled == enable) return;
+                    enabled = enable;
+                    if (enable) {
+                        audioProcessor.setCaptureEnabled(!lookAheadActive);
+                        lookAheadAudioProcessor.setCaptureEnabled(lookAheadActive);
+                        onDeviceFallbackUsed = false;
+                        consecutiveChineseSysResults = 0;
+                        lastJaText = "";
+                        lastZhText = "";
+                        lastTranslatedJa = "";
+                        directCueStartWallMs = 0L;
+                        directCueEnergyCurve = null;
+                        clearCueQueue();
+                        ensureTranslateExecutor();
+                        startRecognitionSession();
+                    } else {
+                        lookAheadActive = false;
+                        audioProcessor.setCaptureEnabled(false);
+                        lookAheadAudioProcessor.setCaptureEnabled(false);
+                        stopRecognitionSession(true);
+                        clearCueQueue();
+                        activeEngineId = ENGINE_NONE;
+                        currentStatus = "";
+                        currentEngineLabel = "";
+                        lastJaText = "";
+                        lastZhText = "";
+                        lastTranslatedJa = "";
+                        directCueStartWallMs = 0L;
+                        directCueEnergyCurve = null;
+                        dispatchUpdate("", "", true, "", "");
+                    }
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "setEnabled", t, Thread.currentThread().getName());
+                    enabled = false;
                     lookAheadActive = false;
-                    audioProcessor.setCaptureEnabled(false);
-                    lookAheadAudioProcessor.setCaptureEnabled(false);
-                    stopRecognitionSession(true);
-                    clearCueQueue();
-                    activeEngineId = ENGINE_NONE;
-                    currentStatus = "";
-                    currentEngineLabel = "";
-                    lastJaText = "";
-                    lastZhText = "";
-                    lastTranslatedJa = "";
-                    directCueStartWallMs = 0L;
-                    directCueEnergyCurve = null;
-                    dispatchUpdate("", "", true, "", "");
+                    try {
+                        audioProcessor.setCaptureEnabled(false);
+                        lookAheadAudioProcessor.setCaptureEnabled(false);
+                        stopRecognitionSession(true);
+                    } catch (Throwable ignored) {
+                    }
+                    currentStatus = "实时翻译启动异常：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
                 }
             }
         });
@@ -1101,13 +1121,31 @@ public class LiveSubtitleEngine {
         return sherpaOfficialReady || sherpaAnimeReady;
     }
 
+    private boolean isOnDeviceSpeechAvailableSafe() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false;
+        try {
+            return SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "isOnDeviceRecognitionAvailable", t, Thread.currentThread().getName());
+            return false;
+        }
+    }
+
+    private boolean isSpeechAvailableSafe() {
+        try {
+            return SpeechRecognizer.isRecognitionAvailable(appContext);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "isRecognitionAvailable", t, Thread.currentThread().getName());
+            return false;
+        }
+    }
+
     private String resolveTargetEngine() {
         boolean isApi33Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU;
         boolean localModelReady = isAnyLocalModelReady();
         boolean cloudReady = isCloudReady();
-        boolean sysOnDeviceReady = isApi33Plus && !onDeviceFallbackUsed
-                && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
-        boolean sysAnyReady = isApi33Plus && SpeechRecognizer.isRecognitionAvailable(appContext);
+        boolean sysOnDeviceReady = isApi33Plus && !onDeviceFallbackUsed && isOnDeviceSpeechAvailableSafe();
+        boolean sysAnyReady = isApi33Plus && isSpeechAvailableSafe();
 
         if (PREF_CLOUD.equals(enginePreference)) {
             return ENGINE_CLOUD;
@@ -1136,15 +1174,22 @@ public class LiveSubtitleEngine {
 
     private void startRecognitionSession() {
         if (!enabled || released) return;
-        stopRecognitionSession(false);
+        try {
+            stopRecognitionSession(false);
 
-        String target = resolveTargetEngine();
-        if (ENGINE_SYSTEM_LOCAL.equals(target)) {
-            startSystemSpeechSession();
-        } else if (ENGINE_CLOUD.equals(target)) {
-            startCloudChunkSession();
-        } else {
-            startSherpaLocalSession();
+            String target = resolveTargetEngine();
+            if (ENGINE_SYSTEM_LOCAL.equals(target)) {
+                startSystemSpeechSession();
+            } else if (ENGINE_CLOUD.equals(target)) {
+                startCloudChunkSession();
+            } else {
+                startSherpaLocalSession();
+            }
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "startRecognitionSession", t, Thread.currentThread().getName());
+            activeEngineId = ENGINE_NONE;
+            currentStatus = "字幕引擎启动失败：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
         }
     }
 
@@ -1306,140 +1351,151 @@ public class LiveSubtitleEngine {
             @Override
             public void run() {
                 try {
-                    Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
-                } catch (Throwable ignored) {
-                }
+                    try {
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                    } catch (Throwable ignored) {
+                    }
 
-                if (useTiny) {
-                    heavyLocalMode = false;
-                    if (!tinyAsrRecognizer.initIfReady(appContext, requestedDecodeMode)) {
-                        if (gen == sessionGeneration && enabled && !released) {
-                            String err = tinyAsrRecognizer.getLastInitError();
-                            currentStatus = "TinyASR 模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
-                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
-                        }
-                        return;
-                    }
-                    if (gen == sessionGeneration && enabled && !released) {
-                        String arch = tinyAsrRecognizer.getActiveArch();
-                        int th = tinyAsrRecognizer.getActiveThreads();
-                        String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
-                        currentStatus = "TinyASR 离线监听中（" + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode) + hwTag + "）";
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                    }
-                } else if (useOpenAsr) {
-                    boolean isFp16 = OpenAsrLocalRecognizer.QUANT_FP16.equals(requestedOpenAsrQuant)
-                            && OpenAsrLocalRecognizer.isModelDownloaded(appContext, OpenAsrLocalRecognizer.QUANT_FP16);
-                    heavyLocalMode = isFp16;
-                    if (!openAsrRecognizer.initIfReady(appContext, requestedOpenAsrQuant, reqLang, reqThreads)) {
-                        if (gen == sessionGeneration && enabled && !released) {
-                            String err = openAsrRecognizer.getLastInitError();
-                            currentStatus = "OpenASR 加载失败：" + (err.isEmpty() ? "未知错误" : err);
-                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
-                        }
-                        return;
-                    }
-                    String qAct = openAsrRecognizer.getInitializedQuant();
-                    heavyLocalMode = OpenAsrLocalRecognizer.QUANT_FP16.equals(qAct);
-                    String qLabel = OpenAsrLocalRecognizer.getQuantLabel(qAct);
-                    currentEngineLabel = "OpenASR " + qLabel;
-                    if (gen == sessionGeneration && enabled && !released) {
-                        String arch = openAsrRecognizer.getActiveArch();
-                        int th = openAsrRecognizer.getActiveThreads();
-                        String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
-                        currentStatus = "OpenASR 离线监听中（" + qLabel + hwTag + "）";
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                    }
-                } else {
-                    boolean requestedFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
-                            && SherpaLocalRecognizer.isModelDownloaded(appContext, SherpaLocalRecognizer.PRECISION_FP32, sherpaVariant);
-                    heavyLocalMode = requestedFp32;
-                    if (!sherpaRecognizer.initIfReady(appContext, requestedPrecision, sherpaVariant, reqLang, reqItn, reqThreads, "auto")) {
-                        if (gen == sessionGeneration && enabled && !released) {
-                            String err = sherpaRecognizer.getLastInitError();
-                            currentStatus = "本地离线模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
-                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
-                        }
-                        return;
-                    }
-                    String activePrec = sherpaRecognizer.getInitializedPrecision();
-                    String activeVar = sherpaRecognizer.getInitializedVariant();
-                    final boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(activePrec);
-                    heavyLocalMode = isFp32 && !wantsStreaming;
-                    String provTag = sherpaRecognizer.getActiveProvider().toUpperCase(Locale.US)
-                            + "×" + sherpaRecognizer.getActiveThreads();
-                    boolean lowRamWarn = isFp32 && SherpaLocalRecognizer.isLowRamForFp32(appContext);
-                    String precTag = isFp32 ? "FP32" : "INT8";
-                    if (wantsStreaming) {
-                        currentEngineLabel = "流式 SenseVoice " + precTag;
-                    } else if (SherpaLocalRecognizer.VARIANT_ANIME_JA.equals(activeVar)) {
-                        currentEngineLabel = "Anime-JA " + precTag;
-                    } else {
-                        currentEngineLabel = "本地 SenseVoice " + precTag;
-                    }
-                    if (gen == sessionGeneration && enabled && !released) {
-                        if (fellBackFromTiny) {
-                            currentStatus = "TinyASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
-                        } else if (fellBackFromOpenAsr) {
-                            currentStatus = "OpenASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
-                        } else if (fellBackFromAnime) {
-                            currentStatus = "Anime-JA 未下载，已启用原版 " + precTag + " + 抗BGM (" + provTag + ")";
-                        } else if (lowRamWarn) {
-                            currentStatus = "FP32 已启动 (" + provTag + ")，当前可用内存偏紧，若卡顿建议切 INT8";
-                        } else if (wantsStreaming) {
-                            currentStatus = "流式低延迟监听中（" + streamingChunkMs + "ms 窗口 · " + provTag + "）";
-                        } else {
-                            currentStatus = (SherpaLocalRecognizer.VARIANT_ANIME_JA.equals(activeVar) ? "Anime-JA " : "本地离线")
-                                    + "监听中（" + precTag + " · " + provTag + "）";
-                        }
-                        dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                    }
-                }
-
-                while (enabled && !released && gen == sessionGeneration) {
-                    SpeechChunk chunk = takeNextSpeechChunk(gen);
-                    if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
-                    long livePos = latestMainPlayPosMs;
-                    if (lookAheadActive && livePos >= 0L && chunk.endMediaMs >= 0L && chunk.endMediaMs < livePos - 450L) {
-                        continue;
-                    }
-                    int activeChunkGen = chunkGen.get();
-                    long reqStartMs = System.currentTimeMillis();
-                    String ja;
-                    float liveRtf;
                     if (useTiny) {
-                        ja = tinyAsrRecognizer.transcribe16kPcm16(chunk.pcm);
-                        liveRtf = tinyAsrRecognizer.getAvgRtf();
-                        heavyLocalMode = liveRtf > 0.58f;
-                    } else if (useOpenAsr) {
-                        ja = openAsrRecognizer.transcribe16kPcm16(chunk.pcm, reqItn);
-                        liveRtf = openAsrRecognizer.getAvgRtf();
-                        heavyLocalMode = OpenAsrLocalRecognizer.QUANT_FP16.equals(openAsrRecognizer.getInitializedQuant()) || liveRtf > 0.58f;
-                    } else {
-                        ja = sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
-                        liveRtf = sherpaRecognizer.getAvgRtf();
-                        boolean isFp32Now = SherpaLocalRecognizer.PRECISION_FP32.equals(sherpaRecognizer.getInitializedPrecision());
-                        heavyLocalMode = !wantsStreaming && (isFp32Now || liveRtf > 0.55f);
-                    }
-                    int asrElapsedMs = (int) Math.max(20L, Math.min(10000L, System.currentTimeMillis() - reqStartMs));
-                    measuredAsrMs = measuredAsrMs > 0
-                            ? Math.round(measuredAsrMs * 0.65f + asrElapsedMs * 0.35f)
-                            : asrElapsedMs;
-                    measuredRtf = liveRtf;
-
-                    if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
-                        continue;
-                    }
-                    if (ja != null && !ja.isEmpty()) {
-                        if (wantsStreaming && !useTiny && !useOpenAsr) {
-                            String stitched = stitchStreamingOverlap(lastStreamingCommittedText, ja);
-                            if (stitched.isEmpty()) {
-                                continue;
+                        heavyLocalMode = false;
+                        if (!tinyAsrRecognizer.initIfReady(appContext, requestedDecodeMode)) {
+                            if (gen == sessionGeneration && enabled && !released) {
+                                String err = tinyAsrRecognizer.getLastInitError();
+                                currentStatus = "TinyASR 模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                                dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
                             }
-                            lastStreamingCommittedText = ja;
-                            ja = stitched;
+                            return;
                         }
-                        processRecognizedChunk(chunk, ja, "", reqStartMs, currentEngineLabel);
+                        if (gen == sessionGeneration && enabled && !released) {
+                            String arch = tinyAsrRecognizer.getActiveArch();
+                            int th = tinyAsrRecognizer.getActiveThreads();
+                            String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                            currentStatus = "TinyASR 离线监听中（" + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode) + hwTag + "）";
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                    } else if (useOpenAsr) {
+                        boolean isFp16 = OpenAsrLocalRecognizer.QUANT_FP16.equals(requestedOpenAsrQuant)
+                                && OpenAsrLocalRecognizer.isModelDownloaded(appContext, OpenAsrLocalRecognizer.QUANT_FP16);
+                        heavyLocalMode = isFp16;
+                        if (!openAsrRecognizer.initIfReady(appContext, requestedOpenAsrQuant, reqLang, reqThreads)) {
+                            if (gen == sessionGeneration && enabled && !released) {
+                                String err = openAsrRecognizer.getLastInitError();
+                                currentStatus = "OpenASR 加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                                dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                            }
+                            return;
+                        }
+                        String qAct = openAsrRecognizer.getInitializedQuant();
+                        heavyLocalMode = OpenAsrLocalRecognizer.QUANT_FP16.equals(qAct);
+                        String qLabel = OpenAsrLocalRecognizer.getQuantLabel(qAct);
+                        currentEngineLabel = "OpenASR " + qLabel;
+                        if (gen == sessionGeneration && enabled && !released) {
+                            String arch = openAsrRecognizer.getActiveArch();
+                            int th = openAsrRecognizer.getActiveThreads();
+                            String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                            currentStatus = "OpenASR 离线监听中（" + qLabel + hwTag + "）";
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                    } else {
+                        boolean requestedFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
+                                && SherpaLocalRecognizer.isModelDownloaded(appContext, SherpaLocalRecognizer.PRECISION_FP32, sherpaVariant);
+                        heavyLocalMode = requestedFp32;
+                        if (!sherpaRecognizer.initIfReady(appContext, requestedPrecision, sherpaVariant, reqLang, reqItn, reqThreads, "auto")) {
+                            if (gen == sessionGeneration && enabled && !released) {
+                                String err = sherpaRecognizer.getLastInitError();
+                                currentStatus = "本地离线模型加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                                dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                            }
+                            return;
+                        }
+                        String activePrec = sherpaRecognizer.getInitializedPrecision();
+                        String activeVar = sherpaRecognizer.getInitializedVariant();
+                        final boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(activePrec);
+                        heavyLocalMode = isFp32 && !wantsStreaming;
+                        String provTag = sherpaRecognizer.getActiveProvider().toUpperCase(Locale.US)
+                                + "×" + sherpaRecognizer.getActiveThreads();
+                        boolean lowRamWarn = isFp32 && SherpaLocalRecognizer.isLowRamForFp32(appContext);
+                        String precTag = isFp32 ? "FP32" : "INT8";
+                        if (wantsStreaming) {
+                            currentEngineLabel = "流式 SenseVoice " + precTag;
+                        } else if (SherpaLocalRecognizer.VARIANT_ANIME_JA.equals(activeVar)) {
+                            currentEngineLabel = "Anime-JA " + precTag;
+                        } else {
+                            currentEngineLabel = "本地 SenseVoice " + precTag;
+                        }
+                        if (gen == sessionGeneration && enabled && !released) {
+                            if (fellBackFromTiny) {
+                                currentStatus = "TinyASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
+                            } else if (fellBackFromOpenAsr) {
+                                currentStatus = "OpenASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
+                            } else if (fellBackFromAnime) {
+                                currentStatus = "Anime-JA 未下载，已启用原版 " + precTag + " + 抗BGM (" + provTag + ")";
+                            } else if (lowRamWarn) {
+                                currentStatus = "FP32 已启动 (" + provTag + ")，当前可用内存偏紧，若卡顿建议切 INT8";
+                            } else if (wantsStreaming) {
+                                currentStatus = "流式低延迟监听中（" + streamingChunkMs + "ms 窗口 · " + provTag + "）";
+                            } else {
+                                currentStatus = (SherpaLocalRecognizer.VARIANT_ANIME_JA.equals(activeVar) ? "Anime-JA " : "本地离线")
+                                        + "监听中（" + precTag + " · " + provTag + "）";
+                            }
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                    }
+
+                    while (enabled && !released && gen == sessionGeneration) {
+                        SpeechChunk chunk = takeNextSpeechChunk(gen);
+                        if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
+                        long livePos = latestMainPlayPosMs;
+                        if (lookAheadActive && livePos >= 0L && chunk.endMediaMs >= 0L && chunk.endMediaMs < livePos - 450L) {
+                            continue;
+                        }
+                        int activeChunkGen = chunkGen.get();
+                        long reqStartMs = System.currentTimeMillis();
+                        String ja;
+                        float liveRtf;
+                        if (useTiny) {
+                            ja = tinyAsrRecognizer.transcribe16kPcm16(chunk.pcm);
+                            liveRtf = tinyAsrRecognizer.getAvgRtf();
+                            heavyLocalMode = liveRtf > 0.58f;
+                        } else if (useOpenAsr) {
+                            ja = openAsrRecognizer.transcribe16kPcm16(chunk.pcm, reqItn);
+                            liveRtf = openAsrRecognizer.getAvgRtf();
+                            heavyLocalMode = OpenAsrLocalRecognizer.QUANT_FP16.equals(openAsrRecognizer.getInitializedQuant()) || liveRtf > 0.58f;
+                        } else {
+                            ja = sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
+                            liveRtf = sherpaRecognizer.getAvgRtf();
+                            boolean isFp32Now = SherpaLocalRecognizer.PRECISION_FP32.equals(sherpaRecognizer.getInitializedPrecision());
+                            heavyLocalMode = !wantsStreaming && (isFp32Now || liveRtf > 0.55f);
+                        }
+                        int asrElapsedMs = (int) Math.max(20L, Math.min(10000L, System.currentTimeMillis() - reqStartMs));
+                        measuredAsrMs = measuredAsrMs > 0
+                                ? Math.round(measuredAsrMs * 0.65f + asrElapsedMs * 0.35f)
+                                : asrElapsedMs;
+                        measuredRtf = liveRtf;
+
+                        if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
+                            continue;
+                        }
+                        if (ja != null && !ja.isEmpty()) {
+                            if (wantsStreaming && !useTiny && !useOpenAsr) {
+                                String stitched = stitchStreamingOverlap(lastStreamingCommittedText, ja);
+                                if (stitched.isEmpty()) {
+                                    continue;
+                                }
+                                lastStreamingCommittedText = ja;
+                                ja = stitched;
+                            }
+                            processRecognizedChunk(chunk, ja, "", reqStartMs, currentEngineLabel);
+                        }
+                    }
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "localAsrWorker", t, Thread.currentThread().getName());
+                    if (gen == sessionGeneration && enabled && !released) {
+                        boolean isOom = t instanceof OutOfMemoryError;
+                        currentStatus = isOom
+                                ? "内存不足无法加载当前离线模型，建议切换 TinyASR / INT8 或云端"
+                                : ("本地离线识别异常：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                        dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
                     }
                 }
             }
@@ -1485,36 +1541,44 @@ public class LiveSubtitleEngine {
             Thread worker = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    while (enabled && !released && gen == sessionGeneration) {
-                        SpeechChunk chunk = takeNextSpeechChunk(gen);
-                        if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
-                        int activeChunkGen = chunkGen.get();
-                        long reqStartMs = System.currentTimeMillis();
-                        CloudResult res = useFreeCloud
-                                ? transcribeViaFreeCloudCascade(chunk.pcm)
-                                : postCloudTranscribe(endpoint, chunk.pcm, lastJaText);
-                        if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
-                            continue;
+                    try {
+                        while (enabled && !released && gen == sessionGeneration) {
+                            SpeechChunk chunk = takeNextSpeechChunk(gen);
+                            if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
+                            int activeChunkGen = chunkGen.get();
+                            long reqStartMs = System.currentTimeMillis();
+                            CloudResult res = useFreeCloud
+                                    ? transcribeViaFreeCloudCascade(chunk.pcm)
+                                    : postCloudTranscribe(endpoint, chunk.pcm, lastJaText);
+                            if (gen != sessionGeneration || !enabled || released || activeChunkGen != chunkGen.get()) {
+                                continue;
+                            }
+                            if (res == null) {
+                                currentStatus = useFreeCloud
+                                        ? "免费云端通道暂忙，正在自动重试（也可点「本地」下载离线模型）"
+                                        : "自建云端字幕接口暂不可达，请检查后端地址或一键切回免费云端";
+                                dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                                sleepQuietly(useFreeCloud ? 2200L : 1600L);
+                                continue;
+                            }
+                            if (res.error != null && !res.error.isEmpty()) {
+                                currentStatus = res.error;
+                                dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                                sleepQuietly(2400L);
+                                continue;
+                            }
+                            if (res.tierLabel != null && !res.tierLabel.isEmpty()) {
+                                currentEngineLabel = res.tierLabel;
+                            }
+                            if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
+                                processRecognizedChunk(chunk, res.ja, res.zh, reqStartMs, currentEngineLabel);
+                            }
                         }
-                        if (res == null) {
-                            currentStatus = useFreeCloud
-                                    ? "免费云端通道暂忙，正在自动重试（也可点「本地」下载离线模型）"
-                                    : "自建云端字幕接口暂不可达，请检查后端地址或一键切回免费云端";
-                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                            sleepQuietly(useFreeCloud ? 2200L : 1600L);
-                            continue;
-                        }
-                        if (res.error != null && !res.error.isEmpty()) {
-                            currentStatus = res.error;
-                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
-                            sleepQuietly(2400L);
-                            continue;
-                        }
-                        if (res.tierLabel != null && !res.tierLabel.isEmpty()) {
-                            currentEngineLabel = res.tierLabel;
-                        }
-                        if (!res.ja.isEmpty() || !res.zh.isEmpty()) {
-                            processRecognizedChunk(chunk, res.ja, res.zh, reqStartMs, currentEngineLabel);
+                    } catch (Throwable t) {
+                        CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "cloudWorker", t, Thread.currentThread().getName());
+                        if (gen == sessionGeneration && enabled && !released) {
+                            currentStatus = "云端字幕识别异常：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                            dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
                         }
                     }
                 }
@@ -1700,6 +1764,7 @@ public class LiveSubtitleEngine {
         Thread collector = new Thread(new Runnable() {
             @Override
             public void run() {
+                try {
                 ByteArrayOutputStream preRoll = new ByteArrayOutputStream(PRE_ROLL_BYTES + 4096);
                 ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(HEAVY_MAX_SPEECH_BYTES + 8192);
                 ArrayList<Double> speechRmsList = new ArrayList<>(192);
@@ -1907,6 +1972,9 @@ public class LiveSubtitleEngine {
                         speechStartMediaMs = -1L;
                         speechEndMediaMs = -1L;
                     }
+                }
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "vadCollector", t, Thread.currentThread().getName());
                 }
             }
         }, "sf-subtitle-vad-collector");
@@ -2199,9 +2267,8 @@ public class LiveSubtitleEngine {
             return;
         }
 
-        boolean useOnDevice = !onDeviceFallbackUsed
-                && SpeechRecognizer.isOnDeviceRecognitionAvailable(appContext);
-        boolean canSystemOnline = SpeechRecognizer.isRecognitionAvailable(appContext);
+        boolean useOnDevice = !onDeviceFallbackUsed && isOnDeviceSpeechAvailableSafe();
+        boolean canSystemOnline = isSpeechAvailableSafe();
 
         if (!useOnDevice && !canSystemOnline) {
             if (SherpaLocalRecognizer.isModelDownloaded(appContext)) {
@@ -2276,7 +2343,7 @@ public class LiveSubtitleEngine {
                                 scheduleSessionRestart(220L);
                                 return;
                             }
-                            if (SpeechRecognizer.isRecognitionAvailable(appContext)) {
+                            if (isSpeechAvailableSafe()) {
                                 currentStatus = "未检测到系统日语离线包，已自动切换系统低耗识别...";
                                 dispatchUpdate(lastJaText, lastZhText, false, currentStatus, "系统低耗日语引擎");
                                 scheduleSessionRestart(300L);
@@ -2342,9 +2409,12 @@ public class LiveSubtitleEngine {
             intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, TARGET_SAMPLE_RATE);
             intent.putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE);
 
-            startPipeWriterThread(pipeWriteFd, gen);
+            ParcelFileDescriptor writeFdHandOff = pipeWriteFd;
+            pipeWriteFd = null;
+            startPipeWriterThread(writeFdHandOff, gen);
             speechRecognizer.startListening(intent);
         } catch (Throwable t) {
+            CrashLogManager.recordThrowable(appContext, "subtitle_engine", "error", "startSystemSpeechSession", t, Thread.currentThread().getName());
             String msg = t.getMessage() != null ? t.getMessage() : "启动失败";
             currentStatus = "实时字幕启动异常：" + msg;
             dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
@@ -2353,12 +2423,14 @@ public class LiveSubtitleEngine {
     }
 
     private void startPipeWriterThread(final ParcelFileDescriptor writeFd, final long gen) {
+        if (writeFd == null) return;
         final byte[] silentFrame = new byte[640]; // 20ms of 16kHz 16-bit mono silence
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
-                OutputStream os = new ParcelFileDescriptor.AutoCloseOutputStream(writeFd);
+                OutputStream os = null;
                 try {
+                    os = new ParcelFileDescriptor.AutoCloseOutputStream(writeFd);
                     while (enabled && !released && gen == sessionGeneration) {
                         PcmFrame frame = pcmQueue.poll(60, TimeUnit.MILLISECONDS);
                         if (frame != null && frame.pcm != null && frame.pcm.length > 0) {
@@ -2371,10 +2443,19 @@ public class LiveSubtitleEngine {
                     Thread.currentThread().interrupt();
                 } catch (IOException ignored) {
                     // Pipe closed when session recycles
+                } catch (Throwable err) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "pipeWriter", err, Thread.currentThread().getName());
                 } finally {
-                    try {
-                        os.close();
-                    } catch (Exception ignored) {
+                    if (os != null) {
+                        try {
+                            os.close();
+                        } catch (Throwable ignored) {
+                        }
+                    } else {
+                        try {
+                            writeFd.close();
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             }
@@ -2562,15 +2643,19 @@ public class LiveSubtitleEngine {
         exec.submit(new Runnable() {
             @Override
             public void run() {
-                if (!enabled || released || seq != translateSeq.get()) return;
-                String zh = translateJaToZh(jaText);
-                if (!enabled || released) return;
-                if (zh != null && !zh.isEmpty()) {
-                    translationCache.put(jaText, zh);
-                    if (seq == translateSeq.get() || jaText.equals(lastJaText)) {
-                        lastZhText = zh;
-                        dispatchUpdate(lastJaText.isEmpty() ? jaText : lastJaText, zh, isFinal, "", currentEngineLabel);
+                try {
+                    if (!enabled || released || seq != translateSeq.get()) return;
+                    String zh = translateJaToZh(jaText);
+                    if (!enabled || released) return;
+                    if (zh != null && !zh.isEmpty()) {
+                        translationCache.put(jaText, zh);
+                        if (seq == translateSeq.get() || jaText.equals(lastJaText)) {
+                            lastZhText = zh;
+                            dispatchUpdate(lastJaText.isEmpty() ? jaText : lastJaText, zh, isFinal, "", currentEngineLabel);
+                        }
                     }
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "translateAsync", t, Thread.currentThread().getName());
                 }
             }
         });
@@ -2583,15 +2668,24 @@ public class LiveSubtitleEngine {
             final String statusText,
             final String engineLabel
     ) {
-        if (listener == null) return;
+        final Listener l = listener;
+        if (l == null) return;
         final String engId = activeEngineId != null ? activeEngineId : ENGINE_NONE;
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            listener.onSubtitleUpdate(jaText, zhText, isFinal, statusText, engineLabel, engId);
+            try {
+                l.onSubtitleUpdate(jaText, zhText, isFinal, statusText, engineLabel, engId);
+            } catch (Throwable t) {
+                CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "dispatchUpdate", t, Thread.currentThread().getName());
+            }
         } else {
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    listener.onSubtitleUpdate(jaText, zhText, isFinal, statusText, engineLabel, engId);
+                    try {
+                        l.onSubtitleUpdate(jaText, zhText, isFinal, statusText, engineLabel, engId);
+                    } catch (Throwable t) {
+                        CrashLogManager.recordThrowable(appContext, "subtitle_engine", "warn", "dispatchUpdatePost", t, Thread.currentThread().getName());
+                    }
                 }
             });
         }
@@ -2816,7 +2910,8 @@ public class LiveSubtitleEngine {
                         out.put("engine", "本地 TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(tinyMode));
                         return out;
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(context, "subtitle_engine", "warn", "staticTinyAsr", t, Thread.currentThread().getName());
                     // Fall through to SenseVoice or cloud if TinyASR fails
                 }
             }
@@ -2840,7 +2935,8 @@ public class LiveSubtitleEngine {
                         out.put("engine", "OpenASR " + OpenAsrLocalRecognizer.getQuantLabel(oasr.getInitializedQuant()));
                         return out;
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(context, "subtitle_engine", "warn", "staticOpenAsr", t, Thread.currentThread().getName());
                     // Fall through to Sherpa or cloud if OpenASR fails
                 }
             }
@@ -2874,7 +2970,8 @@ public class LiveSubtitleEngine {
                         out.put("engine", label);
                         return out;
                     }
-                } catch (Exception ignored) {
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(context, "subtitle_engine", "warn", "staticSherpa", t, Thread.currentThread().getName());
                     // Fall through to cloud if local model fails to initialize
                 }
             }
@@ -2935,9 +3032,10 @@ public class LiveSubtitleEngine {
             } else {
                 out.put("error", "免费云端识别暂时繁忙，正在自动重试");
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            CrashLogManager.recordThrowable(context, "subtitle_engine", "error", "transcribeSinglePcm16Static", e, Thread.currentThread().getName());
             try {
-                out.put("error", "云端识别异常：" + (e.getMessage() != null ? e.getMessage() : "网络超时"));
+                out.put("error", "识别异常：" + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             } catch (Exception ignored) {
             }
         }
@@ -3341,7 +3439,11 @@ public class LiveSubtitleEngine {
             if (remaining <= 0) return;
 
             if (captureEnabled && enabled && !released) {
-                tapDownsample16kMono(inputBuffer.duplicate());
+                try {
+                    tapDownsample16kMono(inputBuffer.duplicate());
+                } catch (Throwable ignored) {
+                    // Never disrupt ExoPlayer's audio render thread
+                }
             }
 
             ByteBuffer out = replaceOutputBuffer(remaining);

@@ -1582,78 +1582,82 @@ export function startWebVideoSubtitleTap(
     const frameDurMs = (4096 * 1000) / inputRate;
 
     processor.onaudioprocess = (ev) => {
-      if (stopped || tapVideo.paused || tapVideo.ended) return;
-      const input = ev.inputBuffer.getChannelData(0);
-      const rms = computeFloatRms(input);
-      if (rms > 0.0001) {
-        nonZeroSeen = true;
-        playingSilentFrames = 0;
-      } else if (!tapVideo.muted && tapVideo.volume > 0 && !nonZeroSeen) {
-        playingSilentFrames++;
-        // If hidden shadowVideo produces silent frames (CORS / autoplay / decoder limit), auto-fallback to main video!
-        if (tapVideo === shadowVideo && playingSilentFrames === 24 && !fellBackFromShadow) {
-          fellBackFromShadow = true;
-          teardownShadowVideo();
-          attachMainVideoTap(AudioCtxCtor);
-          return;
+      try {
+        if (stopped || tapVideo.paused || tapVideo.ended) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const rms = computeFloatRms(input);
+        if (rms > 0.0001) {
+          nonZeroSeen = true;
+          playingSilentFrames = 0;
+        } else if (!tapVideo.muted && tapVideo.volume > 0 && !nonZeroSeen) {
+          playingSilentFrames++;
+          // If hidden shadowVideo produces silent frames (CORS / autoplay / decoder limit), auto-fallback to main video!
+          if (tapVideo === shadowVideo && playingSilentFrames === 24 && !fellBackFromShadow) {
+            fellBackFromShadow = true;
+            teardownShadowVideo();
+            attachMainVideoTap(AudioCtxCtor);
+            return;
+          }
+          if (tapVideo !== shadowVideo && playingSilentFrames === 42) {
+            callbacks.onStatus(
+              isNativeApp
+                ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
+                : '该跨域视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
+            );
+          }
         }
-        if (tapVideo !== shadowVideo && playingSilentFrames === 42) {
-          callbacks.onStatus(
-            isNativeApp
-              ? '当前直连视频受限，点右上角置顶悬浮即可原生识别'
-              : '该跨域视频轨受浏览器安全限制，建议切换 HLS 线路或使用客户端'
-          );
-        }
-      }
 
-      const now = Date.now();
-      const mediaNowMs = Math.max(0, Math.round(tapVideo.currentTime * 1000));
-      if (rms >= VAD_THRESHOLD) {
-        if (speechSamples === 0) {
-          speechStartedAtWall = now;
-          softDipStartWall = 0;
-          speechStartMediaMs = Math.max(0, Math.round(mediaNowMs - frameDurMs));
-        }
-        lastVoiceAtWall = now;
-        speechEndMediaMs = mediaNowMs;
-        speechRmsFrames.push(rms);
-        const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
-        speechChunks.push(pcm16);
-        speechSamples += pcm16.length;
-        if (rms < SOFT_DIP_THRESHOLD) {
-          if (softDipStartWall === 0) softDipStartWall = now;
-        } else {
-          softDipStartWall = 0;
-        }
-      } else if (speechSamples > 0) {
-        const curLimits = getActiveLimits();
-        if (softDipStartWall === 0) softDipStartWall = now;
-        if (now - lastVoiceAtWall < curLimits.pauseFlushMs) {
+        const now = Date.now();
+        const mediaNowMs = Math.max(0, Math.round(tapVideo.currentTime * 1000));
+        if (rms >= VAD_THRESHOLD) {
+          if (speechSamples === 0) {
+            speechStartedAtWall = now;
+            softDipStartWall = 0;
+            speechStartMediaMs = Math.max(0, Math.round(mediaNowMs - frameDurMs));
+          }
+          lastVoiceAtWall = now;
+          speechEndMediaMs = mediaNowMs;
           speechRmsFrames.push(rms);
           const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
           speechChunks.push(pcm16);
           speechSamples += pcm16.length;
+          if (rms < SOFT_DIP_THRESHOLD) {
+            if (softDipStartWall === 0) softDipStartWall = now;
+          } else {
+            softDipStartWall = 0;
+          }
+        } else if (speechSamples > 0) {
+          const curLimits = getActiveLimits();
+          if (softDipStartWall === 0) softDipStartWall = now;
+          if (now - lastVoiceAtWall < curLimits.pauseFlushMs) {
+            speechRmsFrames.push(rms);
+            const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
+            speechChunks.push(pcm16);
+            speechSamples += pcm16.length;
+          }
         }
-      }
 
-      const limits = getActiveLimits();
-      const enoughSpeechAndPaused =
-        speechSamples >= limits.minSpeechSamples && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= limits.pauseFlushMs;
-      const softBreathSplit =
-        speechSamples >= limits.softSplitSamples && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
-      const reachedMaxChunk =
-        speechSamples >= limits.maxSpeechSamples ||
-        (speechStartedAtWall > 0 && speechSamples >= limits.minSpeechSamples && now - speechStartedAtWall >= limits.maxWallMs);
+        const limits = getActiveLimits();
+        const enoughSpeechAndPaused =
+          speechSamples >= limits.minSpeechSamples && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= limits.pauseFlushMs;
+        const softBreathSplit =
+          speechSamples >= limits.softSplitSamples && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
+        const reachedMaxChunk =
+          speechSamples >= limits.maxSpeechSamples ||
+          (speechStartedAtWall > 0 && speechSamples >= limits.minSpeechSamples && now - speechStartedAtWall >= limits.maxWallMs);
 
-      if ((enoughSpeechAndPaused || softBreathSplit || reachedMaxChunk) && inFlightCount < MAX_CONCURRENT_REQUESTS) {
-        if (!isLikelySpeechRmsFrames(speechRmsFrames, VAD_THRESHOLD)) {
-          clearBuffers();
-          return;
+        if ((enoughSpeechAndPaused || softBreathSplit || reachedMaxChunk) && inFlightCount < MAX_CONCURRENT_REQUESTS) {
+          if (!isLikelySpeechRmsFrames(speechRmsFrames, VAD_THRESHOLD)) {
+            clearBuffers();
+            return;
+          }
+          const sMs = speechStartMediaMs;
+          const eMs = Math.max(sMs + 650, speechEndMediaMs);
+          const rmsCopy = speechRmsFrames.slice();
+          void flushToServer(tapVideo, sMs, eMs, rmsCopy);
         }
-        const sMs = speechStartMediaMs;
-        const eMs = Math.max(sMs + 650, speechEndMediaMs);
-        const rmsCopy = speechRmsFrames.slice();
-        void flushToServer(tapVideo, sMs, eMs, rmsCopy);
+      } catch {
+        // Keep audio graph alive on transient WebView audio buffer faults
       }
     };
 
@@ -1914,7 +1918,12 @@ export function startWebVideoSubtitleTap(
       emitSyncState();
     } else {
       const isVod = Number.isFinite(video.duration) && video.duration > 15;
-      if (wantSync && isVod && (typeof opts.attachShadowMedia === 'function' || opts.proxyMediaUrl)) {
+      const deviceMemoryGb =
+        typeof navigator !== 'undefined' && typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === 'number'
+          ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory!
+          : 0;
+      const lowMemDevice = deviceMemoryGb > 0 && deviceMemoryGb <= 3;
+      if (wantSync && isVod && !lowMemDevice && (typeof opts.attachShadowMedia === 'function' || opts.proxyMediaUrl)) {
         try {
           const sv = document.createElement('video');
           sv.playsInline = true;
