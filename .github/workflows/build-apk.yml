@@ -240,7 +240,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/openasr-jni
-          key: openasr-jni-v1-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
+          key: openasr-jni-v2-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
 
       - name: Build OpenASR native JNI library (arm64-v8a)
         continue-on-error: true
@@ -303,7 +303,7 @@ jobs:
             CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++" \
             AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
             RANLIB_aarch64_linux_android="$TOOLCHAIN/llvm-ranlib" \
-            RUSTFLAGS="-L native=$NDK_SYSROOT_LIB" \
+            RUSTFLAGS="-L native=$NDK_SYSROOT_LIB -C link-arg=-L$NDK_SYSROOT_LIB" \
             cargo build --release -p openasr-ffi --target aarch64-linux-android
           )
 
@@ -319,6 +319,9 @@ jobs:
             -lc++_shared -llog -lm -ldl -lc \
             -o "$ARM64_SO"
           "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+          if [ -f "$NDK_SYSROOT_LIB/libc++_shared.so" ]; then
+            cp -f "$NDK_SYSROOT_LIB/libc++_shared.so" ".cache/openasr-jni/arm64-v8a/libc++_shared.so"
+          fi
 
           for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
             if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_${sym}"; then
@@ -358,6 +361,9 @@ jobs:
           if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" ]; then
             mkdir -p android/app/src/main/jniLibs/arm64-v8a
             cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_jni.so"
+            if [ -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" ]; then
+              cp -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" "android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so"
+            fi
             echo "Bundled arm64-v8a libopenasr_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
           fi
           if [ -d "android-assets/res" ]; then
@@ -492,6 +498,13 @@ jobs:
                   "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\", \"armeabi-v7a\"\n        }"
                 );
                 console.log("Injected ARM-only NDK abiFilters into android/app/build.gradle");
+              }
+              if (!gradle.includes("libc++_shared.so")) {
+                gradle = gradle.replace(
+                  /android\s*\{/,
+                  "android {\n    packagingOptions {\n        pickFirst \"**/libc++_shared.so\"\n    }"
+                );
+                console.log("Injected libc++_shared.so pickFirst packaging option into android/app/build.gradle");
               }
               if (!gradle.includes("media3-exoplayer")) {
                 const media3Deps = [

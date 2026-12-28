@@ -263,6 +263,7 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   // Balanced braces across all modified Java & C source files
   const filesToCheck = [
     'android-assets/native/openasr-jni/openasr_jni.c',
+    'android-assets/java/com/streamforge/cloudstream/ModelDownloadHelper.java',
     'android-assets/java/com/streamforge/cloudstream/OpenAsrLocalRecognizer.java',
     'android-assets/java/com/streamforge/cloudstream/SherpaLocalRecognizer.java',
     'android-assets/java/com/streamforge/cloudstream/LiveSubtitleEngine.java',
@@ -329,6 +330,7 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('libopenasr_jni.so'));
   assert.ok(buildApkYml.includes('openasr-jni'));
   assert.ok(buildApkYml.includes('CMAKE_TOOLCHAIN_FILE_aarch64_linux_android'));
+  assert.ok(buildApkYml.includes('libc++_shared.so'));
 
   const exportModelsYml = fs.readFileSync(
     path.join(root, '.github/workflows/export-sensevoice-models.yml'),
@@ -336,4 +338,5 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   );
   assert.ok(exportModelsYml.includes('masterofaudio2077/sensevoice-small-anime-ja'));
   assert.ok(exportModelsYml.includes('models-sensevoice-anime-ja'));
+  assert.ok(exportModelsYml.includes('FunAudioLLM/SenseVoice'));
 });

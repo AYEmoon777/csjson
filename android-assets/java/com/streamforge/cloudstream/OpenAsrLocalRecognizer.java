@@ -300,17 +300,39 @@ public final class OpenAsrLocalRecognizer {
                     }
                     String fname = fileNameForQuant(quant);
                     String[] urls = new String[]{
-                            MIRROR_HF_CN + fname,
-                            MIRROR_HF_ORG + fname
+                            MIRROR_HF_ORG + fname,
+                            MIRROR_HF_CN + fname
                     };
                     File destFile = getModelFile(appCtx, quant);
-                    downloadWithMirrors(
+                    ModelDownloadHelper.downloadWithMirrors(
                             urls,
                             destFile,
                             minBytesForQuant(quant),
                             estBytesForQuant(quant),
-                            "OpenASR " + label,
-                            appCtx
+                            0,
+                            99,
+                            sCancelRequested,
+                            new ModelDownloadHelper.ProgressCallback() {
+                                @Override
+                                public void onProgress(int percent, long downloadedBytes, long totalBytes, double bytesPerSec, String mirrorTag, int connections) {
+                                    sDownloadProgress = Math.max(0, Math.min(99, percent));
+                                    double doneMb = downloadedBytes / (1024.0 * 1024.0);
+                                    double totMb = totalBytes / (1024.0 * 1024.0);
+                                    String spd = ModelDownloadHelper.formatSpeed(bytesPerSec);
+                                    String extra = (spd.isEmpty() ? "" : (" · " + spd))
+                                            + (connections > 1 ? (" · " + connections + "线程") : "")
+                                            + (mirrorTag != null && !mirrorTag.isEmpty() ? (" · " + mirrorTag) : "");
+                                    notifyDownloadListeners(
+                                            appCtx,
+                                            String.format(Locale.US, "下载 OpenASR %s %d%% (%.1f/%.1f MB%s)", label, sDownloadProgress, doneMb, totMb, extra)
+                                    );
+                                }
+
+                                @Override
+                                public void onStatus(String message) {
+                                    notifyDownloadListeners(appCtx, "OpenASR " + label + " · " + message);
+                                }
+                            }
                     );
                     if (sCancelRequested.get()) {
                         notifyDownloadListeners(appCtx, "已取消 OpenASR 下载");
@@ -322,7 +344,7 @@ public final class OpenAsrLocalRecognizer {
                             appCtx,
                             isLibraryAvailable()
                                     ? ("OpenASR " + label + " 已就绪")
-                                    : ("OpenASR " + label + " 模型已缓存（需 arm64 新版 APK 启用原生推理）")
+                                    : ("OpenASR " + label + " 模型已缓存（需新版 arm64 APK 启用原生推理）")
                     );
                 } catch (Exception e) {
                     sDownloading.set(false);
@@ -341,161 +363,6 @@ public final class OpenAsrLocalRecognizer {
         sDownloadThread = t;
         t.start();
         return true;
-    }
-
-    private static void downloadWithMirrors(
-            String[] urls,
-            File destFile,
-            long minValidBytes,
-            long estimatedBytes,
-            String label,
-            Context appCtx
-    ) throws IOException {
-        IOException lastErr = null;
-        File tmpFile = new File(destFile.getParentFile(), destFile.getName() + ".tmp");
-        for (int i = 0; i < urls.length; i++) {
-            if (sCancelRequested.get()) throw new IOException("已取消");
-            if (i > 0) {
-                notifyDownloadListeners(appCtx, "正在切换 " + label + " 备用镜像源...");
-            }
-            try {
-                downloadSingleFile(urls[i], tmpFile, minValidBytes, estimatedBytes, label, appCtx);
-                if (destFile.exists() && !destFile.delete()) {
-                    throw new IOException("无法覆盖旧模型文件");
-                }
-                if (!tmpFile.renameTo(destFile)) {
-                    throw new IOException("保存模型文件失败");
-                }
-                return;
-            } catch (IOException ex) {
-                lastErr = ex;
-                if (sCancelRequested.get()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmpFile.delete();
-                    throw ex;
-                }
-            }
-        }
-        if (lastErr != null) throw lastErr;
-        throw new IOException("所有镜像源下载失败");
-    }
-
-    private static void downloadSingleFile(
-            String initialUrl,
-            File tmpFile,
-            long minValidBytes,
-            long estimatedBytes,
-            String label,
-            Context appCtx
-    ) throws IOException {
-        long existingBytes = tmpFile.isFile() ? tmpFile.length() : 0L;
-        HttpURLConnection conn = openWithRedirects(initialUrl, existingBytes);
-        try {
-            int code = conn.getResponseCode();
-            boolean resuming = (code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L);
-            if (code == 416) {
-                conn.disconnect();
-                //noinspection ResultOfMethodCallIgnored
-                tmpFile.delete();
-                existingBytes = 0L;
-                conn = openWithRedirects(initialUrl, 0L);
-                code = conn.getResponseCode();
-                resuming = false;
-            }
-            if (code < 200 || code >= 300) {
-                throw new IOException("HTTP " + code);
-            }
-
-            long contentLen = getContentLengthLongCompat(conn);
-            long totalBytes = (resuming && contentLen > 0L)
-                    ? existingBytes + contentLen
-                    : (contentLen > 0L ? contentLen : estimatedBytes);
-            long downloaded = resuming ? existingBytes : 0L;
-
-            InputStream in = new BufferedInputStream(conn.getInputStream(), 32768);
-            BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(tmpFile, resuming), 32768);
-            try {
-                byte[] buf = new byte[32768];
-                int n;
-                long lastReportMs = 0L;
-                int lastReportedPct = -1;
-                while ((n = in.read(buf)) != -1) {
-                    if (sCancelRequested.get() || Thread.currentThread().isInterrupted()) {
-                        throw new IOException("已取消");
-                    }
-                    out.write(buf, 0, n);
-                    downloaded += n;
-                    long now = System.currentTimeMillis();
-                    int pct = (int) Math.min(99, Math.round((downloaded * 99.0) / Math.max(1L, totalBytes)));
-                    if (pct != lastReportedPct && (now - lastReportMs >= 260L || pct >= 99)) {
-                        lastReportMs = now;
-                        lastReportedPct = pct;
-                        sDownloadProgress = Math.max(0, Math.min(99, pct));
-                        double doneMb = downloaded / (1024.0 * 1024.0);
-                        double totMb = totalBytes / (1024.0 * 1024.0);
-                        notifyDownloadListeners(
-                                appCtx,
-                                String.format(Locale.US, "下载 %s %d%% (%.1f/%.1f MB)", label, sDownloadProgress, doneMb, totMb)
-                        );
-                    }
-                }
-                out.flush();
-            } finally {
-                try { out.close(); } catch (Exception ignored) {}
-                try { in.close(); } catch (Exception ignored) {}
-            }
-
-            if (tmpFile.length() < minValidBytes) {
-                //noinspection ResultOfMethodCallIgnored
-                tmpFile.delete();
-                throw new IOException("下载文件不完整");
-            }
-        } finally {
-            conn.disconnect();
-        }
-    }
-
-    private static HttpURLConnection openWithRedirects(String initialUrl, long rangeOffset) throws IOException {
-        String current = initialUrl;
-        for (int hops = 0; hops < 6; hops++) {
-            URL u = new URL(current);
-            HttpURLConnection conn = ProxyRouter.openConnection(u, true);
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(25000);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36");
-            conn.setRequestProperty("Accept", "*/*");
-            if (rangeOffset > 0L) {
-                conn.setRequestProperty("Range", "bytes=" + rangeOffset + "-");
-            }
-            int code = conn.getResponseCode();
-            if (code == HttpURLConnection.HTTP_MOVED_PERM
-                    || code == HttpURLConnection.HTTP_MOVED_TEMP
-                    || code == HttpURLConnection.HTTP_SEE_OTHER
-                    || code == 307
-                    || code == 308) {
-                String loc = conn.getHeaderField("Location");
-                conn.disconnect();
-                if (loc == null || loc.trim().isEmpty()) {
-                    throw new IOException("重定向缺少目标地址");
-                }
-                current = new URL(u, loc.trim()).toString();
-                continue;
-            }
-            return conn;
-        }
-        throw new IOException("重定向次数过多");
-    }
-
-    private static long getContentLengthLongCompat(HttpURLConnection conn) {
-        try {
-            String raw = conn.getHeaderField("Content-Length");
-            if (raw != null && !raw.trim().isEmpty()) {
-                return Long.parseLong(raw.trim());
-            }
-        } catch (Exception ignored) {}
-        return conn.getContentLength();
     }
 
     public void setDecodeParams(String language, int threads) {

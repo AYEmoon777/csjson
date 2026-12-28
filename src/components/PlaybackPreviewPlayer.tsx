@@ -92,6 +92,7 @@ import {
   isNativeSeamlessDockAvailable,
   isNativeSubtitleTranscribeAvailable,
   manageNativeSubtitleModel,
+  openNativeBrowser,
   proxyAwareFetch,
   registerLocalStreamProxy,
   revealNativeFloatingPip,
@@ -104,6 +105,7 @@ import {
   updateNativeFloatingPipBounds,
   type NativeDockRect,
 } from '../lib/nativeBrowser';
+import { loadSavedUpdateRepo } from '../lib/appUpdater';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
   buildWebViewDecodeErrorMessage,
@@ -407,6 +409,13 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [animeCustomUrl, setAnimeCustomUrl] = useState<string>(
     () => loadSubtitlePrefs().animeCustomUrl
   );
+  const [animeActionNotice, setAnimeActionNotice] = useState<{
+    tone: 'info' | 'warn' | 'ok';
+    text: string;
+    actionUrl?: string;
+  } | null>(null);
+  const [animeExporting, setAnimeExporting] = useState(false);
+  const animeExportPollRef = useRef<number | null>(null);
   const [showAdvancedAsrTuning, setShowAdvancedAsrTuning] = useState(false);
   const [subtitleSyncLeadMs, setSubtitleSyncLeadMs] = useState(4800);
   const [subtitleMeasuredLatencyMs, setSubtitleMeasuredLatencyMs] = useState(0);
@@ -4008,7 +4017,22 @@ export const PlaybackPreviewPlayer = forwardRef<
   }
 
   function resolveSavedGithubRepoSlug(): string {
+    const appRepo = loadSavedUpdateRepo();
+    if (appRepo) return appRepo;
     try {
+      const wsRaw = window.localStorage.getItem('cloudstream_forge_workspaces_v1');
+      if (wsRaw) {
+        const list = JSON.parse(wsRaw) as Array<{
+          lastGithubSync?: { owner?: string; repoName?: string };
+        }>;
+        if (Array.isArray(list)) {
+          for (const ws of list) {
+            const owner = ws?.lastGithubSync?.owner?.trim();
+            const repo = ws?.lastGithubSync?.repoName?.trim();
+            if (owner && repo) return `${owner}/${repo}`;
+          }
+        }
+      }
       const raw = window.localStorage.getItem('cloudstream_forge_github_sync_v1');
       if (raw) {
         const parsed = JSON.parse(raw) as { owner?: string; repoName?: string };
@@ -4021,6 +4045,180 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
     return '';
   }
+
+  function resolveSavedGithubToken(): string {
+    try {
+      const expRaw = window.localStorage.getItem('cloudstream_forge_gh_token_exp_v1');
+      if (expRaw && Number(expRaw) > 0 && Date.now() > Number(expRaw)) {
+        return '';
+      }
+      return (window.localStorage.getItem('cloudstream_forge_gh_token_v1') || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  async function fetchAnimeReleaseAssetUrl(
+    repoSlug: string,
+    targetPrecision: SenseVoicePrecision,
+    token: string
+  ): Promise<{ status: number; assetUrl: string }> {
+    const headers: Record<string, string> = {
+      Accept: 'application/vnd.github+json',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const resp = await proxyAwareFetch(
+      `https://api.github.com/repos/${repoSlug}/releases/tags/models-sensevoice-anime-ja`,
+      { method: 'GET', headers }
+    );
+    if (!resp.ok) {
+      return { status: resp.status, assetUrl: '' };
+    }
+    const data = (await resp.json().catch(() => ({}))) as {
+      assets?: Array<{ name?: string; browser_download_url?: string }>;
+    };
+    const wantName = targetPrecision === 'fp32' ? 'model.onnx' : 'model.int8.onnx';
+    const match = (data.assets || []).find(
+      (a) => a.name === wantName && typeof a.browser_download_url === 'string'
+    );
+    return { status: 200, assetUrl: match?.browser_download_url || '' };
+  }
+
+  async function triggerAnimeCloudExport(
+    repoSlug: string,
+    targetPrecision: SenseVoicePrecision
+  ) {
+    const actionsUrl = `https://github.com/${repoSlug}/actions/workflows/export-sensevoice-models.yml`;
+    const token = resolveSavedGithubToken();
+    if (!token) {
+      setAnimeActionNotice({
+        tone: 'warn',
+        text: `仓库 ${repoSlug} 尚未生成 Anime-JA ONNX Release，请点击下方打开 GitHub Actions 运行一次导出（约 3 分钟），或在「GitHub」页保存 Token 后一键自动导出。`,
+        actionUrl: actionsUrl,
+      });
+      return;
+    }
+    if (animeExportPollRef.current !== null) {
+      window.clearInterval(animeExportPollRef.current);
+      animeExportPollRef.current = null;
+    }
+    setAnimeExporting(true);
+    setAnimeActionNotice({
+      tone: 'info',
+      text: `正在向 ${repoSlug} 触发云端 ONNX 导出工作流...`,
+    });
+    try {
+      let dispatched = false;
+      for (const ref of ['main', 'master']) {
+        const resp = await proxyAwareFetch(
+          `https://api.github.com/repos/${repoSlug}/actions/workflows/export-sensevoice-models.yml/dispatches`,
+          {
+            method: 'POST',
+            headers: {
+              Accept: 'application/vnd.github+json',
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              ref,
+              inputs: { release_tag: 'models-sensevoice-anime-ja' },
+            }),
+          }
+        );
+        if (resp.status === 204 || resp.ok) {
+          dispatched = true;
+          break;
+        }
+        if (resp.status === 401 || resp.status === 403) {
+          setAnimeExporting(false);
+          setAnimeActionNotice({
+            tone: 'warn',
+            text: `GitHub Token 缺少 workflow 权限 (HTTP ${resp.status})，请点击下方手动在 GitHub Actions 页面点「Run workflow」导出一次。`,
+            actionUrl: actionsUrl,
+          });
+          return;
+        }
+      }
+      if (!dispatched) {
+        setAnimeExporting(false);
+        setAnimeActionNotice({
+          tone: 'warn',
+          text: `未能在 ${repoSlug} 自动触发导出工作流，请确认已同步最新代码后点击下方手动运行一次导出。`,
+          actionUrl: actionsUrl,
+        });
+        return;
+      }
+
+      const startedAt = Date.now();
+      setAnimeActionNotice({
+        tone: 'info',
+        text: '已触发 GitHub 云端导出（约需 2-4 分钟），完成后将自动开始下载到手机...',
+        actionUrl: actionsUrl,
+      });
+      animeExportPollRef.current = window.setInterval(() => {
+        const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+        if (elapsedSec > 420) {
+          if (animeExportPollRef.current !== null) {
+            window.clearInterval(animeExportPollRef.current);
+            animeExportPollRef.current = null;
+          }
+          setAnimeExporting(false);
+          setAnimeActionNotice({
+            tone: 'warn',
+            text: '云端导出耗时较长，可点击下方查看 GitHub Actions 进度，完成后再点「下载」即可。',
+            actionUrl: actionsUrl,
+          });
+          return;
+        }
+        setAnimeActionNotice({
+          tone: 'info',
+          text: `云端正在将 Anime-JA 权重转为 ONNX（已等待 ${elapsedSec}s），完成后自动下载...`,
+          actionUrl: actionsUrl,
+        });
+        void fetchAnimeReleaseAssetUrl(repoSlug, targetPrecision, token)
+          .then((res) => {
+            if (res.status === 200 && res.assetUrl) {
+              if (animeExportPollRef.current !== null) {
+                window.clearInterval(animeExportPollRef.current);
+                animeExportPollRef.current = null;
+              }
+              setAnimeExporting(false);
+              setAnimeActionNotice({
+                tone: 'ok',
+                text: '云端 ONNX 导出完成，正在自动高速下载到手机...',
+              });
+              void manageNativeSubtitleModel('download', {
+                model: 'sensevoice_anime_ja',
+                precision: targetPrecision,
+                customUrl: res.assetUrl,
+                githubRepo: repoSlug,
+              });
+            }
+          })
+          .catch(() => {
+            // keep polling
+          });
+      }, 12000);
+    } catch {
+      setAnimeExporting(false);
+      setAnimeActionNotice({
+        tone: 'warn',
+        text: '无法连接 GitHub API，可点击下方直接打开 GitHub Actions 运行导出，或粘贴自定义 ONNX 直链。',
+        actionUrl: actionsUrl,
+      });
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (animeExportPollRef.current !== null) {
+        window.clearInterval(animeExportPollRef.current);
+        animeExportPollRef.current = null;
+      }
+    };
+  }, []);
 
   async function handleSubtitleModelAction(
     action: 'download' | 'cancel' | 'delete',
@@ -4046,6 +4244,43 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       setConfirmDeleteTarget(null);
     }
+
+    let resolvedAnimeUrl = animeCustomUrl.trim();
+    const savedRepoSlug = targetModel === 'sensevoice_anime_ja' ? resolveSavedGithubRepoSlug() : '';
+
+    if (action === 'download' && targetModel === 'sensevoice_anime_ja') {
+      setAnimeActionNotice(null);
+      if (!resolvedAnimeUrl) {
+        if (!savedRepoSlug) {
+          setAnimeActionNotice({
+            tone: 'warn',
+            text: '未检测到绑定仓库：请先在「GitHub」页配置应用仓库，或在上方输入框粘贴 Anime-JA 的 model.int8.onnx 直链。',
+          });
+          return;
+        }
+        setAnimeActionNotice({
+          tone: 'info',
+          text: `正在检查 ${savedRepoSlug} 的 Anime-JA ONNX 发布包...`,
+        });
+        try {
+          const token = resolveSavedGithubToken();
+          const check = await fetchAnimeReleaseAssetUrl(savedRepoSlug, targetPrecision, token);
+          if (check.status === 200 && check.assetUrl) {
+            resolvedAnimeUrl = check.assetUrl;
+            setAnimeActionNotice(null);
+          } else if (check.status === 404 || (check.status === 200 && !check.assetUrl)) {
+            await triggerAnimeCloudExport(savedRepoSlug, targetPrecision);
+            return;
+          } else {
+            // Rate-limited or transient GitHub API error: let native downloader try release URLs directly
+            setAnimeActionNotice(null);
+          }
+        } catch {
+          setAnimeActionNotice(null);
+        }
+      }
+    }
+
     const isSherpaModel =
       targetModel === 'sensevoice' ||
       targetModel === 'sensevoice_anime_ja' ||
@@ -4056,8 +4291,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       ...(targetModel === 'openasr' ? { quant: targetQuant } : {}),
       ...(targetModel === 'sensevoice_anime_ja'
         ? {
-            ...(animeCustomUrl.trim() ? { customUrl: animeCustomUrl.trim() } : {}),
-            ...(resolveSavedGithubRepoSlug() ? { githubRepo: resolveSavedGithubRepoSlug() } : {}),
+            ...(resolvedAnimeUrl ? { customUrl: resolvedAnimeUrl } : {}),
+            ...(savedRepoSlug ? { githubRepo: savedRepoSlug } : {}),
           }
         : {}),
     });
@@ -7865,19 +8100,57 @@ export const PlaybackPreviewPlayer = forwardRef<
                           </div>
                         )}
 
-                        {/* Anime-JA optional custom ONNX URL */}
+                        {/* Anime-JA optional custom ONNX URL + inline export/error guidance */}
                         {subtitleLocalModel === 'sensevoice_anime_ja' && (
                           <div className="space-y-1 pt-0.5">
                             <input
                               type="url"
                               value={animeCustomUrl}
-                              onChange={(e) => setAnimeCustomUrl(e.target.value)}
-                              placeholder="可选：自定义 Anime-JA ONNX 直链（留空则自动拉取 GitHub Releases）"
+                              onChange={(e) => {
+                                setAnimeCustomUrl(e.target.value);
+                                setAnimeActionNotice(null);
+                              }}
+                              placeholder="可选：自定义 Anime-JA ONNX 直链（留空则自动从仓库 Releases 拉取）"
                               className="w-full rounded bg-slate-950/80 border border-white/10 px-2 py-1 text-[9px] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-emerald-400/50"
                             />
-                            <div className="text-[8px] text-slate-400 leading-snug">
-                              提示：仓库已内置「Export SenseVoice Models」工作流，一键导出后自动托管至 Releases；未下载前会自动回退原版 + 抗 BGM 策略。
-                            </div>
+                            {animeActionNotice ? (
+                              <div
+                                className={`rounded border px-2 py-1 text-[8.5px] leading-snug space-y-1 ${
+                                  animeActionNotice.tone === 'ok'
+                                    ? 'bg-emerald-950/60 border-emerald-500/30 text-emerald-200'
+                                    : animeActionNotice.tone === 'info'
+                                      ? 'bg-sky-950/60 border-sky-500/30 text-sky-200'
+                                      : 'bg-amber-950/60 border-amber-500/30 text-amber-200'
+                                }`}
+                              >
+                                <div>{animeActionNotice.text}</div>
+                                {animeActionNotice.actionUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const url = animeActionNotice.actionUrl!;
+                                      void openNativeBrowser({ url }).then((res) => {
+                                        if (!res) window.location.assign(url);
+                                      });
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/20 px-1.5 py-0.5 text-[8.5px] font-medium text-white transition-colors"
+                                  >
+                                    <ExternalLink className="h-2.5 w-2.5" />
+                                    <span>打开 GitHub Actions 运行导出</span>
+                                  </button>
+                                )}
+                              </div>
+                            ) : !subtitleModelState.downloading &&
+                              subtitleModelState.downloadingVariant === 'anime_ja' &&
+                              /(失败|HTTP|未绑定|取消)/.test(subtitleModelState.status || '') ? (
+                              <div className="rounded border bg-amber-950/60 border-amber-500/30 px-2 py-1 text-[8.5px] leading-snug text-amber-200">
+                                {subtitleModelState.status}
+                              </div>
+                            ) : (
+                              <div className="text-[8px] text-slate-400 leading-snug">
+                                提示：点击下载将自动检测仓库 Releases，未导出时可一键触发 GitHub 云端导出 ONNX 并自动下载；未就绪前自动回退原版 + 抗 BGM 策略。
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -7937,13 +8210,22 @@ export const PlaybackPreviewPlayer = forwardRef<
                                 subtitleModelState.sherpaAvailable && (
                                   <button
                                     type="button"
+                                    disabled={isAnimeTab && animeExporting}
                                     onClick={() =>
                                       void handleSubtitleModelAction('download', dlModel, senseVoicePrecision)
                                     }
-                                    className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-1.5 py-0.5 text-emerald-200 transition-colors shrink-0"
+                                    className="inline-flex items-center gap-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 px-1.5 py-0.5 text-emerald-200 transition-colors shrink-0 disabled:opacity-50"
                                   >
-                                    <Download className="h-2.5 w-2.5" />
-                                    <span>下载 {senseVoicePrecision.toUpperCase()}</span>
+                                    {isAnimeTab && animeExporting ? (
+                                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    ) : (
+                                      <Download className="h-2.5 w-2.5" />
+                                    )}
+                                    <span>
+                                      {isAnimeTab && animeExporting
+                                        ? '云端导出中'
+                                        : `下载 ${senseVoicePrecision.toUpperCase()}`}
+                                    </span>
                                   </button>
                                 )
                               )}
@@ -7992,6 +8274,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                             当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。
                           </div>
                         )}
+                        {!subtitleModelState.openAsrDownloading &&
+                          /(失败|HTTP|异常|取消)/.test(subtitleModelState.openAsrStatus || '') && (
+                            <div className="rounded border bg-amber-950/60 border-amber-500/30 px-2 py-1 text-[8.5px] leading-snug text-amber-200">
+                              {subtitleModelState.openAsrStatus}
+                            </div>
+                          )}
                         <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
                           <span className="text-slate-400 truncate">
                             {openAsrActiveDownloaded
