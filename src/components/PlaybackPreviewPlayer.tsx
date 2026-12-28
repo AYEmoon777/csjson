@@ -721,11 +721,13 @@ export const PlaybackPreviewPlayer = forwardRef<
   const nativeDockCapability = isNativeSeamlessDockAvailable();
   const nativeSeamlessDockAvailable =
     nativeDockCapability && /^https?:\/\//i.test(displayStreamUrl);
-  // On Android with overlay permission granted, always use the single shared Media3 ExoPlayer
-  // (docked inline <-> desktop floating overlay with zero reload, zero handoff, and zero audio gap).
-  // Falls back cleanly to WebView <video> only on Web/iOS or when overlay permission isn't granted.
+  // In youtubeMode, use WebView <video> for standard MP4/HLS so HTML controls sit cleanly on top of
+  // 100% full-brightness video with zero tap color flash, zero drag ghosting, and zero Recents overflow.
+  // Unsupported containers (MKV/FLV/AVI/HEVC-TS or decode errors) auto-promote to native ExoPlayer via forceNativeExoFallback.
+  // Desktop floating overlay always uses native FloatingPipService with smooth overlap handoff.
   const useSingleNativeEngine =
     !pendingMode &&
+    (!youtubeMode || forceNativeExoFallback) &&
     nativeSeamlessDockAvailable &&
     nativeOverlayPerm === true;
   const canLaunchPhoneOverlay =
@@ -2319,10 +2321,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync]);
 
-  // WebView HLS / native <video> lifecycle (used on Web/iOS or when Android overlay permission isn't granted)
+  // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
   useEffect(() => {
     if (useSingleNativeEngine || pendingMode) return;
-    if (nativeSeamlessDockAvailable && nativeOverlayPerm === null) return;
+    if ((!youtubeMode || forceNativeExoFallback) && nativeSeamlessDockAvailable && nativeOverlayPerm === null) return;
     const video = videoRef.current;
     if (!video || !src) return;
     if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
@@ -2685,7 +2687,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, nativeSeamlessDockAvailable, nativeOverlayPerm, pendingMode, retryNonce, useProxy]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, youtubeMode, forceNativeExoFallback, nativeSeamlessDockAvailable, nativeOverlayPerm, pendingMode, retryNonce, useProxy]);
 
   useEffect(() => {
     if (
@@ -4114,6 +4116,9 @@ export const PlaybackPreviewPlayer = forwardRef<
           solidSubtitleStoreRef.current?.setKaraoke(null);
           setSubtitleVisible(false);
         }
+      }
+      if (res.openWebPanel) {
+        setShowSubtitlePanel(true);
       }
     }
     const info = await manageNativeSubtitleModel('status');
@@ -7003,11 +7008,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                         revealControlsBriefly();
                         if (isNativeAsrControlAvailable()) {
                           setShowSubtitlePanel(false);
-                          void handleOpenNativeComposeAsrPanel({
-                            defaultSubtitleEnabled: !subtitleEnabled ? true : subtitleEnabled,
-                          }).then((opened) => {
+                          void handleOpenNativeComposeAsrPanel().then((opened) => {
                             if (!opened) {
-                              if (!subtitleEnabled) setSubtitleEnabled(true);
                               setShowSubtitlePanel(true);
                             }
                           });
@@ -7784,8 +7786,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                       <button
                         type="button"
                         data-testid="open-native-compose-asr-btn"
-                        onClick={() => void handleOpenNativeComposeAsrPanel()}
-                        title="打开 Jetpack Compose + Material 3 原生控制中心（零 WebView 内存）"
+                        onClick={() => {
+                          setShowSubtitlePanel(false);
+                          void handleOpenNativeComposeAsrPanel();
+                        }}
+                        title="切换到 Material 3 原生设置界面"
                         className="px-2 py-0.5 rounded-md border bg-sky-500/15 border-sky-400/35 text-sky-200 hover:bg-sky-500/25 text-[10.5px] font-medium transition-colors"
                       >
                         M3 原生

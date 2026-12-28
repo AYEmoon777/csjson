@@ -4294,6 +4294,9 @@ public class NativeBrowserPlugin extends Plugin {
                     data.getBooleanExtra(NativeAsrControlActivity.RESULT_KARAOKE_ENABLED, true)
             );
         }
+        if (data.getBooleanExtra(NativeAsrControlActivity.RESULT_OPEN_WEB_PANEL, false)) {
+            ret.put("openWebPanel", true);
+        }
         call.resolve(ret);
     }
 

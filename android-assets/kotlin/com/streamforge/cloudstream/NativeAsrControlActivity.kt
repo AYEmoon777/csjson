@@ -6,11 +6,13 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -54,12 +56,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -99,6 +103,7 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val RESULT_SUBTITLE_MODE = "subtitleMode"
         const val RESULT_SUBTITLE_FONT_SIZE = "subtitleFontSize"
         const val RESULT_KARAOKE_ENABLED = "karaokeEnabled"
+        const val RESULT_OPEN_WEB_PANEL = "openWebPanel"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -160,7 +165,7 @@ class NativeAsrControlActivity : ComponentActivity() {
                         setResult(Activity.RESULT_CANCELED)
                         finish()
                     },
-                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, subMode, subFontSize, karaokeEnabled ->
+                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, subMode, subFontSize, karaokeEnabled, openWebPanel ->
                         val result = Intent().apply {
                             putExtra(RESULT_MODEL, model)
                             putExtra(RESULT_PRECISION, precision)
@@ -175,6 +180,9 @@ class NativeAsrControlActivity : ComponentActivity() {
                                 putExtra(RESULT_SUBTITLE_MODE, subMode)
                                 putExtra(RESULT_SUBTITLE_FONT_SIZE, subFontSize)
                                 putExtra(RESULT_KARAOKE_ENABLED, karaokeEnabled)
+                            }
+                            if (openWebPanel) {
+                                putExtra(RESULT_OPEN_WEB_PANEL, true)
                             }
                         }
                         setResult(Activity.RESULT_OK, result)
@@ -387,6 +395,7 @@ private fun NativeAsrControlScreen(
         subtitleMode: String,
         subtitleFontSize: String,
         karaokeEnabled: Boolean,
+        openWebPanel: Boolean,
     ) -> Unit,
 ) {
     val context = LocalContext.current
@@ -446,18 +455,55 @@ private fun NativeAsrControlScreen(
                     titleContentColor = MaterialTheme.colorScheme.onSurface,
                 ),
                 title = {
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
-                            text = "离线语音与同步中心",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "翻译与离线语音",
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 18.sp,
                         )
                         Text(
-                            text = "${snapshot.primaryAbi} · ${snapshot.ramMb} MB RAM · Material 3 原生直控",
-                            style = MaterialTheme.typography.labelSmall,
+                            text = "${snapshot.primaryAbi} · ${snapshot.ramMb}MB RAM",
+                            fontSize = 9.5.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                },
+                actions = {
+                    if (showDisplayControls) {
+                        OutlinedButton(
+                            onClick = {
+                                onApplyAndClose(
+                                    selectedModel,
+                                    selectedPrecision,
+                                    selectedQuant,
+                                    syncOffsetMs,
+                                    selectedLanguage,
+                                    selectedVadMode,
+                                    selectedSyncStrategy,
+                                    subtitleEnabled,
+                                    enginePref,
+                                    subtitleMode,
+                                    subtitleFontSize,
+                                    karaokeEnabled,
+                                    true,
+                                )
+                            },
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .padding(end = 10.dp)
+                                .height(28.dp),
+                        ) {
+                            Text(
+                                text = "原界面",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.secondary,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 },
             )
@@ -472,16 +518,17 @@ private fun NativeAsrControlScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
                             onClick = onCancel,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(44.dp),
+                                .height(38.dp),
                         ) {
-                            Text("返回")
+                            Text("返回", fontSize = 12.sp)
                         }
                         Button(
                             onClick = {
@@ -498,14 +545,33 @@ private fun NativeAsrControlScreen(
                                     subtitleMode,
                                     subtitleFontSize,
                                     karaokeEnabled,
+                                    false,
                                 )
                             },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (showDisplayControls && !subtitleEnabled) {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                contentColor = if (showDisplayControls && !subtitleEnabled) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onPrimary
+                                },
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                             modifier = Modifier
                                 .weight(2f)
-                                .height(44.dp),
+                                .height(38.dp),
                         ) {
                             Text(
-                                text = if (showDisplayControls && subtitleEnabled) "应用并开启翻译" else "应用并同步到播放器",
+                                text = when {
+                                    showDisplayControls && subtitleEnabled -> "应用并开启"
+                                    showDisplayControls && !subtitleEnabled -> "应用并关闭"
+                                    else -> "应用设置"
+                                },
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                             )
                         }
@@ -519,21 +585,21 @@ private fun NativeAsrControlScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             if (showDisplayControls) {
                 ElevatedCard(
                     colors = CardDefaults.elevatedCardColors(
                         containerColor = MaterialTheme.colorScheme.surface,
                     ),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -543,18 +609,20 @@ private fun NativeAsrControlScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "实时双语翻译",
-                                    style = MaterialTheme.typography.titleSmall,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 Text(
-                                    text = if (subtitleEnabled) "已启用，点击底部应用按钮生效" else "当前已关闭",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = if (subtitleEnabled) "已开启 · 点底部「应用并开启」生效" else "已关闭 · 点底部「应用并关闭」生效",
+                                    fontSize = 10.sp,
+                                    color = if (subtitleEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             Switch(
                                 checked = subtitleEnabled,
                                 onCheckedChange = { subtitleEnabled = it },
+                                modifier = Modifier.scale(0.82f),
                             )
                         }
 
@@ -562,7 +630,7 @@ private fun NativeAsrControlScreen(
 
                         Text(
                             text = "推理模式",
-                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(
@@ -577,15 +645,17 @@ private fun NativeAsrControlScreen(
                                 FilterChip(
                                     selected = enginePref == id,
                                     onClick = { enginePref = id },
-                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.weight(1f),
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp),
                                 )
                             }
                         }
 
                         Text(
                             text = "字幕显示",
-                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 10.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Row(
@@ -600,8 +670,10 @@ private fun NativeAsrControlScreen(
                                 FilterChip(
                                     selected = subtitleMode == id,
                                     onClick = { subtitleMode = id },
-                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.weight(1f),
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp),
                                 )
                             }
                         }
@@ -619,14 +691,16 @@ private fun NativeAsrControlScreen(
                                 FilterChip(
                                     selected = subtitleFontSize == id,
                                     onClick = { subtitleFontSize = id },
-                                    label = { Text(label, maxLines = 1) },
+                                    label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                    modifier = Modifier.height(30.dp),
                                 )
                             }
                             Spacer(modifier = Modifier.weight(1f))
                             FilterChip(
                                 selected = karaokeEnabled,
                                 onClick = { karaokeEnabled = !karaokeEnabled },
-                                label = { Text("KTV 逐字", maxLines = 1) },
+                                label = { Text("KTV逐字", fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.height(30.dp),
                             )
                         }
                     }
@@ -663,17 +737,18 @@ private fun NativeAsrControlScreen(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "本地离线模型与量化精度",
-                        style = MaterialTheme.typography.titleSmall,
+                        text = "本地离线模型",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
 
@@ -691,11 +766,11 @@ private fun NativeAsrControlScreen(
                                     selectedModel = id
                                     confirmDeleteKey = ""
                                 },
-                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 leadingIcon = {
                                     Box(
                                         modifier = Modifier
-                                            .size(7.dp)
+                                            .size(6.dp)
                                             .clip(CircleShape)
                                             .background(
                                                 when {
@@ -710,6 +785,7 @@ private fun NativeAsrControlScreen(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                 ),
+                                modifier = Modifier.height(30.dp),
                             )
                         }
                     }
@@ -807,22 +883,23 @@ private fun NativeAsrControlScreen(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Text(
-                        text = "识别语种与抗噪策略",
-                        style = MaterialTheme.typography.titleSmall,
+                        text = "语种与抗噪策略",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
 
                     Text(
                         text = "识别语种",
-                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
@@ -842,14 +919,15 @@ private fun NativeAsrControlScreen(
                             FilterChip(
                                 selected = selectedLanguage == id,
                                 onClick = { selectedLanguage = id },
-                                label = { Text(label, maxLines = 1) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.height(30.dp),
                             )
                         }
                     }
 
                     Text(
                         text = "人声检测（VAD）",
-                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
@@ -864,15 +942,17 @@ private fun NativeAsrControlScreen(
                             FilterChip(
                                 selected = selectedVadMode == id,
                                 onClick = { selectedVadMode = id },
-                                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                modifier = Modifier.weight(1f),
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp),
                             )
                         }
                     }
 
                     Text(
                         text = "音画同步策略",
-                        style = MaterialTheme.typography.labelSmall,
+                        fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Row(
@@ -890,7 +970,8 @@ private fun NativeAsrControlScreen(
                             FilterChip(
                                 selected = selectedSyncStrategy == id,
                                 onClick = { selectedSyncStrategy = id },
-                                label = { Text(label, maxLines = 1) },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.height(30.dp),
                             )
                         }
                     }
@@ -902,13 +983,13 @@ private fun NativeAsrControlScreen(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -916,12 +997,13 @@ private fun NativeAsrControlScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "实时唇音同步偏移",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "唇音同步偏移",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             text = formatOffsetLabel(syncOffsetMs),
-                            style = MaterialTheme.typography.labelMedium,
+                            fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.secondary,
                         )
@@ -942,26 +1024,35 @@ private fun NativeAsrControlScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         OutlinedButton(
                             onClick = { syncOffsetMs = (syncOffsetMs - 200).coerceAtLeast(-2000) },
-                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp),
                         ) {
-                            Text("-0.2s")
+                            Text("-0.2s", fontSize = 11.sp)
                         }
                         FilledTonalButton(
                             onClick = { syncOffsetMs = 0 },
                             enabled = syncOffsetMs != 0,
-                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp),
                         ) {
-                            Text("归零")
+                            Text("归零", fontSize = 11.sp)
                         }
                         OutlinedButton(
                             onClick = { syncOffsetMs = (syncOffsetMs + 200).coerceAtMost(2000) },
-                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(32.dp),
                         ) {
-                            Text("+0.2s")
+                            Text("+0.2s", fontSize = 11.sp)
                         }
                     }
                 }
@@ -972,17 +1063,18 @@ private fun NativeAsrControlScreen(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(14.dp),
             ) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "原生推理引擎状态",
-                        style = MaterialTheme.typography.titleSmall,
+                        text = "原生推理引擎",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                     RuntimeStatusRow(
                         name = "Sherpa-ONNX",
@@ -1130,17 +1222,19 @@ private fun SherpaDetailSection(
 
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         listOf(
-            SherpaLocalRecognizer.PRECISION_INT8 to "INT8 推荐 (228MB)",
-            SherpaLocalRecognizer.PRECISION_FP32 to "FP32 高精 (894MB)",
+            SherpaLocalRecognizer.PRECISION_INT8 to "INT8 228M",
+            SherpaLocalRecognizer.PRECISION_FP32 to "FP32 894M",
         ).forEach { (id, label) ->
             FilterChip(
                 selected = selectedPrecision == id,
                 onClick = { onSelectPrecision(id) },
-                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                modifier = Modifier.weight(1f),
+                label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(30.dp),
             )
         }
     }
@@ -1152,12 +1246,14 @@ private fun SherpaDetailSection(
     ) {
         Text(
             text = if (ready) "已就绪 · ${sizeMb} MB" else "未下载",
-            style = MaterialTheme.typography.bodySmall,
+            fontSize = 11.sp,
             color = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (ready) {
             OutlinedButton(
                 onClick = { onDelete(selectedPrecision) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = if (confirmDeleteKey == delKey) {
                         MaterialTheme.colorScheme.error
@@ -1166,11 +1262,15 @@ private fun SherpaDetailSection(
                     },
                 ),
             ) {
-                Text(if (confirmDeleteKey == delKey) "确认删除" else "清理模型")
+                Text(if (confirmDeleteKey == delKey) "确认删除" else "清理模型", fontSize = 11.sp)
             }
         } else if (!snapshot.sherpaDownloading && snapshot.sherpaAvailable) {
-            Button(onClick = { onDownload(selectedPrecision) }) {
-                Text("下载 ${selectedPrecision.uppercase()}")
+            Button(
+                onClick = { onDownload(selectedPrecision) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
+            ) {
+                Text("下载 ${selectedPrecision.uppercase()}", fontSize = 11.sp)
             }
         }
     }
@@ -1216,8 +1316,10 @@ private fun OpenAsrDetailSection(
             FilterChip(
                 selected = selectedQuant == id,
                 onClick = { onSelectQuant(id) },
-                label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                modifier = Modifier.weight(1f),
+                label = { Text(label, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(30.dp),
             )
         }
     }
@@ -1238,7 +1340,8 @@ private fun OpenAsrDetailSection(
                 } else {
                     "当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。"
                 },
-                style = MaterialTheme.typography.bodySmall,
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
                 color = if (snapshot.openAsrAvailable) {
                     MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
@@ -1248,7 +1351,7 @@ private fun OpenAsrDetailSection(
             if (!snapshot.openAsrAvailable && snapshot.openAsrLoadError.isNotBlank()) {
                 Text(
                     text = "诊断: ${snapshot.openAsrLoadError}",
-                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
                 )
@@ -1267,7 +1370,7 @@ private fun OpenAsrDetailSection(
             } else {
                 "未下载"
             },
-            style = MaterialTheme.typography.bodySmall,
+            fontSize = 11.sp,
             color = if (ready && snapshot.openAsrAvailable) {
                 MaterialTheme.colorScheme.primary
             } else {
@@ -1277,6 +1380,8 @@ private fun OpenAsrDetailSection(
         if (ready) {
             OutlinedButton(
                 onClick = { onDelete(selectedQuant) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = if (confirmDeleteKey == delKey) {
                         MaterialTheme.colorScheme.error
@@ -1285,11 +1390,15 @@ private fun OpenAsrDetailSection(
                     },
                 ),
             ) {
-                Text(if (confirmDeleteKey == delKey) "确认删除" else "清理模型")
+                Text(if (confirmDeleteKey == delKey) "确认删除" else "清理模型", fontSize = 11.sp)
             }
         } else if (!snapshot.openAsrDownloading) {
-            Button(onClick = { onDownload(selectedQuant) }) {
-                Text("下载 ${selectedQuant.uppercase()}")
+            Button(
+                onClick = { onDownload(selectedQuant) },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
+            ) {
+                Text("下载 ${selectedQuant.uppercase()}", fontSize = 11.sp)
             }
         }
     }
@@ -1319,7 +1428,7 @@ private fun TinyAsrDetailSection(
             } else {
                 "未下载"
             },
-            style = MaterialTheme.typography.bodySmall,
+            fontSize = 11.sp,
             color = if (snapshot.tinyReady && snapshot.tinyAvailable) {
                 MaterialTheme.colorScheme.primary
             } else {
@@ -1329,6 +1438,8 @@ private fun TinyAsrDetailSection(
         if (snapshot.tinyReady) {
             OutlinedButton(
                 onClick = onDelete,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
                 colors = ButtonDefaults.outlinedButtonColors(
                     contentColor = if (confirmDeleteKey == "tinyasr") {
                         MaterialTheme.colorScheme.error
@@ -1337,11 +1448,15 @@ private fun TinyAsrDetailSection(
                     },
                 ),
             ) {
-                Text(if (confirmDeleteKey == "tinyasr") "确认删除" else "清理模型")
+                Text(if (confirmDeleteKey == "tinyasr") "确认删除" else "清理模型", fontSize = 11.sp)
             }
         } else if (!snapshot.tinyDownloading) {
-            Button(onClick = onDownload) {
-                Text("下载 INT4")
+            Button(
+                onClick = onDownload,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
+            ) {
+                Text("下载 INT4", fontSize = 11.sp)
             }
         }
     }

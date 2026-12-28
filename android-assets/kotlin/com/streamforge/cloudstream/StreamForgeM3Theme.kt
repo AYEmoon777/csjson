@@ -58,36 +58,53 @@ private val StreamForgeDarkColorScheme = darkColorScheme(
 )
 
 private val StreamForgeTypography = Typography(
-    titleMedium = TextStyle(
-        fontSize = 16.sp,
+    titleLarge = TextStyle(
+        fontSize = 15.5.sp,
         fontWeight = FontWeight.SemiBold,
-        lineHeight = 22.sp,
+        lineHeight = 20.sp,
+        letterSpacing = 0.sp,
+    ),
+    titleMedium = TextStyle(
+        fontSize = 14.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 19.sp,
         letterSpacing = 0.sp,
     ),
     titleSmall = TextStyle(
-        fontSize = 13.5.sp,
+        fontSize = 12.5.sp,
         fontWeight = FontWeight.SemiBold,
-        lineHeight = 19.sp,
+        lineHeight = 17.sp,
     ),
-    bodyMedium = TextStyle(
+    bodyLarge = TextStyle(
         fontSize = 12.5.sp,
         fontWeight = FontWeight.Normal,
-        lineHeight = 18.sp,
+        lineHeight = 17.5.sp,
     ),
-    bodySmall = TextStyle(
+    bodyMedium = TextStyle(
         fontSize = 11.5.sp,
         fontWeight = FontWeight.Normal,
-        lineHeight = 16.5.sp,
+        lineHeight = 16.sp,
     ),
-    labelMedium = TextStyle(
+    bodySmall = TextStyle(
+        fontSize = 10.5.sp,
+        fontWeight = FontWeight.Normal,
+        lineHeight = 15.sp,
+    ),
+    labelLarge = TextStyle(
         fontSize = 11.5.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 15.sp,
+        letterSpacing = 0.sp,
     ),
-    labelSmall = TextStyle(
+    labelMedium = TextStyle(
         fontSize = 10.5.sp,
         fontWeight = FontWeight.Medium,
         lineHeight = 14.sp,
+    ),
+    labelSmall = TextStyle(
+        fontSize = 9.5.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 13.sp,
     ),
 )
 

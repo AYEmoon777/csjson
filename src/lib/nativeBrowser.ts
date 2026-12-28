@@ -402,6 +402,7 @@ interface NativeBrowserPluginInterface {
     subtitleMode?: 'bilingual' | 'zh' | 'ja';
     subtitleFontSize?: 'sm' | 'md' | 'lg';
     karaokeEnabled?: boolean;
+    openWebPanel?: boolean;
   } | null>;
   openNativeComposePlayer?: (options: {
     url: string;
@@ -2232,6 +2233,7 @@ export interface NativeAsrControlResult {
   subtitleMode?: 'bilingual' | 'zh' | 'ja';
   subtitleFontSize?: 'sm' | 'md' | 'lg';
   karaokeEnabled?: boolean;
+  openWebPanel?: boolean;
 }
 
 export function isNativeAsrControlAvailable(): boolean {
@@ -2291,6 +2293,7 @@ export async function openNativeAsrControlPanel(options?: {
       ...(res.subtitleMode ? { subtitleMode: res.subtitleMode } : {}),
       ...(res.subtitleFontSize ? { subtitleFontSize: res.subtitleFontSize } : {}),
       ...(typeof res.karaokeEnabled === 'boolean' ? { karaokeEnabled: res.karaokeEnabled } : {}),
+      ...(res.openWebPanel ? { openWebPanel: true } : {}),
     };
   } catch {
     return null;
