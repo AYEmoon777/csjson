@@ -340,6 +340,7 @@ interface NativeBrowserPluginInterface {
     animeInt8SizeBytes?: number;
     animeFp32SizeBytes?: number;
     openAsrAvailable?: boolean;
+    openAsrLoadError?: string;
     openAsrDownloaded?: boolean;
     openAsrQ4kDownloaded?: boolean;
     openAsrQ80Downloaded?: boolean;
@@ -1707,6 +1708,7 @@ export interface NativeSubtitleModelState {
   animeInt8SizeBytes: number;
   animeFp32SizeBytes: number;
   openAsrAvailable: boolean;
+  openAsrLoadError?: string;
   openAsrDownloaded: boolean;
   openAsrQ4kDownloaded: boolean;
   openAsrQ80Downloaded: boolean;
@@ -2049,6 +2051,9 @@ export async function manageNativeSubtitleModel(
           ? Math.max(0, Math.round(res.animeFp32SizeBytes))
           : 0,
       openAsrAvailable: Boolean(res.openAsrAvailable),
+      ...(typeof res.openAsrLoadError === 'string' && res.openAsrLoadError
+        ? { openAsrLoadError: res.openAsrLoadError }
+        : {}),
       openAsrDownloaded: Boolean(res.openAsrDownloaded),
       openAsrQ4kDownloaded: Boolean(res.openAsrQ4kDownloaded),
       openAsrQ80Downloaded: Boolean(res.openAsrQ80Downloaded),

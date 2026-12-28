@@ -329,8 +329,11 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   const buildApkYml = fs.readFileSync(path.join(root, '.github/workflows/build-apk.yml'), 'utf8');
   assert.ok(buildApkYml.includes('libopenasr_jni.so'));
   assert.ok(buildApkYml.includes('openasr-jni'));
-  assert.ok(buildApkYml.includes('CMAKE_TOOLCHAIN_FILE_aarch64_linux_android'));
+  assert.ok(buildApkYml.includes('cargo-android.sh'));
+  assert.ok(buildApkYml.includes('libopenasr_ffi.so'));
   assert.ok(buildApkYml.includes('libc++_shared.so'));
+  assert.ok(!buildApkYml.includes('-x c android-assets/native/openasr-jni/openasr_jni.c'));
+  assert.ok(openAsrJava.includes('getLibraryLoadError'));
 
   const exportModelsYml = fs.readFileSync(
     path.join(root, '.github/workflows/export-sensevoice-models.yml'),

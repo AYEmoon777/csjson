@@ -240,7 +240,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/openasr-jni
-          key: openasr-jni-v2-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
+          key: openasr-jni-v3-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
 
       - name: Build OpenASR native JNI library (arm64-v8a)
         continue-on-error: true
@@ -274,8 +274,8 @@ jobs:
             fi
           done
           if [ -z "$NDK_DIR" ]; then
-            sdkmanager "ndk;26.3.11579264"
-            NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+            sdkmanager "ndk;27.2.12479018"
+            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
           fi
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "Building OpenASR (QuintinShaw/openasr) with Android NDK: $NDK_DIR"
@@ -283,46 +283,59 @@ jobs:
           OPENASR_COMMIT="61630a0c177367fdf5634dcb0f13b39edd4a5326"
           OPENASR_SRC="/tmp/openasr-src"
           rm -rf "$OPENASR_SRC"
-          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/QuintinShaw/openasr.git "$OPENASR_SRC"
+          git clone --depth 1 https://github.com/QuintinShaw/openasr.git "$OPENASR_SRC"
           git -C "$OPENASR_SRC" fetch --depth 1 origin "$OPENASR_COMMIT"
           git -C "$OPENASR_SRC" checkout -q FETCH_HEAD
-          git -C "$OPENASR_SRC" submodule update --init --recursive --depth 1
+          git -C "$OPENASR_SRC" submodule update --init --recursive
 
           mkdir -p .cache/openasr-jni/arm64-v8a
           NDK_SYSROOT_LIB="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
           (
             cd "$OPENASR_SRC"
+            chmod +x tooling/android/cargo-android.sh
             ANDROID_NDK_HOME="$NDK_DIR" \
-            ANDROID_NDK_ROOT="$NDK_DIR" \
-            ANDROID_ABI="arm64-v8a" \
-            ANDROID_PLATFORM="android-24" \
+            OPENASR_ANDROID_API="24" \
             OPENASR_ANDROID_ABI="arm64-v8a" \
-            CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$NDK_DIR/build/cmake/android.toolchain.cmake" \
-            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang" \
-            CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang" \
-            CXX_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang++" \
-            AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
-            RANLIB_aarch64_linux_android="$TOOLCHAIN/llvm-ranlib" \
             RUSTFLAGS="-L native=$NDK_SYSROOT_LIB -C link-arg=-L$NDK_SYSROOT_LIB" \
-            cargo build --release -p openasr-ffi --target aarch64-linux-android
+            ./tooling/android/cargo-android.sh build --release -p openasr-ffi
           )
 
-          "$TOOLCHAIN/aarch64-linux-android24-clang++" \
-            -shared -fPIC -O3 \
+          # Primary link: single self-contained libopenasr_jni.so from staticlib (plain clang avoids -x c archive bug)
+          if ! "$TOOLCHAIN/aarch64-linux-android24-clang" \
+            -std=gnu11 -shared -fPIC -O3 \
             -I"$OPENASR_SRC/crates/openasr-ffi/include" \
-            -x c android-assets/native/openasr-jni/openasr_jni.c \
+            android-assets/native/openasr-jni/openasr_jni.c \
             "$OPENASR_SRC/target/aarch64-linux-android/release/libopenasr_ffi.a" \
             -L"$NDK_SYSROOT_LIB" \
             -Wl,--gc-sections \
             -Wl,-z,max-page-size=16384 \
             -Wl,--version-script=android-assets/native/openasr-jni/exports.map \
+            -Wl,--no-undefined \
             -lc++_shared -llog -lm -ldl -lc \
-            -o "$ARM64_SO"
+            -o "$ARM64_SO"; then
+            echo "::warning::Static link of libopenasr_ffi.a failed; falling back to shared libopenasr_ffi.so..."
+            cp -f "$OPENASR_SRC/target/aarch64-linux-android/release/libopenasr_ffi.so" ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so"
+            "$TOOLCHAIN/llvm-strip" --strip-unneeded ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so"
+            "$TOOLCHAIN/aarch64-linux-android24-clang" \
+              -std=gnu11 -shared -fPIC -O3 \
+              -I"$OPENASR_SRC/crates/openasr-ffi/include" \
+              android-assets/native/openasr-jni/openasr_jni.c \
+              -L".cache/openasr-jni/arm64-v8a" -lopenasr_ffi \
+              -L"$NDK_SYSROOT_LIB" \
+              -Wl,--gc-sections \
+              -Wl,-z,max-page-size=16384 \
+              -Wl,--version-script=android-assets/native/openasr-jni/exports.map \
+              -Wl,--no-undefined \
+              -lc++_shared -llog -lm -ldl -lc \
+              -o "$ARM64_SO"
+          fi
           "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
           if [ -f "$NDK_SYSROOT_LIB/libc++_shared.so" ]; then
             cp -f "$NDK_SYSROOT_LIB/libc++_shared.so" ".cache/openasr-jni/arm64-v8a/libc++_shared.so"
           fi
 
+          echo "OpenASR JNI ELF NEEDED libraries:"
+          "$TOOLCHAIN/llvm-readelf" -d "$ARM64_SO" | grep NEEDED || true
           for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
             if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_${sym}"; then
               echo "::warning::Missing OpenASR JNI symbol ${sym} in ${ARM64_SO}"
@@ -330,7 +343,7 @@ jobs:
               exit 1
             fi
           done
-          ls -lh "$ARM64_SO"
+          ls -lh .cache/openasr-jni/arm64-v8a/
           rm -rf "$OPENASR_SRC"
 
       - name: Generate and sync Android Gradle project
@@ -361,10 +374,16 @@ jobs:
           if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" ]; then
             mkdir -p android/app/src/main/jniLibs/arm64-v8a
             cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_jni.so"
+            if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so" ]; then
+              cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_ffi.so"
+            fi
             if [ -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" ]; then
               cp -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" "android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so"
             fi
-            echo "Bundled arm64-v8a libopenasr_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
+            echo "Bundled arm64-v8a OpenASR native libs into android/app/src/main/jniLibs/arm64-v8a/:"
+            ls -lh android/app/src/main/jniLibs/arm64-v8a/
+          else
+            echo "::warning::OpenASR arm64 native library (.cache/openasr-jni/arm64-v8a/libopenasr_jni.so) was not built; APK will fall back to Sherpa-ONNX for OpenASR."
           fi
           if [ -d "android-assets/res" ]; then
             cp -rf android-assets/res/* android/app/src/main/res/

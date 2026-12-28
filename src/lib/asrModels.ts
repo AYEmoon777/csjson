@@ -60,7 +60,7 @@ export const LOCAL_ASR_MODEL_CATALOG: readonly LocalAsrModelSpec[] = [
   {
     id: 'streaming_sensevoice',
     name: 'Streaming 流式版',
-    shortName: '流式低延迟',
+    shortName: '流式版',
     badge: '滑窗低延迟',
     runtime: 'Sherpa-ONNX',
     summary: '滑窗重叠流式 SenseVoice（0.6~1.2s 分片 + 前后文重叠去重），出字最快、跟嘴最紧。',

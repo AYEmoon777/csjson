@@ -451,6 +451,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     animeInt8SizeBytes: 0,
     animeFp32SizeBytes: 0,
     openAsrAvailable: false,
+    openAsrLoadError: '',
     openAsrDownloaded: false,
     openAsrQ4kDownloaded: false,
     openAsrQ80Downloaded: false,
@@ -3548,6 +3549,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         animeInt8SizeBytes: info.animeInt8SizeBytes,
         animeFp32SizeBytes: info.animeFp32SizeBytes,
         openAsrAvailable: info.openAsrAvailable,
+        openAsrLoadError: info.openAsrLoadError || '',
         openAsrDownloaded: info.openAsrDownloaded,
         openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
         openAsrQ80Downloaded: info.openAsrQ80Downloaded,
@@ -4317,6 +4319,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       animeInt8SizeBytes: info.animeInt8SizeBytes,
       animeFp32SizeBytes: info.animeFp32SizeBytes,
       openAsrAvailable: info.openAsrAvailable,
+      openAsrLoadError: info.openAsrLoadError || '',
       openAsrDownloaded: info.openAsrDownloaded,
       openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
       openAsrQ80Downloaded: info.openAsrQ80Downloaded,
@@ -7838,7 +7841,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   {subtitleModelState.downloading && (
                     <div className="rounded-lg bg-slate-950/85 border border-sky-500/25 px-2.5 py-1.5 space-y-1">
                       <div className="flex items-center justify-between gap-2 text-[10px]">
-                        <span className="text-sky-200 truncate">
+                        <span className="text-sky-200 truncate tabular-nums">
                           {subtitleModelState.status ||
                             `下载 ${subtitleModelState.downloadingVariant === 'anime_ja' ? 'Anime-JA' : 'SenseVoice'} ${subtitleModelState.downloadingPrecision === 'fp32' ? 'FP32' : 'INT8'} ${subtitleModelState.progress}%`}
                         </span>
@@ -7861,7 +7864,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   {subtitleModelState.openAsrDownloading && (
                     <div className="rounded-lg bg-slate-950/85 border border-amber-500/25 px-2.5 py-1.5 space-y-1">
                       <div className="flex items-center justify-between gap-2 text-[10px]">
-                        <span className="text-amber-200 truncate">
+                        <span className="text-amber-200 truncate tabular-nums">
                           {subtitleModelState.openAsrStatus ||
                             `下载 OpenASR ${(subtitleModelState.openAsrDownloadingQuant || openAsrQuant).toUpperCase()} ${subtitleModelState.openAsrProgress}%`}
                         </span>
@@ -7884,7 +7887,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   {subtitleModelState.tinyAsrDownloading && (
                     <div className="rounded-lg bg-slate-950/85 border border-violet-500/25 px-2.5 py-1.5 space-y-1">
                       <div className="flex items-center justify-between gap-2 text-[10px]">
-                        <span className="text-violet-200 truncate">
+                        <span className="text-violet-200 truncate tabular-nums">
                           {subtitleModelState.tinyAsrStatus ||
                             `下载 TinyASR INT4 ${subtitleModelState.tinyAsrProgress}%`}
                         </span>
@@ -8178,7 +8181,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             : 'sensevoice';
                           return (
                             <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
-                              <span className="text-slate-400 truncate">
+                              <span className="text-slate-400 truncate tabular-nums">
                                 {ready
                                   ? `已就绪 · ${mb}MB${
                                       subtitleModelState.activeProvider &&
@@ -8269,9 +8272,20 @@ export const PlaybackPreviewPlayer = forwardRef<
                             );
                           })}
                         </div>
-                        {!subtitleModelState.openAsrAvailable && (
-                          <div className="text-[8.5px] leading-snug text-amber-300/90">
-                            当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。
+                        {subtitleModelState.openAsrAvailable ? (
+                          <div className="text-[8.5px] leading-snug text-emerald-300/90">
+                            已内置 OpenASR arm64 原生推理库，下载任意量化包即可离线直连推理。
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5 text-[8.5px] leading-snug text-amber-300/90">
+                            <div>
+                              当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。
+                            </div>
+                            {subtitleModelState.openAsrLoadError && (
+                              <div className="font-mono text-[8px] text-amber-200/75 break-all">
+                                诊断: {subtitleModelState.openAsrLoadError}
+                              </div>
+                            )}
                           </div>
                         )}
                         {!subtitleModelState.openAsrDownloading &&
@@ -8281,7 +8295,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             </div>
                           )}
                         <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
-                          <span className="text-slate-400 truncate">
+                          <span className="text-slate-400 truncate tabular-nums">
                             {openAsrActiveDownloaded
                               ? `${subtitleModelState.openAsrAvailable ? '已就绪' : '已缓存'} · ${openAsrActiveMb}MB${
                                   subtitleModelState.openAsrArch && subtitleModelState.openAsrThreads > 0
@@ -8360,7 +8374,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             : '旧版 APK 未内置原生推理库，更新新版 APK 后可用（当前自动回退 SenseVoice）'}
                         </div>
                         <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
-                          <span className="text-slate-400 truncate">
+                          <span className="text-slate-400 truncate tabular-nums">
                             {subtitleModelState.tinyAsrDownloaded
                               ? `${subtitleModelState.tinyAsrAvailable ? '已就绪' : '已缓存'} · ${tinyMb}MB${
                                   subtitleModelState.tinyAsrArch &&
@@ -8416,7 +8430,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <span className="text-[10px] font-medium text-slate-200 shrink-0">
                           音画同步与识别参数
                         </span>
-                        <span className="text-[8.5px] text-slate-400 truncate">
+                        <span className="text-[8.5px] text-slate-400 truncate tabular-nums">
                           预读 {( (subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs) / 1000 ).toFixed(1)}s
                           {syncOffsetMs !== 0 ? ` · 微调 ${formatSyncOffsetLabel(syncOffsetMs)}` : ''}
                           {subtitleMeasuredAsrMs > 0 ? ` · ASR ${subtitleMeasuredAsrMs}ms` : ''}
@@ -8436,7 +8450,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[9px]">
                             <span className="text-slate-300 font-medium">音画同步策略</span>
-                            <span className="text-slate-400">
+                            <span className="text-slate-400 tabular-nums">
                               目标预读 {(activeSyncProfile.baseLeadMs / 1000).toFixed(1)}s · 分片 {(activeSyncProfile.softSplitMs / 1000).toFixed(1)}s
                             </span>
                           </div>
@@ -8463,7 +8477,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[9px]">
                             <span className="text-slate-300 font-medium">实时唇音偏移（免重载生效）</span>
-                            <span className="font-mono text-sky-300">
+                            <span className="font-mono tabular-nums text-sky-300">
                               {formatSyncOffsetLabel(syncOffsetMs)}
                             </span>
                           </div>

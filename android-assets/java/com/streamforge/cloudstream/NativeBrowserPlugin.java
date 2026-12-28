@@ -4042,6 +4042,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("openAsrThreads", OpenAsrLocalRecognizer.getLastActiveThreads());
         ret.put("openAsrLastInferMs", OpenAsrLocalRecognizer.getLastInferMsStatic());
         ret.put("openAsrLastAvgRtf", (double) OpenAsrLocalRecognizer.getLastAvgRtfStatic());
+        ret.put("openAsrLoadError", OpenAsrLocalRecognizer.getLibraryLoadError());
         // Telegram TinyASR INT4 fields & runtime telemetry
         ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
         ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));

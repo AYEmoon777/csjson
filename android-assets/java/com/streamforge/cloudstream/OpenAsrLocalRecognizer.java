@@ -62,6 +62,7 @@ public final class OpenAsrLocalRecognizer {
     private static volatile Thread sDownloadThread = null;
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
     private static volatile Boolean sLibraryAvailableCache = null;
+    private static volatile String sLibraryLoadError = "";
 
     private static volatile String sLastRuntimeArch = "";
     private static volatile int sLastActiveThreads = 0;
@@ -137,13 +138,31 @@ public final class OpenAsrLocalRecognizer {
         if (cached != null) return cached;
         boolean ok;
         try {
+            // Preload libc++_shared (and optional shared libopenasr_ffi if built in shared fallback mode)
+            try {
+                System.loadLibrary("c++_shared");
+            } catch (Throwable ignored) {
+            }
+            try {
+                System.loadLibrary("openasr_ffi");
+            } catch (Throwable ignored) {
+            }
             System.loadLibrary("openasr_jni");
+            sLibraryLoadError = "";
             ok = true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            String msg = t.getMessage();
+            sLibraryLoadError = (msg != null && !msg.trim().isEmpty())
+                    ? msg.trim()
+                    : t.getClass().getSimpleName();
             ok = false;
         }
         sLibraryAvailableCache = ok;
         return ok;
+    }
+
+    public static String getLibraryLoadError() {
+        return sLibraryLoadError != null ? sLibraryLoadError : "";
     }
 
     public static File getModelDir(Context context) {
