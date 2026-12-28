@@ -7445,11 +7445,11 @@ export const PlaybackPreviewPlayer = forwardRef<
               className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-14 sm:pt-16 pb-6"
               onClick={() => setShowSubtitlePanel(false)}
             >
-              <div className="absolute inset-0 bg-black/45" />
+              <div className="absolute inset-0 bg-black/60" />
               <div
                 data-testid="live-subtitle-toolbar"
                 onClick={(e) => e.stopPropagation()}
-                className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-900/95 backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
+                className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
               >
                 {/* Overlay Header: title + translation ON/OFF switch + close button */}
                 <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
@@ -7484,75 +7484,77 @@ export const PlaybackPreviewPlayer = forwardRef<
                   </div>
                 </div>
               {/* Row 1: Live engine badge + OS auto-adapt readout + 1-tap Cloud Settings + transcript history */}
-              <div className="flex items-center justify-between gap-1.5 min-w-0">
-                <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                  <span className={`h-1.5 w-1.5 rounded-full animate-pulse shrink-0 ${dotColor}`} />
-                  <span className="text-[10.5px] font-medium text-emerald-300 shrink-0">
-                    {subtitleEngine || plan.shortSummary}
-                  </span>
-                  {isNativeSubtitle && subtitleEnginePref === 'auto' && nativeAndroidSdk > 0 && (
-                    <span className="hidden xs:inline-flex items-center rounded bg-white/5 border border-white/10 px-1 py-0.5 text-[9px] text-slate-300 shrink-0">
-                      {nativeAndroidSdk >= 33 ? `${plan.osTag} 智能` : `${plan.osTag} 兼容`}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1.5 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <span className={`h-1.5 w-1.5 rounded-full animate-pulse shrink-0 ${dotColor}`} />
+                    <span className="text-[10.5px] font-medium text-emerald-300 truncate">
+                      {subtitleEngine || plan.shortSummary}
                     </span>
-                  )}
-                  {(() => {
-                    const rawNotice = subtitleModelState.downloading
-                      ? subtitleModelState.status
-                      : subtitleStatus;
-                    // Suppress routine listening/calibration chatter so the toolbar stays calm & unobtrusive
-                    const isRoutineSyncChatter =
-                      !subtitleModelState.downloading &&
-                      /(监听|校准|预缓冲|正在实时识别)/.test(rawNotice || '');
-                    if (!rawNotice || isRoutineSyncChatter) return null;
-                    return (
-                      <span className="text-[10px] text-slate-400 truncate">
-                        · {rawNotice}
+                    {isNativeSubtitle && subtitleEnginePref === 'auto' && nativeAndroidSdk > 0 && (
+                      <span className="hidden xs:inline-flex items-center rounded bg-white/5 border border-white/10 px-1 py-0.5 text-[9px] text-slate-300 shrink-0">
+                        {nativeAndroidSdk >= 33 ? `${plan.osTag} 智能` : `${plan.osTag} 兼容`}
                       </span>
-                    );
-                  })()}
-                </div>
+                    )}
+                  </div>
 
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="subtitle-cloud-settings-btn"
-                    onClick={() => {
-                      setShowCloudSettings((v) => {
-                        const next = !v;
-                        if (next) {
-                          setCloudBackendInput(getApiBaseUrl());
-                          setCloudBackendHint(null);
-                        }
-                        return next;
-                      });
-                    }}
-                    title="一键配置免费公益云端或自建云端字幕接口"
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
-                      showCloudSettings
-                        ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
-                        : showCloudMissingNotice
-                          ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="subtitle-cloud-settings-btn"
+                      onClick={() => {
+                        setShowCloudSettings((v) => {
+                          const next = !v;
+                          if (next) {
+                            setCloudBackendInput(getApiBaseUrl());
+                            setCloudBackendHint(null);
+                          }
+                          return next;
+                        });
+                      }}
+                      title="一键配置免费公益云端或自建云端字幕接口"
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
+                        showCloudSettings
+                          ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
+                          : showCloudMissingNotice
+                            ? 'bg-amber-500/20 border-amber-400/40 text-amber-200'
+                            : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <Settings2 className="h-3 w-3" />
+                      <span>云端设置</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSubtitleHistory((v) => !v)}
+                      title="查看与复制最近识别的双语字幕记录"
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] tabular-nums transition-colors shrink-0 ${
+                        showSubtitleHistory
+                          ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
                           : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <Settings2 className="h-3 w-3" />
-                    <span>云端设置</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowSubtitleHistory((v) => !v)}
-                    title="查看与复制最近识别的双语字幕记录"
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] transition-colors shrink-0 ${
-                      showSubtitleHistory
-                        ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
-                        : 'bg-slate-800/90 border-white/10 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    <ScrollText className="h-3 w-3" />
-                    <span>{subtitleHistory.length}</span>
-                  </button>
+                      }`}
+                    >
+                      <ScrollText className="h-3 w-3" />
+                      <span>{subtitleHistory.length}</span>
+                    </button>
+                  </div>
                 </div>
+                {(() => {
+                  const rawNotice = subtitleModelState.downloading
+                    ? subtitleModelState.status
+                    : subtitleStatus;
+                  // Suppress routine listening/calibration chatter so the toolbar stays calm & unobtrusive
+                  const isRoutineSyncChatter =
+                    !subtitleModelState.downloading &&
+                    /(监听|校准|预缓冲|正在实时识别)/.test(rawNotice || '');
+                  if (!rawNotice || isRoutineSyncChatter) return null;
+                  return (
+                    <div className="text-[9.5px] leading-snug text-slate-400 pl-3 break-words">
+                      {rawNotice}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Row 2: Engine selector (Auto / Local / Cloud) + Display mode + Font size */}
@@ -8273,16 +8275,17 @@ export const PlaybackPreviewPlayer = forwardRef<
                           })}
                         </div>
                         {subtitleModelState.openAsrAvailable ? (
-                          <div className="text-[8.5px] leading-snug text-emerald-300/90">
-                            已内置 OpenASR arm64 原生推理库，下载任意量化包即可离线直连推理。
+                          <div className="flex items-center gap-1.5 rounded bg-emerald-950/55 border border-emerald-500/25 px-2 py-1 text-[8.5px] leading-snug text-emerald-200">
+                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />
+                            <span>已内置 OpenASR arm64 原生推理库，下载任意量化包即可离线直连推理。</span>
                           </div>
                         ) : (
-                          <div className="space-y-0.5 text-[8.5px] leading-snug text-amber-300/90">
+                          <div className="space-y-1 rounded bg-amber-950/55 border border-amber-500/25 px-2 py-1 text-[8.5px] leading-snug text-amber-200/95">
                             <div>
                               当前设备/APK 未内置 OpenASR arm64 原生库，启用时将自动回退 SenseVoice ONNX。
                             </div>
                             {subtitleModelState.openAsrLoadError && (
-                              <div className="font-mono text-[8px] text-amber-200/75 break-all">
+                              <div className="font-mono text-[8px] text-amber-200/80 break-all">
                                 诊断: {subtitleModelState.openAsrLoadError}
                               </div>
                             )}

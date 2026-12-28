@@ -330,8 +330,11 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('libopenasr_jni.so'));
   assert.ok(buildApkYml.includes('openasr-jni'));
   assert.ok(buildApkYml.includes('cargo-android.sh'));
+  assert.ok(buildApkYml.includes('ANDROID_PLATFORM="android-24"'));
+  assert.ok(buildApkYml.includes('LIBOPUS_ANDROID_PLATFORM="24"'));
   assert.ok(buildApkYml.includes('libopenasr_ffi.so'));
   assert.ok(buildApkYml.includes('libc++_shared.so'));
+  assert.ok(buildApkYml.includes('lib/arm64-v8a/libopenasr_jni.so'));
   assert.ok(!buildApkYml.includes('-x c android-assets/native/openasr-jni/openasr_jni.c'));
   assert.ok(openAsrJava.includes('getLibraryLoadError'));
 
