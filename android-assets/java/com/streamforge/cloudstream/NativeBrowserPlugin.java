@@ -4608,13 +4608,18 @@ public class NativeBrowserPlugin extends Plugin {
                 ? (float) Math.max(0.0, Math.min(1.0, call.getDouble("alpha", 1.0)))
                 : 1.0f;
 
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
-                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, alpha);
-            }
-        });
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+            FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, alpha);
+        } else {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+                    FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, alpha);
+                }
+            });
+        }
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);

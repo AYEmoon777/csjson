@@ -365,9 +365,9 @@ export function computeYoutubeTransitionFrame(params: {
  */
 export function computeCompanionListMotion(progress: number): CompanionListMotion {
   const t = clamp01(progress);
-  const fadeWindow = 0.56;
+  const fadeWindow = 0.42;
   const normFade = clamp01(t / fadeWindow);
-  const opacity = normFade >= 1 ? 0 : Math.max(0, 1 - Math.pow(normFade, 1.25));
+  const opacity = normFade >= 1 ? 0 : Math.max(0, 1 - normFade);
   const translateY = Math.round(Math.min(1, t / 0.72) * 52 * 10) / 10;
   return {
     translateY,

@@ -703,12 +703,16 @@ public class FloatingPipService extends Service {
     ) {
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return false;
-        inst.mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha);
-            }
-        });
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha);
+        } else {
+            inst.mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha);
+                }
+            });
+        }
         return true;
     }
 
@@ -1036,6 +1040,7 @@ public class FloatingPipService extends Service {
     private int lastBgFillColor = 0;
     private int lastBgStrokeColor = -1;
     private int lastBgRadiusDp = -1;
+    private int lastDockedElevationDp = -1;
     private int lastWmX = Integer.MIN_VALUE;
     private int lastWmY = Integer.MIN_VALUE;
     private int lastWmW = -1;
@@ -1620,9 +1625,15 @@ public class FloatingPipService extends Service {
         }
         if (docked) {
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            applyRootBackgroundCached(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp));
+            int safeDockRadius = Math.max(0, dockRadiusDp);
+            int dockedStroke = safeDockRadius >= 8 ? Color.parseColor("#38FFFFFF") : Color.TRANSPARENT;
+            applyRootBackgroundCached(Color.BLACK, dockedStroke, safeDockRadius);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                rootView.setElevation(0f);
+                int targetElevDp = safeDockRadius >= 8 ? 10 : 0;
+                if (lastDockedElevationDp != targetElevDp) {
+                    lastDockedElevationDp = targetElevDp;
+                    rootView.setElevation(dp(targetElevDp));
+                }
                 rootView.setClipToOutline(true);
             }
             if (hudLayer != null) {
@@ -1644,6 +1655,7 @@ public class FloatingPipService extends Service {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             applyRootBackgroundCached(Color.BLACK, Color.parseColor("#40FFFFFF"), 14);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                lastDockedElevationDp = -1;
                 rootView.setElevation(dp(14));
                 rootView.setClipToOutline(true);
             }
@@ -1714,7 +1726,17 @@ public class FloatingPipService extends Service {
             rootView.setAlpha(clampedAlpha);
         }
         rootView.setVisibility(View.VISIBLE);
-        applyRootBackgroundCached(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp));
+        int safeRadius = Math.max(0, radiusDp);
+        int dockedStroke = safeRadius >= 8 ? Color.parseColor("#38FFFFFF") : Color.TRANSPARENT;
+        applyRootBackgroundCached(Color.BLACK, dockedStroke, safeRadius);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            int targetElevDp = safeRadius >= 8 ? 10 : 0;
+            if (lastDockedElevationDp != targetElevDp) {
+                lastDockedElevationDp = targetElevDp;
+                rootView.setElevation(dp(targetElevDp));
+            }
+            rootView.setClipToOutline(true);
+        }
         if (textureView != null) {
             ViewGroup.LayoutParams lp = textureView.getLayoutParams();
             int targetTexH = Math.max(height, dockFullH);
@@ -6020,6 +6042,7 @@ public class FloatingPipService extends Service {
         lastBgFillColor = 0;
         lastBgStrokeColor = -1;
         lastBgRadiusDp = -1;
+        lastDockedElevationDp = -1;
     }
 
     private void stopSelfClean() {

@@ -731,6 +731,13 @@ export const PlaybackPreviewPlayer = forwardRef<
   const canLaunchPhoneOverlay =
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
+  // When native ExoPlayer actively owns the docked video frame, keep WebView backing transparent
+  // so no dark rectangle/shadow can ever lag behind or separate from the native video surface during drags.
+  const nativeOverlayOwnsFrame =
+    useSingleNativeEngine && status === 'ready' && !isPhoneOverlayActive && !errorMsg;
+  const nativeOverlayNeedsBackdrop =
+    nativeOverlayOwnsFrame && (controlsVisible || showSubtitlePanel);
+
   // When native ExoPlayer is docked on top of WebView, soften its alpha while controls/panels/scrubbing/seeking
   // are visible so React's controls, scrub time bubble, +-10s feedback, and buffering badge shine crisply through.
   const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
@@ -790,9 +797,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [isFloating]);
 
-  // Coalesce native ExoPlayer bounds IPC to at most 1 call per animation frame (zero bridge flooding)
+  // Sync native ExoPlayer bounds immediately during pointer/rAF motion (or coalesced to 1 rAF when idle)
   const flushNativeBoundsMath = useCallback(
-    (rect: NativeDockRect) => {
+    (rect: NativeDockRect, immediate = false) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
         return;
       }
@@ -802,18 +809,32 @@ export const PlaybackPreviewPlayer = forwardRef<
         visible: rect.visible && visState.visible,
         alpha: rect.visible && visState.visible ? (rect.alpha ?? visState.alpha) : 0,
       };
+      const sendNow = (r: NativeDockRect) => {
+        if (!nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
+        const alphaKey = Math.round((r.alpha ?? 1) * 100);
+        const radiusKey = Math.max(0, Math.round(r.radiusDp || 0));
+        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${radiusKey},${r.visible ? 1 : 0},${alphaKey}`;
+        if (key === lastSentDockKeyRef.current) return;
+        lastSentDockKeyRef.current = key;
+        updateNativeFloatingPipBounds(r);
+      };
+      if (immediate) {
+        if (nativeRectRafRef.current !== null) {
+          window.cancelAnimationFrame(nativeRectRafRef.current);
+          nativeRectRafRef.current = null;
+        }
+        pendingNativeRectRef.current = null;
+        sendNow(mergedRect);
+        return;
+      }
       pendingNativeRectRef.current = mergedRect;
       if (nativeRectRafRef.current !== null) return;
       nativeRectRafRef.current = window.requestAnimationFrame(() => {
         nativeRectRafRef.current = null;
         const r = pendingNativeRectRef.current;
         pendingNativeRectRef.current = null;
-        if (!r || !nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
-        const alphaKey = Math.round((r.alpha ?? 1) * 100);
-        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${r.visible ? 1 : 0},${alphaKey}`;
-        if (key === lastSentDockKeyRef.current) return;
-        lastSentDockKeyRef.current = key;
-        updateNativeFloatingPipBounds(r);
+        if (!r) return;
+        sendNow(r);
       });
     },
     [useSingleNativeEngine]
@@ -826,7 +847,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       const rect = computeDockRect();
       const alphaKey = Math.round((rect.alpha ?? 1) * 100);
-      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.visible ? 1 : 0},${alphaKey}`;
+      const radiusKey = Math.max(0, Math.round(rect.radiusDp || 0));
+      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${radiusKey},${rect.visible ? 1 : 0},${alphaKey}`;
       if (!force && key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
       updateNativeFloatingPipBounds(rect);
@@ -1302,7 +1324,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           offsetY: 0,
           radiusDp: Math.round(target.borderRadius || 0),
           visible: w > 8 && h > 8,
-        });
+        }, true);
       }
     },
     [isFullscreen, useSingleNativeEngine, flushNativeBoundsMath]
@@ -1351,7 +1373,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           offsetY: 0,
           radiusDp: 14,
           visible: true,
-        });
+        }, true);
       }
     },
     [isFullscreen, useSingleNativeEngine, flushNativeBoundsMath]
@@ -1385,7 +1407,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           offsetY: 0,
           radiusDp: 12,
           visible: true,
-        });
+        }, true);
       }
     },
     [isFullscreen, applyMiniPixelRect, useSingleNativeEngine, flushNativeBoundsMath]
@@ -1403,6 +1425,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     cardRef.current.style.borderRadius = '';
     cardRef.current.style.boxShadow = '';
     cardRef.current.style.willChange = '';
+    cardRef.current.removeAttribute('data-yt-dragging');
     applyAspectRatio();
     if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
       scheduleDockedBoundsSync();
@@ -1714,6 +1737,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           onFloatingChange?.(true, 'user');
           onViewModeChangeRef.current?.('mini');
         }
+        cardRef.current?.removeAttribute('data-yt-dragging');
         setIsYtTransitioning(false);
       };
 
@@ -1730,6 +1754,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
       if (cardRef.current) {
         cardRef.current.style.willChange = 'transform';
+        cardRef.current.setAttribute('data-yt-dragging', 'true');
       }
 
       const step = (now: number) => {
@@ -1743,6 +1768,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           ytAnimRafRef.current = null;
           if (cardRef.current) {
             cardRef.current.style.willChange = 'auto';
+            cardRef.current.removeAttribute('data-yt-dragging');
           }
           settleState();
         }
@@ -1791,6 +1817,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
       if (cardRef.current) {
         cardRef.current.style.willChange = 'transform';
+        cardRef.current.setAttribute('data-yt-dragging', 'true');
       }
 
       const tick = (now: number) => {
@@ -1816,6 +1843,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           springRafRef.current = null;
           if (cardRef.current) {
             cardRef.current.style.willChange = 'auto';
+            cardRef.current.removeAttribute('data-yt-dragging');
           }
           const settledRect: PipRect = {
             x: Math.round(targetX),
@@ -5868,6 +5896,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
             hideControlsNow();
+            cardRef.current?.setAttribute('data-yt-dragging', 'true');
           }
           if (!drag.moved) return;
           // Allow free docking near ANY screen edge (top/bottom/left/right) with rubber-band resistance past edges
@@ -5984,6 +6013,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             hideControlsNow();
             if (cardRef.current) {
               cardRef.current.style.willChange = 'transform';
+              cardRef.current.setAttribute('data-yt-dragging', 'true');
             }
           } else {
             return;
@@ -6155,16 +6185,24 @@ export const PlaybackPreviewPlayer = forwardRef<
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
-            ? `fixed inset-0 z-[90] h-full w-full ${
-                youtubeMode ? 'bg-transparent' : 'bg-black'
+            ? `group fixed inset-0 z-[90] h-full w-full ${
+                youtubeMode || nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
               } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
-              ? `fixed top-0 left-0 z-50 bg-black text-white overflow-hidden border-0 focus:outline-none touch-none ${
-                  isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+              ? `group fixed top-0 left-0 z-50 ${
+                  nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                } text-white overflow-hidden border-0 focus:outline-none touch-none ${
+                  isFloating && !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
-                ? 'fixed z-50 rounded-xl border-0 bg-black text-white overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus:outline-none touch-none'
-                : 'rounded-xl border-0 bg-black text-white overflow-hidden focus:outline-none'
+                ? `group fixed z-50 rounded-xl border-0 ${
+                    nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                  } text-white overflow-hidden ${
+                    !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+                  } focus:outline-none touch-none`
+                : `group rounded-xl border-0 ${
+                    nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                  } text-white overflow-hidden focus:outline-none`
         }
       >
 
@@ -6365,12 +6403,30 @@ export const PlaybackPreviewPlayer = forwardRef<
               }}
               className={
                 isFullscreen
-                  ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]'
+                  ? `relative ${
+                      nativeOverlayOwnsFrame
+                        ? nativeOverlayNeedsBackdrop
+                          ? 'bg-slate-950/55'
+                          : 'bg-transparent'
+                        : 'bg-black'
+                    } shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]`
                   : youtubeMode
-                    ? `relative w-full h-full bg-black overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
+                    ? `relative w-full h-full ${
+                        nativeOverlayOwnsFrame
+                          ? nativeOverlayNeedsBackdrop
+                            ? 'bg-slate-950/55'
+                            : 'bg-transparent'
+                          : 'bg-black'
+                      } overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
                       }`
-                    : `relative w-full aspect-video bg-black overflow-hidden select-none touch-none ${
+                    : `relative w-full aspect-video ${
+                        nativeOverlayOwnsFrame
+                          ? nativeOverlayNeedsBackdrop
+                            ? 'bg-slate-950/55'
+                            : 'bg-transparent'
+                          : 'bg-black'
+                      } overflow-hidden select-none touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
                       }`
               }
@@ -6393,7 +6449,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             ) : (
               <div
                 data-testid="native-dock-slot"
-                className="relative w-full h-full bg-slate-950 overflow-hidden flex items-center justify-center"
+                className={`relative w-full h-full ${
+                  nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-slate-950'
+                } overflow-hidden flex items-center justify-center`}
               >
                 {status === 'loading' && !isPhoneOverlayActive && (
                   <>
@@ -6720,7 +6778,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             {!pendingMode && isFloating && !isYtTransitioning && !isFullscreen && !errorMsg && !isPhoneOverlayActive && !isSystemPip && (
               <div
                 data-testid="mini-persistent-controls"
-                className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-1.5"
+                className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between p-1.5 transition-opacity duration-100 group-data-[yt-dragging=true]:opacity-0"
               >
                 <button
                   type="button"
@@ -7419,7 +7477,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     window.addEventListener('pointercancel', finish, { passive: true });
                   }}
                   onClick={(e) => e.stopPropagation()}
-                  className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none transition-opacity duration-150 ${
+                  className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none transition-opacity duration-100 group-data-[yt-dragging=true]:opacity-0 group-data-[yt-dragging=true]:pointer-events-none ${
                     isSpeedBoost2x ||
                     (status === 'loading' && !canEdgeScrub) ||
                     (isWebBuffering && !edgeScrubbing)
