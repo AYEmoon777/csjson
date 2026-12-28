@@ -1,6 +1,7 @@
 package com.streamforge.cloudstream;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.SystemClock;
 
 import java.io.BufferedInputStream;
@@ -63,6 +64,11 @@ public final class OpenAsrLocalRecognizer {
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
     private static volatile Boolean sLibraryAvailableCache = null;
     private static volatile String sLibraryLoadError = "";
+    private static volatile Context sLastAppContext = null;
+    private static final String PROBE_PREFS = "sf_native_probe_v1";
+    private static final String KEY_OPENASR_PROBING = "openasr_probing";
+    private static final String KEY_OPENASR_BLOCKED = "openasr_blocked";
+    private static final String KEY_OPENASR_VERSION = "openasr_ver";
 
     private static volatile String sLastRuntimeArch = "";
     private static volatile int sLastActiveThreads = 0;
@@ -133,9 +139,65 @@ public final class OpenAsrLocalRecognizer {
         }
     }
 
+    public static boolean isLibraryPackaged(Context context) {
+        if (context == null) return false;
+        try {
+            Context appCtx = context.getApplicationContext();
+            if (appCtx == null) appCtx = context;
+            sLastAppContext = appCtx;
+            String nativeDir = appCtx.getApplicationInfo().nativeLibraryDir;
+            if (nativeDir == null || nativeDir.isEmpty()) return false;
+            return new File(nativeDir, "libopenasr_jni.so").isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static boolean isLibraryAvailable() {
+        return isLibraryAvailable(sLastAppContext);
+    }
+
+    public static boolean isLibraryAvailable(Context context) {
         Boolean cached = sLibraryAvailableCache;
         if (cached != null) return cached;
+        Context appCtx = context != null ? context.getApplicationContext() : sLastAppContext;
+        if (appCtx != null) {
+            sLastAppContext = appCtx;
+        }
+        if (appCtx != null && !isLibraryPackaged(appCtx)) {
+            sLibraryLoadError = "未打包 libopenasr_jni.so";
+            sLibraryAvailableCache = false;
+            return false;
+        }
+        SharedPreferences prefs = null;
+        String currentVer = "";
+        if (appCtx != null) {
+            try {
+                prefs = appCtx.getSharedPreferences(PROBE_PREFS, Context.MODE_PRIVATE);
+                currentVer = CrashLogManager.getAppVersion(appCtx);
+                String savedVer = prefs.getString(KEY_OPENASR_VERSION, "");
+                if (!currentVer.equals(savedVer)) {
+                    prefs.edit()
+                            .putString(KEY_OPENASR_VERSION, currentVer)
+                            .putBoolean(KEY_OPENASR_PROBING, false)
+                            .putBoolean(KEY_OPENASR_BLOCKED, false)
+                            .commit();
+                } else if (prefs.getBoolean(KEY_OPENASR_BLOCKED, false) || prefs.getBoolean(KEY_OPENASR_PROBING, false)) {
+                    prefs.edit()
+                            .putBoolean(KEY_OPENASR_PROBING, false)
+                            .putBoolean(KEY_OPENASR_BLOCKED, true)
+                            .commit();
+                    sLibraryLoadError = "检测到上次加载 libopenasr_jni.so 触发底层崩溃，已自动禁用以保护应用";
+                    sLibraryAvailableCache = false;
+                    return false;
+                }
+                prefs.edit()
+                        .putString(KEY_OPENASR_VERSION, currentVer)
+                        .putBoolean(KEY_OPENASR_PROBING, true)
+                        .commit();
+            } catch (Throwable ignored) {
+            }
+        }
         boolean ok;
         try {
             // Preload libc++_shared (and optional shared libopenasr_ffi if built in shared fallback mode)
@@ -156,6 +218,13 @@ public final class OpenAsrLocalRecognizer {
                     ? msg.trim()
                     : t.getClass().getSimpleName();
             ok = false;
+        } finally {
+            if (prefs != null) {
+                try {
+                    prefs.edit().putBoolean(KEY_OPENASR_PROBING, false).commit();
+                } catch (Throwable ignored) {
+                }
+            }
         }
         sLibraryAvailableCache = ok;
         return ok;
@@ -443,7 +512,7 @@ public final class OpenAsrLocalRecognizer {
                 release();
             }
             lastInitError = "";
-            if (!isLibraryAvailable()) {
+            if (!isLibraryAvailable(context)) {
                 lastInitError = "当前安装包未打包 OpenASR 原生库 (libopenasr_jni.so，仅支持 arm64-v8a)";
                 return false;
             }

@@ -3964,7 +3964,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     });
   }
 
-  async function handleOpenNativeComposeAsrPanel() {
+  async function handleOpenNativeComposeAsrPanel(opts?: { defaultSubtitleEnabled?: boolean }) {
+    const initialEnabled =
+      typeof opts?.defaultSubtitleEnabled === 'boolean'
+        ? opts.defaultSubtitleEnabled
+        : subtitleEnabled;
     const res = await openNativeAsrControlPanel({
       model: subtitleLocalModel,
       precision: senseVoicePrecision,
@@ -3974,8 +3978,16 @@ export const PlaybackPreviewPlayer = forwardRef<
       vadMode,
       syncStrategy,
       githubRepo: loadSavedUpdateRepo(),
+      subtitleEnabled: initialEnabled,
+      enginePref: subtitleEnginePref,
+      subtitleMode,
+      subtitleFontSize,
+      karaokeEnabled: subtitleKaraokeEnabled,
     });
-    if (res?.updated) {
+    if (!res) {
+      return false;
+    }
+    if (res.updated) {
       if (res.model) setSubtitleLocalModel(res.model);
       if (res.precision) setSenseVoicePrecision(res.precision);
       if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
@@ -3983,6 +3995,22 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (res.asrLanguage) setAsrLanguage(res.asrLanguage);
       if (res.vadMode) setVadMode(res.vadMode);
       if (res.syncStrategy) setSyncStrategy(res.syncStrategy);
+      if (res.enginePref) setSubtitleEnginePref(res.enginePref);
+      if (res.subtitleMode) setSubtitleMode(res.subtitleMode);
+      if (res.subtitleFontSize) setSubtitleFontSize(res.subtitleFontSize);
+      if (typeof res.karaokeEnabled === 'boolean') setSubtitleKaraokeEnabled(res.karaokeEnabled);
+      if (typeof res.subtitleEnabled === 'boolean') {
+        setSubtitleEnabled(res.subtitleEnabled);
+        if (!res.subtitleEnabled) {
+          setShowSubtitleHistory(false);
+          setShowCloudSettings(false);
+          setSubtitleJa('');
+          setSubtitleZh('');
+          setSubtitleStatus('');
+          solidSubtitleStoreRef.current?.setKaraoke(null);
+          setSubtitleVisible(false);
+        }
+      }
     }
     const info = await manageNativeSubtitleModel('status');
     if (info) {
@@ -4039,6 +4067,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         lowRamForFp32: Boolean(info.lowRamForFp32),
       });
     }
+    return true;
   }
 
   async function handleOpenNativeComposePlayer() {
@@ -6826,6 +6855,18 @@ export const PlaybackPreviewPlayer = forwardRef<
                       onClick={(e) => {
                         e.stopPropagation();
                         revealControlsBriefly();
+                        if (isNativeAsrControlAvailable()) {
+                          setShowSubtitlePanel(false);
+                          void handleOpenNativeComposeAsrPanel({
+                            defaultSubtitleEnabled: !subtitleEnabled ? true : subtitleEnabled,
+                          }).then((opened) => {
+                            if (!opened) {
+                              if (!subtitleEnabled) setSubtitleEnabled(true);
+                              setShowSubtitlePanel(true);
+                            }
+                          });
+                          return;
+                        }
                         if (!subtitleEnabled) {
                           setSubtitleEnabled(true);
                           setShowSubtitlePanel(true);

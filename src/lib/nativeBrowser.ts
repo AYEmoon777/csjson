@@ -383,6 +383,11 @@ interface NativeBrowserPluginInterface {
     vadMode?: AsrVadMode;
     syncStrategy?: AsrSyncStrategy;
     githubRepo?: string;
+    subtitleEnabled?: boolean;
+    enginePref?: 'auto' | 'local' | 'cloud';
+    subtitleMode?: 'bilingual' | 'zh' | 'ja';
+    subtitleFontSize?: 'sm' | 'md' | 'lg';
+    karaokeEnabled?: boolean;
   }) => Promise<{
     updated?: boolean;
     model?: SubtitleLocalModel;
@@ -392,6 +397,11 @@ interface NativeBrowserPluginInterface {
     asrLanguage?: AsrLanguage;
     vadMode?: AsrVadMode;
     syncStrategy?: AsrSyncStrategy;
+    subtitleEnabled?: boolean;
+    enginePref?: 'auto' | 'local' | 'cloud';
+    subtitleMode?: 'bilingual' | 'zh' | 'ja';
+    subtitleFontSize?: 'sm' | 'md' | 'lg';
+    karaokeEnabled?: boolean;
   } | null>;
   openNativeComposePlayer?: (options: {
     url: string;
@@ -2217,6 +2227,11 @@ export interface NativeAsrControlResult {
   asrLanguage?: AsrLanguage;
   vadMode?: AsrVadMode;
   syncStrategy?: AsrSyncStrategy;
+  subtitleEnabled?: boolean;
+  enginePref?: 'auto' | 'local' | 'cloud';
+  subtitleMode?: 'bilingual' | 'zh' | 'ja';
+  subtitleFontSize?: 'sm' | 'md' | 'lg';
+  karaokeEnabled?: boolean;
 }
 
 export function isNativeAsrControlAvailable(): boolean {
@@ -2233,6 +2248,11 @@ export async function openNativeAsrControlPanel(options?: {
   vadMode?: AsrVadMode;
   syncStrategy?: AsrSyncStrategy;
   githubRepo?: string;
+  subtitleEnabled?: boolean;
+  enginePref?: 'auto' | 'local' | 'cloud';
+  subtitleMode?: 'bilingual' | 'zh' | 'ja';
+  subtitleFontSize?: 'sm' | 'md' | 'lg';
+  karaokeEnabled?: boolean;
 }): Promise<NativeAsrControlResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.openNativeAsrControl !== 'function') {
@@ -2248,6 +2268,11 @@ export async function openNativeAsrControlPanel(options?: {
       ...(options?.vadMode ? { vadMode: options.vadMode } : {}),
       ...(options?.syncStrategy ? { syncStrategy: options.syncStrategy } : {}),
       ...(options?.githubRepo ? { githubRepo: options.githubRepo } : {}),
+      ...(typeof options?.subtitleEnabled === 'boolean' ? { subtitleEnabled: options.subtitleEnabled } : {}),
+      ...(options?.enginePref ? { enginePref: options.enginePref } : {}),
+      ...(options?.subtitleMode ? { subtitleMode: options.subtitleMode } : {}),
+      ...(options?.subtitleFontSize ? { subtitleFontSize: options.subtitleFontSize } : {}),
+      ...(typeof options?.karaokeEnabled === 'boolean' ? { karaokeEnabled: options.karaokeEnabled } : {}),
     });
     if (!res) return null;
     return {
@@ -2261,6 +2286,11 @@ export async function openNativeAsrControlPanel(options?: {
       ...(res.asrLanguage ? { asrLanguage: res.asrLanguage } : {}),
       ...(res.vadMode ? { vadMode: res.vadMode } : {}),
       ...(res.syncStrategy ? { syncStrategy: res.syncStrategy } : {}),
+      ...(typeof res.subtitleEnabled === 'boolean' ? { subtitleEnabled: res.subtitleEnabled } : {}),
+      ...(res.enginePref ? { enginePref: res.enginePref } : {}),
+      ...(res.subtitleMode ? { subtitleMode: res.subtitleMode } : {}),
+      ...(res.subtitleFontSize ? { subtitleFontSize: res.subtitleFontSize } : {}),
+      ...(typeof res.karaokeEnabled === 'boolean' ? { karaokeEnabled: res.karaokeEnabled } : {}),
     };
   } catch {
     return null;

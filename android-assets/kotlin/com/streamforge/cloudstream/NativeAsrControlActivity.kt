@@ -39,6 +39,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -59,7 +60,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -78,6 +81,11 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val EXTRA_VAD_MODE = "vadMode"
         const val EXTRA_SYNC_STRATEGY = "syncStrategy"
         const val EXTRA_GITHUB_REPO = "githubRepo"
+        const val EXTRA_SUBTITLE_ENABLED = "subtitleEnabled"
+        const val EXTRA_ENGINE_PREF = "enginePref"
+        const val EXTRA_SUBTITLE_MODE = "subtitleMode"
+        const val EXTRA_SUBTITLE_FONT_SIZE = "subtitleFontSize"
+        const val EXTRA_KARAOKE_ENABLED = "karaokeEnabled"
 
         const val RESULT_MODEL = "model"
         const val RESULT_PRECISION = "precision"
@@ -86,6 +94,11 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val RESULT_ASR_LANGUAGE = "asrLanguage"
         const val RESULT_VAD_MODE = "vadMode"
         const val RESULT_SYNC_STRATEGY = "syncStrategy"
+        const val RESULT_SUBTITLE_ENABLED = "subtitleEnabled"
+        const val RESULT_ENGINE_PREF = "enginePref"
+        const val RESULT_SUBTITLE_MODE = "subtitleMode"
+        const val RESULT_SUBTITLE_FONT_SIZE = "subtitleFontSize"
+        const val RESULT_KARAOKE_ENABLED = "karaokeEnabled"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,6 +126,18 @@ class NativeAsrControlActivity : ComponentActivity() {
             intent.getStringExtra(EXTRA_SYNC_STRATEGY) ?: LiveSubtitleEngine.SYNC_STRATEGY_AUTO
         )
         val githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
+        val showDisplayControls = intent.hasExtra(EXTRA_SUBTITLE_ENABLED)
+        val initialSubtitleEnabled = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, false)
+        val initialEnginePref = LiveSubtitleEngine.normalizeEnginePreference(
+            intent.getStringExtra(EXTRA_ENGINE_PREF) ?: LiveSubtitleEngine.PREF_AUTO
+        )
+        val initialSubtitleMode = intent.getStringExtra(EXTRA_SUBTITLE_MODE)?.takeIf {
+            it == "bilingual" || it == "zh" || it == "ja"
+        } ?: "bilingual"
+        val initialSubtitleFontSize = intent.getStringExtra(EXTRA_SUBTITLE_FONT_SIZE)?.takeIf {
+            it == "sm" || it == "md" || it == "lg"
+        } ?: "md"
+        val initialKaraokeEnabled = intent.getBooleanExtra(EXTRA_KARAOKE_ENABLED, true)
 
         setContent {
             StreamForgeM3Theme {
@@ -125,11 +150,17 @@ class NativeAsrControlActivity : ComponentActivity() {
                     initialVadMode = initialVadMode,
                     initialSyncStrategy = initialSyncStrategy,
                     githubRepo = githubRepo,
+                    showDisplayControls = showDisplayControls,
+                    initialSubtitleEnabled = initialSubtitleEnabled,
+                    initialEnginePref = initialEnginePref,
+                    initialSubtitleMode = initialSubtitleMode,
+                    initialSubtitleFontSize = initialSubtitleFontSize,
+                    initialKaraokeEnabled = initialKaraokeEnabled,
                     onCancel = {
                         setResult(Activity.RESULT_CANCELED)
                         finish()
                     },
-                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy ->
+                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, subMode, subFontSize, karaokeEnabled ->
                         val result = Intent().apply {
                             putExtra(RESULT_MODEL, model)
                             putExtra(RESULT_PRECISION, precision)
@@ -138,6 +169,13 @@ class NativeAsrControlActivity : ComponentActivity() {
                             putExtra(RESULT_ASR_LANGUAGE, language)
                             putExtra(RESULT_VAD_MODE, vadMode)
                             putExtra(RESULT_SYNC_STRATEGY, syncStrategy)
+                            if (showDisplayControls) {
+                                putExtra(RESULT_SUBTITLE_ENABLED, subEnabled)
+                                putExtra(RESULT_ENGINE_PREF, enginePref)
+                                putExtra(RESULT_SUBTITLE_MODE, subMode)
+                                putExtra(RESULT_SUBTITLE_FONT_SIZE, subFontSize)
+                                putExtra(RESULT_KARAOKE_ENABLED, karaokeEnabled)
+                            }
                         }
                         setResult(Activity.RESULT_OK, result)
                         finish()
@@ -245,7 +283,7 @@ private fun readNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapsh
         sherpaProvider = SherpaLocalRecognizer.getLastActiveProvider() ?: "",
         sherpaThreads = SherpaLocalRecognizer.getLastActiveThreads(),
         sherpaInferMs = SherpaLocalRecognizer.getLastInferMsStatic(),
-        openAsrAvailable = OpenAsrLocalRecognizer.isLibraryAvailable(),
+        openAsrAvailable = OpenAsrLocalRecognizer.isLibraryPackaged(ctx),
         openAsrLoadError = OpenAsrLocalRecognizer.getLibraryLoadError() ?: "",
         openAsrQ4Ready = OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K),
         openAsrQ8Ready = OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0),
@@ -259,7 +297,7 @@ private fun readNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapsh
         openAsrArch = OpenAsrLocalRecognizer.getLastRuntimeArch() ?: "",
         openAsrThreads = OpenAsrLocalRecognizer.getLastActiveThreads(),
         openAsrInferMs = OpenAsrLocalRecognizer.getLastInferMsStatic(),
-        tinyAvailable = TinyAsrLocalRecognizer.isLibraryAvailable(),
+        tinyAvailable = TinyAsrLocalRecognizer.isLibraryPackaged(ctx),
         tinyReady = TinyAsrLocalRecognizer.isModelDownloaded(ctx),
         tinyMb = TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx) / mb,
         tinyDownloading = TinyAsrLocalRecognizer.isDownloading(),
@@ -268,6 +306,53 @@ private fun readNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapsh
         tinyArch = TinyAsrLocalRecognizer.getLastRuntimeArch() ?: "",
         tinyThreads = TinyAsrLocalRecognizer.getLastActiveThreads(),
         tinyInferMs = TinyAsrLocalRecognizer.getLastInferMsStatic(),
+    )
+}
+
+private fun emptyNativeAsrSnapshot(): NativeAsrSnapshot {
+    val abis = Build.SUPPORTED_ABIS
+    val primaryAbi = if (abis != null && abis.isNotEmpty()) abis[0] else "unknown"
+    return NativeAsrSnapshot(
+        ramMb = 0L,
+        primaryAbi = primaryAbi,
+        sherpaAvailable = false,
+        sherpaInt8Ready = false,
+        sherpaFp32Ready = false,
+        sherpaInt8Mb = 0L,
+        sherpaFp32Mb = 0L,
+        animeInt8Ready = false,
+        animeFp32Ready = false,
+        animeInt8Mb = 0L,
+        animeFp32Mb = 0L,
+        sherpaDownloading = false,
+        sherpaProgress = 0,
+        sherpaStatus = "",
+        sherpaProvider = "",
+        sherpaThreads = 0,
+        sherpaInferMs = 0,
+        openAsrAvailable = false,
+        openAsrLoadError = "",
+        openAsrQ4Ready = false,
+        openAsrQ8Ready = false,
+        openAsrFp16Ready = false,
+        openAsrQ4Mb = 0L,
+        openAsrQ8Mb = 0L,
+        openAsrFp16Mb = 0L,
+        openAsrDownloading = false,
+        openAsrProgress = 0,
+        openAsrStatus = "",
+        openAsrArch = "",
+        openAsrThreads = 0,
+        openAsrInferMs = 0,
+        tinyAvailable = false,
+        tinyReady = false,
+        tinyMb = 0L,
+        tinyDownloading = false,
+        tinyProgress = 0,
+        tinyStatus = "",
+        tinyArch = "",
+        tinyThreads = 0,
+        tinyInferMs = 0L,
     )
 }
 
@@ -282,6 +367,12 @@ private fun NativeAsrControlScreen(
     initialVadMode: String,
     initialSyncStrategy: String,
     githubRepo: String,
+    showDisplayControls: Boolean,
+    initialSubtitleEnabled: Boolean,
+    initialEnginePref: String,
+    initialSubtitleMode: String,
+    initialSubtitleFontSize: String,
+    initialKaraokeEnabled: Boolean,
     onCancel: () -> Unit,
     onApplyAndClose: (
         model: String,
@@ -291,6 +382,11 @@ private fun NativeAsrControlScreen(
         language: String,
         vadMode: String,
         syncStrategy: String,
+        subtitleEnabled: Boolean,
+        enginePref: String,
+        subtitleMode: String,
+        subtitleFontSize: String,
+        karaokeEnabled: Boolean,
     ) -> Unit,
 ) {
     val context = LocalContext.current
@@ -301,13 +397,35 @@ private fun NativeAsrControlScreen(
     var selectedLanguage by remember { mutableStateOf(initialLanguage) }
     var selectedVadMode by remember { mutableStateOf(initialVadMode) }
     var selectedSyncStrategy by remember { mutableStateOf(initialSyncStrategy) }
-    var snapshot by remember { mutableStateOf(readNativeAsrSnapshot(context)) }
+    var subtitleEnabled by remember { mutableStateOf(initialSubtitleEnabled) }
+    var enginePref by remember { mutableStateOf(initialEnginePref) }
+    var subtitleMode by remember { mutableStateOf(initialSubtitleMode) }
+    var subtitleFontSize by remember { mutableStateOf(initialSubtitleFontSize) }
+    var karaokeEnabled by remember { mutableStateOf(initialKaraokeEnabled) }
+    var snapshot by remember { mutableStateOf(emptyNativeAsrSnapshot()) }
     var confirmDeleteKey by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         while (true) {
-            snapshot = readNativeAsrSnapshot(context)
-            delay(500L)
+            val next = withContext(Dispatchers.IO) {
+                try {
+                    readNativeAsrSnapshot(context)
+                } catch (t: Throwable) {
+                    CrashLogManager.recordThrowable(
+                        context,
+                        "native_asr_control",
+                        "error",
+                        "readNativeAsrSnapshot",
+                        t,
+                        Thread.currentThread().name,
+                    )
+                    null
+                }
+            }
+            if (next != null) {
+                snapshot = next
+            }
+            delay(650L)
         }
     }
 
@@ -375,13 +493,21 @@ private fun NativeAsrControlScreen(
                                     selectedLanguage,
                                     selectedVadMode,
                                     selectedSyncStrategy,
+                                    subtitleEnabled,
+                                    enginePref,
+                                    subtitleMode,
+                                    subtitleFontSize,
+                                    karaokeEnabled,
                                 )
                             },
                             modifier = Modifier
                                 .weight(2f)
                                 .height(44.dp),
                         ) {
-                            Text("应用并同步到播放器", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (showDisplayControls && subtitleEnabled) "应用并开启翻译" else "应用并同步到播放器",
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
@@ -396,6 +522,117 @@ private fun NativeAsrControlScreen(
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (showDisplayControls) {
+                ElevatedCard(
+                    colors = CardDefaults.elevatedCardColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "实时双语翻译",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = if (subtitleEnabled) "已启用，点击底部应用按钮生效" else "当前已关闭",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = subtitleEnabled,
+                                onCheckedChange = { subtitleEnabled = it },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        Text(
+                            text = "推理模式",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                LiveSubtitleEngine.PREF_AUTO to "自动",
+                                LiveSubtitleEngine.PREF_LOCAL to "本地离线",
+                                LiveSubtitleEngine.PREF_CLOUD to "云端",
+                            ).forEach { (id, label) ->
+                                FilterChip(
+                                    selected = enginePref == id,
+                                    onClick = { enginePref = id },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "字幕显示",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                "bilingual" to "双语",
+                                "zh" to "仅中文",
+                                "ja" to "仅原声",
+                            ).forEach { (id, label) ->
+                                FilterChip(
+                                    selected = subtitleMode == id,
+                                    onClick = { subtitleMode = id },
+                                    label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf(
+                                "sm" to "小字",
+                                "md" to "中字",
+                                "lg" to "大字",
+                            ).forEach { (id, label) ->
+                                FilterChip(
+                                    selected = subtitleFontSize == id,
+                                    onClick = { subtitleFontSize = id },
+                                    label = { Text(label, maxLines = 1) },
+                                )
+                            }
+                            Spacer(modifier = Modifier.weight(1f))
+                            FilterChip(
+                                selected = karaokeEnabled,
+                                onClick = { karaokeEnabled = !karaokeEnabled },
+                                label = { Text("KTV 逐字", maxLines = 1) },
+                            )
+                        }
+                    }
+                }
+            }
+
             if (snapshot.sherpaDownloading) {
                 DownloadProgressCard(
                     title = snapshot.sherpaStatus.ifBlank { "正在下载 SenseVoice (${snapshot.sherpaProgress}%)" },

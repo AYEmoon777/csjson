@@ -49,12 +49,17 @@ export function createSolidSyncTelemetryStore(
   function mount(container: HTMLElement): () => void {
     const node = document.createTextNode(formattedText);
     textNode = node;
-    container.replaceChildren(node);
+    while (container.firstChild) {
+      container.removeChild(container.firstChild);
+    }
+    container.appendChild(node);
     return () => {
       if (textNode === node) {
         textNode = null;
       }
-      container.replaceChildren();
+      while (container.firstChild) {
+        container.removeChild(container.firstChild);
+      }
     };
   }
 

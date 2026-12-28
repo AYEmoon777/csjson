@@ -59,6 +59,15 @@ interface MountedSubtitleView {
  * karaoke ticks mutate only changed character `<span>` classNames in <1µs/frame
  * while reusing a pooled node list with zero runtime allocations.
  */
+function clearAndAppend(container: HTMLElement, child?: Node): void {
+  while (container.firstChild) {
+    container.removeChild(container.firstChild);
+  }
+  if (child) {
+    container.appendChild(child);
+  }
+}
+
 export function createSolidSubtitleOverlayStore(): SolidSubtitleOverlayStore {
   const state: SolidSubtitleOverlaySnapshot = {
     visible: false,
@@ -99,7 +108,7 @@ export function createSolidSubtitleOverlayStore(): SolidSubtitleOverlayStore {
       frag.appendChild(span);
       spans[i] = span;
     }
-    host.replaceChildren(frag);
+    clearAndAppend(host, frag);
     return { text, spans };
   };
 
@@ -233,7 +242,7 @@ export function createSolidSubtitleOverlayStore(): SolidSubtitleOverlayStore {
     cardEl.appendChild(secondaryLine);
     cardEl.appendChild(jaOnlyLine);
     rootEl.appendChild(cardEl);
-    container.replaceChildren(rootEl);
+    clearAndAppend(container, rootEl);
 
     view = {
       rootEl,
@@ -253,7 +262,7 @@ export function createSolidSubtitleOverlayStore(): SolidSubtitleOverlayStore {
 
     return () => {
       view = null;
-      container.replaceChildren();
+      clearAndAppend(container);
     };
   }
 

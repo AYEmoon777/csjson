@@ -4033,8 +4033,9 @@ public class NativeBrowserPlugin extends Plugin {
             ret.put("animeFp32Downloaded", SherpaLocalRecognizer.isModelDownloaded(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
             ret.put("animeInt8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
             ret.put("animeFp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
-            // OpenASR (.oasr) Q4_K / Q8_0 / FP16 fields & runtime telemetry
-            ret.put("openAsrAvailable", OpenAsrLocalRecognizer.isLibraryAvailable());
+            // OpenASR (.oasr) Q4_K / Q8_0 / FP16 fields & runtime telemetry (avoid eager dlopen on status poll)
+            boolean openAsrPackaged = OpenAsrLocalRecognizer.isLibraryPackaged(ctx);
+            ret.put("openAsrAvailable", openAsrPackaged);
             ret.put("openAsrDownloaded", OpenAsrLocalRecognizer.isAnyModelDownloaded(ctx));
             ret.put("openAsrQ4kDownloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
             ret.put("openAsrQ80Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
@@ -4052,8 +4053,9 @@ public class NativeBrowserPlugin extends Plugin {
             ret.put("openAsrLastInferMs", OpenAsrLocalRecognizer.getLastInferMsStatic());
             ret.put("openAsrLastAvgRtf", (double) OpenAsrLocalRecognizer.getLastAvgRtfStatic());
             ret.put("openAsrLoadError", OpenAsrLocalRecognizer.getLibraryLoadError());
-            // Telegram TinyASR INT4 fields & runtime telemetry
-            ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
+            // Telegram TinyASR INT4 fields & runtime telemetry (avoid eager dlopen on status poll)
+            boolean tinyPackaged = TinyAsrLocalRecognizer.isLibraryPackaged(ctx);
+            ret.put("tinyAsrAvailable", tinyPackaged);
             ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
             ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
             ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
@@ -4126,6 +4128,38 @@ public class NativeBrowserPlugin extends Plugin {
                     NativeAsrControlActivity.EXTRA_GITHUB_REPO,
                     call.getString("githubRepo", "")
             );
+            if (call.hasOption("subtitleEnabled")) {
+                intent.putExtra(
+                        NativeAsrControlActivity.EXTRA_SUBTITLE_ENABLED,
+                        Boolean.TRUE.equals(call.getBoolean("subtitleEnabled", false))
+                );
+            }
+            if (call.hasOption("enginePref")) {
+                intent.putExtra(
+                        NativeAsrControlActivity.EXTRA_ENGINE_PREF,
+                        LiveSubtitleEngine.normalizeEnginePreference(
+                                call.getString("enginePref", LiveSubtitleEngine.PREF_AUTO)
+                        )
+                );
+            }
+            if (call.hasOption("subtitleMode")) {
+                intent.putExtra(
+                        NativeAsrControlActivity.EXTRA_SUBTITLE_MODE,
+                        call.getString("subtitleMode", "bilingual")
+                );
+            }
+            if (call.hasOption("subtitleFontSize")) {
+                intent.putExtra(
+                        NativeAsrControlActivity.EXTRA_SUBTITLE_FONT_SIZE,
+                        call.getString("subtitleFontSize", "md")
+                );
+            }
+            if (call.hasOption("karaokeEnabled")) {
+                intent.putExtra(
+                        NativeAsrControlActivity.EXTRA_KARAOKE_ENABLED,
+                        Boolean.TRUE.equals(call.getBoolean("karaokeEnabled", true))
+                );
+            }
             startActivityForResult(call, intent, "handleNativeAsrControlResult");
         } catch (Throwable t) {
             CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "openNativeAsrControl", t, Thread.currentThread().getName());
@@ -4187,6 +4221,38 @@ public class NativeBrowserPlugin extends Plugin {
                         data.getStringExtra(NativeAsrControlActivity.RESULT_SYNC_STRATEGY)
                 )
         );
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_SUBTITLE_ENABLED)) {
+            ret.put(
+                    "subtitleEnabled",
+                    data.getBooleanExtra(NativeAsrControlActivity.RESULT_SUBTITLE_ENABLED, false)
+            );
+        }
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_ENGINE_PREF)) {
+            ret.put(
+                    "enginePref",
+                    LiveSubtitleEngine.normalizeEnginePreference(
+                            data.getStringExtra(NativeAsrControlActivity.RESULT_ENGINE_PREF)
+                    )
+            );
+        }
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_SUBTITLE_MODE)) {
+            String mode = data.getStringExtra(NativeAsrControlActivity.RESULT_SUBTITLE_MODE);
+            if ("zh".equals(mode) || "ja".equals(mode) || "bilingual".equals(mode)) {
+                ret.put("subtitleMode", mode);
+            }
+        }
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_SUBTITLE_FONT_SIZE)) {
+            String fs = data.getStringExtra(NativeAsrControlActivity.RESULT_SUBTITLE_FONT_SIZE);
+            if ("sm".equals(fs) || "md".equals(fs) || "lg".equals(fs)) {
+                ret.put("subtitleFontSize", fs);
+            }
+        }
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_KARAOKE_ENABLED)) {
+            ret.put(
+                    "karaokeEnabled",
+                    data.getBooleanExtra(NativeAsrControlActivity.RESULT_KARAOKE_ENABLED, true)
+            );
+        }
         call.resolve(ret);
     }
 
