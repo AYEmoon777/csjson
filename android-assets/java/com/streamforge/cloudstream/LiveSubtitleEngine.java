@@ -84,7 +84,8 @@ public class LiveSubtitleEngine {
     public static final String ENGINE_CLOUD = "cloud";
 
     public static final String LOCAL_MODEL_SENSEVOICE = "sensevoice";
-    public static final String LOCAL_MODEL_SENSEVOICE_ANIME = "sensevoice_anime_ja";
+    public static final String LOCAL_MODEL_SENSEVOICE_ANIME_JA = "sensevoice_anime_ja";
+    public static final String LOCAL_MODEL_SENSEVOICE_ANIME = LOCAL_MODEL_SENSEVOICE_ANIME_JA;
     public static final String LOCAL_MODEL_STREAMING_SENSEVOICE = "streaming_sensevoice";
     public static final String LOCAL_MODEL_OPENASR = "openasr";
     public static final String LOCAL_MODEL_TINYASR = "tinyasr";

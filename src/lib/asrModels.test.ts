@@ -275,10 +275,60 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
     assert.equal(open, close, `Unbalanced braces in ${relPath}: open=${open}, close=${close}`);
   }
 
+  // Verify cross-class static symbol & constant references across all Android Java files
+  const javaDir = path.join(root, 'android-assets/java/com/streamforge/cloudstream');
+  const javaFiles = fs.readdirSync(javaDir).filter((f) => f.endsWith('.java'));
+  const classDefs: Record<string, { src: string; syms: Set<string> }> = {};
+  for (const f of javaFiles) {
+    const src = fs.readFileSync(path.join(javaDir, f), 'utf8');
+    const cls = f.replace(/\.java$/, '');
+    const syms = new Set<string>();
+    for (const m of src.matchAll(
+      /\b(?:public|protected|private)?\s*(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?[\w<>\[\], ?]+\s+(\w+)\s*(?:\(|=|;)/g
+    )) {
+      syms.add(m[1]);
+    }
+    for (const m of src.matchAll(/\b(?:class|interface|enum)\s+(\w+)/g)) {
+      syms.add(m[1]);
+    }
+    classDefs[cls] = { src, syms };
+  }
+  const missingSymbols: string[] = [];
+  for (const [cls, { src }] of Object.entries(classDefs)) {
+    const declaredCaps = new Set<string>();
+    for (const m of src.matchAll(/\b([A-Z][A-Z0-9_]{3,})\s*=/g)) {
+      declaredCaps.add(m[1]);
+    }
+    src.split('\n').forEach((line, idx) => {
+      const clean = line.replace(/\/\/.*$/, '').replace(/"(?:\\.|[^"\\])*"/g, '""');
+      for (const target of Object.keys(classDefs)) {
+        const re = new RegExp(`\\b${target}\\.(\\w+)`, 'g');
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(clean)) !== null) {
+          const sym = m[1];
+          if (sym === 'class' || sym === 'this') continue;
+          if (!classDefs[target].syms.has(sym)) {
+            missingSymbols.push(`${cls}.java:${idx + 1}: missing ${target}.${sym}`);
+          }
+        }
+      }
+      const noQualified = clean.replace(/\b[A-Z]\w+\.[A-Z][A-Z0-9_]+/g, '');
+      for (const m of noQualified.matchAll(
+        /\b(LOCAL_MODEL_[A-Z0-9_]+|SYNC_STRATEGY_[A-Z0-9_]+|VAD_MODE_[A-Z0-9_]+|ENGINE_[A-Z0-9_]+|PREF_[A-Z0-9_]+|CLOUD_PROVIDER_[A-Z0-9_]+|QUANT_[A-Z0-9_]+|VARIANT_[A-Z0-9_]+|PRECISION_[A-Z0-9_]+)\b/g
+      )) {
+        if (!declaredCaps.has(m[1])) {
+          missingSymbols.push(`${cls}.java:${idx + 1}: undeclared constant ${m[1]}`);
+        }
+      }
+    });
+  }
+  assert.deepEqual(missingSymbols, [], `Found unresolved Java symbols:\n${missingSymbols.join('\n')}`);
+
   // Verify CI workflows contain the OpenASR JNI build and Anime-JA ONNX export pipeline
   const buildApkYml = fs.readFileSync(path.join(root, '.github/workflows/build-apk.yml'), 'utf8');
   assert.ok(buildApkYml.includes('libopenasr_jni.so'));
   assert.ok(buildApkYml.includes('openasr-jni'));
+  assert.ok(buildApkYml.includes('CMAKE_TOOLCHAIN_FILE_aarch64_linux_android'));
 
   const exportModelsYml = fs.readFileSync(
     path.join(root, '.github/workflows/export-sensevoice-models.yml'),
