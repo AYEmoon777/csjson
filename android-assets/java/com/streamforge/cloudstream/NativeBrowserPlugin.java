@@ -25,6 +25,7 @@ import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -145,12 +146,52 @@ public class NativeBrowserPlugin extends Plugin {
     private volatile long lastUpdateCleanupCheckAtMs = 0L;
     private final Object pluginRelayLock = new Object();
     private volatile WebViewStreamRelay pluginStreamRelay = null;
+    private ViewTreeObserver.OnWindowFocusChangeListener windowFocusListener = null;
+    private ViewTreeObserver observedTreeObserver = null;
+
+    private void attachWindowFocusObserver() {
+        try {
+            Activity act = getActivity();
+            if (act == null || act.getWindow() == null || act.getWindow().getDecorView() == null) return;
+            ViewTreeObserver vto = act.getWindow().getDecorView().getViewTreeObserver();
+            if (vto == null || !vto.isAlive()) return;
+            if (windowFocusListener != null && observedTreeObserver == vto) return;
+            detachWindowFocusObserver();
+            observedTreeObserver = vto;
+            windowFocusListener = new ViewTreeObserver.OnWindowFocusChangeListener() {
+                @Override
+                public void onWindowFocusChanged(boolean hasFocus) {
+                    FloatingPipService.setAppVisibleStatic(hasFocus);
+                }
+            };
+            vto.addOnWindowFocusChangeListener(windowFocusListener);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void detachWindowFocusObserver() {
+        try {
+            if (observedTreeObserver != null && observedTreeObserver.isAlive() && windowFocusListener != null) {
+                observedTreeObserver.removeOnWindowFocusChangeListener(windowFocusListener);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            observedTreeObserver = null;
+            windowFocusListener = null;
+        }
+    }
 
     @Override
     public void load() {
         super.load();
         CrashLogManager.install(getContext());
         ProxyRouter.init(getContext());
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                attachWindowFocusObserver();
+            }
+        });
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -5409,11 +5450,13 @@ public class NativeBrowserPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        attachWindowFocusObserver();
         FloatingPipService.setAppVisibleStatic(true);
     }
 
     @Override
     protected void handleOnDestroy() {
+        detachWindowFocusObserver();
         final WebViewStreamRelay relayToDestroy;
         synchronized (pluginRelayLock) {
             relayToDestroy = pluginStreamRelay;

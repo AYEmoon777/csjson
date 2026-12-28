@@ -732,22 +732,25 @@ export const PlaybackPreviewPlayer = forwardRef<
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
   // When native ExoPlayer actively owns the docked video frame, keep WebView backing transparent
-  // so no dark rectangle/shadow can ever lag behind or separate from the native video surface during drags.
+  // during playback & dragging so no dark ghost rectangle separates from the native surface.
+  // When controls/panels/scrubbing/seek feedback appear (native alpha < 1), use solid opaque bg-black
+  // so underlying page text NEVER bleeds through and fullscreen NEVER gets a milky gray/white haze.
   const nativeOverlayOwnsFrame =
     useSingleNativeEngine && status === 'ready' && !isPhoneOverlayActive && !errorMsg;
   const nativeOverlayNeedsBackdrop =
-    nativeOverlayOwnsFrame && (controlsVisible || showSubtitlePanel);
+    nativeOverlayOwnsFrame &&
+    (controlsVisible || showSubtitlePanel || edgeScrubbing || Boolean(seekFeedback));
 
-  // When native ExoPlayer is docked on top of WebView, soften its alpha while controls/panels/scrubbing/seeking
-  // are visible so React's controls, scrub time bubble, +-10s feedback, and buffering badge shine crisply through.
+  // When native ExoPlayer is docked on top of WebView, gently dim over solid black while controls/panels
+  // are visible so React's bright white icons, scrub bar, and +-10s feedback read crisply with rich contrast.
   const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
   dockVisualStateRef.current = {
     visible: !errorMsg && !isPhoneOverlayActive && !pendingMode && status === 'ready',
     alpha:
       controlsVisible || showSubtitlePanel
-        ? 0.42
+        ? 0.56
         : edgeScrubbing || Boolean(seekFeedback)
-          ? 0.68
+          ? 0.78
           : 1,
   };
 
@@ -5745,6 +5748,22 @@ export const PlaybackPreviewPlayer = forwardRef<
             const shiftY = fsDrag.dy * 0.82;
             wrap.style.willChange = 'transform';
             wrap.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0)`;
+            if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+              const wr = wrap.getBoundingClientRect();
+              if (wr.width > 8 && wr.height > 8) {
+                flushNativeBoundsMath({
+                  x: Math.round(wr.left),
+                  y: Math.round(wr.top),
+                  width: Math.round(wr.width),
+                  height: Math.round(wr.height),
+                  fullHeight: Math.round(wr.height),
+                  offsetY: 0,
+                  radiusDp: Math.min(12, Math.round(fsDrag.dy / 18)),
+                  visible: true,
+                  alpha: 1,
+                }, true);
+              }
+            }
           }
           if (ytModeRef.current) {
             const pExit = clamp01(1 - fsDrag.dy / 560);
@@ -6186,22 +6205,40 @@ export const PlaybackPreviewPlayer = forwardRef<
         className={
           isFullscreen
             ? `group fixed inset-0 z-[90] h-full w-full ${
-                youtubeMode || nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                nativeOverlayOwnsFrame
+                  ? nativeOverlayNeedsBackdrop
+                    ? 'bg-black'
+                    : 'bg-transparent'
+                  : youtubeMode
+                    ? 'bg-transparent'
+                    : 'bg-black'
               } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
               ? `group fixed top-0 left-0 z-50 ${
-                  nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                  nativeOverlayOwnsFrame
+                    ? nativeOverlayNeedsBackdrop
+                      ? 'bg-black'
+                      : 'bg-transparent'
+                    : 'bg-black'
                 } text-white overflow-hidden border-0 focus:outline-none touch-none ${
                   isFloating && !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
                 ? `group fixed z-50 rounded-xl border-0 ${
-                    nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                    nativeOverlayOwnsFrame
+                      ? nativeOverlayNeedsBackdrop
+                        ? 'bg-black'
+                        : 'bg-transparent'
+                      : 'bg-black'
                   } text-white overflow-hidden ${
                     !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                   } focus:outline-none touch-none`
                 : `group rounded-xl border-0 ${
-                    nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-black'
+                    nativeOverlayOwnsFrame
+                      ? nativeOverlayNeedsBackdrop
+                        ? 'bg-black'
+                        : 'bg-transparent'
+                      : 'bg-black'
                   } text-white overflow-hidden focus:outline-none`
         }
       >
@@ -6406,7 +6443,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   ? `relative ${
                       nativeOverlayOwnsFrame
                         ? nativeOverlayNeedsBackdrop
-                          ? 'bg-slate-950/55'
+                          ? 'bg-black'
                           : 'bg-transparent'
                         : 'bg-black'
                     } shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]`
@@ -6414,7 +6451,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     ? `relative w-full h-full ${
                         nativeOverlayOwnsFrame
                           ? nativeOverlayNeedsBackdrop
-                            ? 'bg-slate-950/55'
+                            ? 'bg-black'
                             : 'bg-transparent'
                           : 'bg-black'
                       } overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
@@ -6423,7 +6460,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     : `relative w-full aspect-video ${
                         nativeOverlayOwnsFrame
                           ? nativeOverlayNeedsBackdrop
-                            ? 'bg-slate-950/55'
+                            ? 'bg-black'
                             : 'bg-transparent'
                           : 'bg-black'
                       } overflow-hidden select-none touch-none ${
@@ -6450,7 +6487,11 @@ export const PlaybackPreviewPlayer = forwardRef<
               <div
                 data-testid="native-dock-slot"
                 className={`relative w-full h-full ${
-                  nativeOverlayOwnsFrame ? 'bg-transparent' : 'bg-slate-950'
+                  nativeOverlayOwnsFrame
+                    ? nativeOverlayNeedsBackdrop
+                      ? 'bg-black'
+                      : 'bg-transparent'
+                    : 'bg-slate-950'
                 } overflow-hidden flex items-center justify-center`}
               >
                 {status === 'loading' && !isPhoneOverlayActive && (
@@ -6878,7 +6919,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                     : isSpeedBoost2x
                       ? 'opacity-0 pointer-events-none transition-opacity duration-120 ease-out'
                       : controlsVisible
-                        ? 'transition-opacity duration-200 ease-out opacity-100 pointer-events-auto bg-gradient-to-b from-black/45 via-transparent to-black/55'
+                        ? `transition-opacity duration-200 ease-out opacity-100 pointer-events-auto ${
+                            useSingleNativeEngine
+                              ? 'bg-black/10'
+                              : 'bg-gradient-to-b from-black/50 via-transparent to-black/60'
+                          }`
                         : 'transition-opacity duration-200 ease-out opacity-0 pointer-events-none'
                 }`}
               >
@@ -6886,7 +6931,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 {isFloating ? (
                   <div className="h-10" />
                 ) : (
-                <div className="flex items-center justify-between gap-2 px-2.5 pt-2">
+                <div className={`flex items-center justify-between gap-2 ${isFullscreen ? 'px-3 pt-2.5' : 'px-2.5 pt-2'}`}>
                   <div className="flex items-center gap-1">
                     {isFullscreen ? (
                       <button

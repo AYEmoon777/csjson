@@ -815,12 +815,16 @@ public class FloatingPipService extends Service {
     public static void setAppVisibleStatic(final boolean visible) {
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return;
-        inst.mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                inst.handleAppVisibilityChanged(visible);
-            }
-        });
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            inst.handleAppVisibilityChanged(visible);
+        } else {
+            inst.mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    inst.handleAppVisibilityChanged(visible);
+                }
+            });
+        }
     }
 
     // --- Instance state ---
@@ -1713,6 +1717,7 @@ public class FloatingPipService extends Service {
 
         boolean showNow = visible && isAppVisible && width > 4 && height > 4 && clampedAlpha > 0.01f;
         if (!showNow) {
+            rootView.setVisibility(View.GONE);
             rootView.setAlpha(0f);
             wmParams.x = 0;
             wmParams.y = 0;
@@ -1778,13 +1783,15 @@ public class FloatingPipService extends Service {
             return;
         }
         if (!visible) {
-            // Hide docked window when app is backgrounded; overlay mode keeps floating above all apps!
+            // Hide docked window immediately when app loses focus (Recents/drawer/home/sub-activity);
+            // overlay mode keeps floating above all apps!
+            rootView.setVisibility(View.GONE);
             rootView.setAlpha(0f);
             wmParams.width = 1;
             wmParams.height = 1;
             safeUpdateLayout();
         } else {
-            applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+            applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible, dockAlpha);
         }
     }
 
