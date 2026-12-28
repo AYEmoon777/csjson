@@ -240,7 +240,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/openasr-jni
-          key: openasr-jni-v4-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
+          key: openasr-jni-v5-ndk27-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
 
       - name: Build OpenASR native JNI library (arm64-v8a)
         run: |
@@ -257,21 +257,13 @@ jobs:
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
 
-          NDK_DIR=""
-          NDK_SDK_LATEST=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
-          for candidate in \
-            "${ANDROID_NDK_LATEST_HOME:-}" \
-            "${ANDROID_NDK_HOME:-}" \
-            "${ANDROID_NDK_ROOT:-}" \
-            "$NDK_SDK_LATEST"; do
-            if [ -n "$candidate" ] && [ -d "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
-              NDK_DIR="$candidate"
-              break
-            fi
-          done
-          if [ -z "$NDK_DIR" ]; then
+          NDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
             sdkmanager "ndk;27.2.12479018"
-            NDK_DIR="${ANDROID_HOME}/ndk/27.2.12479018"
+          fi
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            echo "::error::Android NDK 27.2.12479018 could not be installed"
+            exit 1
           fi
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "Building OpenASR (QuintinShaw/openasr) with Android NDK: $NDK_DIR"
