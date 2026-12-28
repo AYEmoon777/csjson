@@ -27,6 +27,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  MonitorPlay,
   Music2,
   Pause,
   Play,
@@ -534,6 +535,9 @@ export const PlaybackPreviewPlayer = forwardRef<
   const lastReportedInlineHRef = useRef(0);
   const nativeSeekingRef = useRef(false);
   const nativeSeekHoldUntilRef = useRef(0);
+  const suppressBufferingUiUntilRef = useRef(0);
+  const webRebufferTimerRef = useRef<number | null>(null);
+  const nativeBufferingTimerRef = useRef<number | null>(null);
   const lastPlayedPosMsRef = useRef(0);
   const lastStreamKeyRef = useRef('');
   const lastReportedPosSecRef = useRef(0);
@@ -738,7 +742,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     alpha:
       controlsVisible || showSubtitlePanel
         ? 0.42
-        : edgeScrubbing || Boolean(seekFeedback) || nativeBuffering
+        : edgeScrubbing || Boolean(seekFeedback)
           ? 0.68
           : 1,
   };
@@ -1150,6 +1154,14 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       if (nativeRectRafRef.current !== null) {
         window.cancelAnimationFrame(nativeRectRafRef.current);
+      }
+      if (webRebufferTimerRef.current !== null) {
+        window.clearTimeout(webRebufferTimerRef.current);
+        webRebufferTimerRef.current = null;
+      }
+      if (nativeBufferingTimerRef.current !== null) {
+        window.clearTimeout(nativeBufferingTimerRef.current);
+        nativeBufferingTimerRef.current = null;
       }
       detachWindowDragRef.current?.();
       detachWindowDragRef.current = null;
@@ -2034,8 +2046,33 @@ export const PlaybackPreviewPlayer = forwardRef<
         setIsPlaying((prev) => (prev === st.playing ? prev : st.playing!));
       }
       if (typeof st.buffering === 'boolean') {
-        const showBuf = Boolean(st.buffering && st.ready && !st.error);
-        setNativeBuffering((prev) => (prev === showBuf ? prev : showBuf));
+        const wantsBuf = Boolean(
+          st.buffering &&
+            st.ready &&
+            !st.error &&
+            Date.now() >= suppressBufferingUiUntilRef.current &&
+            !isPhoneOverlayActiveRef.current
+        );
+        if (wantsBuf) {
+          if (nativeBufferingTimerRef.current === null) {
+            nativeBufferingTimerRef.current = window.setTimeout(() => {
+              nativeBufferingTimerRef.current = null;
+              if (
+                !cancelled &&
+                Date.now() >= suppressBufferingUiUntilRef.current &&
+                !isPhoneOverlayActiveRef.current
+              ) {
+                setNativeBuffering(true);
+              }
+            }, 800);
+          }
+        } else {
+          if (nativeBufferingTimerRef.current !== null) {
+            window.clearTimeout(nativeBufferingTimerRef.current);
+            nativeBufferingTimerRef.current = null;
+          }
+          setNativeBuffering((prev) => (prev ? false : prev));
+        }
       }
       if (typeof st.usingWebViewRelay === 'boolean') {
         setUsingWebViewRelay(st.usingWebViewRelay);
@@ -2768,21 +2805,33 @@ export const PlaybackPreviewPlayer = forwardRef<
       setIsWebBuffering(false);
       reportProgress(true);
     };
-    let rebufferTimer: number | null = null;
     const clearRebufferTimer = () => {
-      if (rebufferTimer !== null) {
-        window.clearTimeout(rebufferTimer);
-        rebufferTimer = null;
+      if (webRebufferTimerRef.current !== null) {
+        window.clearTimeout(webRebufferTimerRef.current);
+        webRebufferTimerRef.current = null;
       }
     };
     const onWaiting = () => {
       clearRebufferTimer();
-      rebufferTimer = window.setTimeout(() => {
-        rebufferTimer = null;
-        if (!video.paused && !video.ended) {
+      if (
+        isPhoneOverlayActiveRef.current ||
+        video.seeking ||
+        Date.now() < suppressBufferingUiUntilRef.current
+      ) {
+        return;
+      }
+      webRebufferTimerRef.current = window.setTimeout(() => {
+        webRebufferTimerRef.current = null;
+        if (
+          !video.paused &&
+          !video.ended &&
+          !video.seeking &&
+          !isPhoneOverlayActiveRef.current &&
+          Date.now() >= suppressBufferingUiUntilRef.current
+        ) {
           setIsWebBuffering(true);
         }
-      }, 180);
+      }, 900);
     };
     const onBufferingClear = () => {
       clearRebufferTimer();
@@ -3373,6 +3422,23 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
   }, []);
 
+  const suppressBufferingUi = useCallback((durationMs = 1800) => {
+    suppressBufferingUiUntilRef.current = Math.max(
+      suppressBufferingUiUntilRef.current,
+      Date.now() + durationMs
+    );
+    if (webRebufferTimerRef.current !== null) {
+      window.clearTimeout(webRebufferTimerRef.current);
+      webRebufferTimerRef.current = null;
+    }
+    if (nativeBufferingTimerRef.current !== null) {
+      window.clearTimeout(nativeBufferingTimerRef.current);
+      nativeBufferingTimerRef.current = null;
+    }
+    setIsWebBuffering(false);
+    setNativeBuffering(false);
+  }, []);
+
   const applyLocalPositionFromOverlay = useCallback((positionMs?: number) => {
     const video = videoRef.current;
     if (!video || typeof positionMs !== 'number' || !Number.isFinite(positionMs) || positionMs <= 0) {
@@ -3441,7 +3507,16 @@ export const PlaybackPreviewPlayer = forwardRef<
         applyLocalMuteFromOverlay(statusInfo.muted);
       }
       if (wasActive && !isRevealedOverlay && !statusInfo.warmingUp) {
-        applyLocalPositionFromOverlay(statusInfo.positionMs);
+        suppressBufferingUi(2000);
+        const lv = videoRef.current;
+        if (
+          lv &&
+          typeof statusInfo.positionMs === 'number' &&
+          statusInfo.positionMs > 0 &&
+          Math.abs(lv.currentTime * 1000 - statusInfo.positionMs) > 900
+        ) {
+          applyLocalPositionFromOverlay(statusInfo.positionMs);
+        }
         if (lastKnownPlaying && document.visibilityState === 'visible') {
           void videoRef.current?.play().catch(() => {});
         }
@@ -4935,18 +5010,19 @@ export const PlaybackPreviewPlayer = forwardRef<
       onExitAutoFloating?.();
     }
     if (useSingleNativeEngine && isPhoneOverlayActiveRef.current) {
+      suppressBufferingUi(1800);
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
+      lastSentDockKeyRef.current = '';
+      void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
       window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          lastSentDockKeyRef.current = '';
-          void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
-          syncDockedBoundsBurst(280);
-        });
+        if (!isPhoneOverlayActiveRef.current) {
+          syncDockedBoundsBurst(180);
+        }
       });
     } else if (useSingleNativeEngine) {
       lastSentDockKeyRef.current = '';
-      syncDockedBoundsBurst(280);
+      syncDockedBoundsBurst(220);
     }
   }
 
@@ -4961,6 +5037,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
 
     if (useSingleNativeEngine && isPhoneOverlayActive) {
+      suppressBufferingUi(1800);
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
       if (isFloating) {
@@ -4969,25 +5046,65 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       onFloatingChange?.(false, 'user');
       onExitAutoFloating?.();
+      lastSentDockKeyRef.current = '';
+      void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
       window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => {
-          lastSentDockKeyRef.current = '';
-          void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
-          syncDockedBoundsBurst(280);
-        });
+        if (!isPhoneOverlayActiveRef.current) {
+          syncDockedBoundsBurst(180);
+        }
       });
       return;
     }
 
     if (isPhoneOverlayActive) {
+      suppressBufferingUi(2200);
+      const liveStatus = await getNativeOverlayStatus().catch(() => null);
+      const localVideo = videoRef.current;
+      const targetPosMs =
+        liveStatus && typeof liveStatus.positionMs === 'number' && liveStatus.positionMs > 0
+          ? liveStatus.positionMs
+          : 0;
+      if (localVideo) {
+        const prevMuted = localVideo.muted;
+        localVideo.muted = true;
+        if (targetPosMs > 0 && Math.abs(localVideo.currentTime * 1000 - targetPosMs) > 900) {
+          applyLocalPositionFromOverlay(targetPosMs);
+        }
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            localVideo.removeEventListener('playing', finish);
+            window.clearTimeout(timer);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 900);
+          localVideo.addEventListener('playing', finish, { once: true });
+          void localVideo.play().catch(() => finish());
+          if (localVideo.readyState >= 3 && !localVideo.seeking && !localVideo.paused) {
+            finish();
+          }
+        });
+        localVideo.muted = prevMuted;
+      }
       const lastState = await stopNativeFloatingPip();
       isPhoneOverlayActiveRef.current = false;
       setIsPhoneOverlayActive(false);
       if (typeof lastState.muted === 'boolean') {
         applyLocalMuteFromOverlay(lastState.muted);
       }
-      applyLocalPositionFromOverlay(lastState.positionMs);
-      void videoRef.current?.play().catch(() => {});
+      if (
+        localVideo &&
+        typeof lastState.positionMs === 'number' &&
+        lastState.positionMs > 0 &&
+        Math.abs(localVideo.currentTime * 1000 - lastState.positionMs) > 1600
+      ) {
+        applyLocalPositionFromOverlay(lastState.positionMs);
+      }
+      if (localVideo && localVideo.paused) {
+        void localVideo.play().catch(() => {});
+      }
     }
     if (isSystemPip) {
       await handleToggleSystemPip();
@@ -5109,15 +5226,16 @@ export const PlaybackPreviewPlayer = forwardRef<
 
     // FAST PATH: Single shared Media3 ExoPlayer — 0ms reload, 0 frame drop, 0 audio gap!
     if (useSingleNativeEngine && nativeDockedStartedRef.current) {
+      suppressBufferingUi(1800);
       if (isPhoneOverlayActive) {
         isPhoneOverlayActiveRef.current = false;
         setIsPhoneOverlayActive(false);
+        lastSentDockKeyRef.current = '';
+        void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
         window.requestAnimationFrame(() => {
-          window.requestAnimationFrame(() => {
-            lastSentDockKeyRef.current = '';
-            void setNativeFloatingPipMode({ mode: 'docked', dockRect: computeDockRect() });
-            syncDockedBoundsBurst(280);
-          });
+          if (!isPhoneOverlayActiveRef.current) {
+            syncDockedBoundsBurst(180);
+          }
         });
       } else {
         const preferredW = loadPreferredPipWidth();
@@ -5134,7 +5252,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
 
     if (isPhoneOverlayActive) {
-      // Seamless return: pre-seek & silently pre-roll Web <video> BEFORE stopping FloatingPipService so there is zero pause/black gap!
+      // Seamless return: suppress rebuffer flashes, overlap muted Web <video> until actually playing,
+      // and ONLY close FloatingPipService once the inline frame is rolling cleanly!
+      suppressBufferingUi(2200);
       const liveStatus = await getNativeOverlayStatus().catch(() => null);
       const localVideo = videoRef.current;
       const targetPosMs =
@@ -5147,7 +5267,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (localVideo) {
         const prevMuted = localVideo.muted;
         localVideo.muted = true; // Keep silent during handoff overlap so there is no double-audio echo
-        if (targetPosMs > 0) {
+        if (targetPosMs > 0 && Math.abs(localVideo.currentTime * 1000 - targetPosMs) > 900) {
           applyLocalPositionFromOverlay(targetPosMs);
         }
         await new Promise<void>((resolve) => {
@@ -5156,15 +5276,11 @@ export const PlaybackPreviewPlayer = forwardRef<
             if (settled) return;
             settled = true;
             localVideo.removeEventListener('playing', finish);
-            localVideo.removeEventListener('canplay', finish);
-            localVideo.removeEventListener('seeked', finish);
             window.clearTimeout(timer);
             resolve();
           };
-          const timer = window.setTimeout(finish, 320);
+          const timer = window.setTimeout(finish, 900);
           localVideo.addEventListener('playing', finish, { once: true });
-          localVideo.addEventListener('canplay', finish, { once: true });
-          localVideo.addEventListener('seeked', finish, { once: true });
           void localVideo.play().catch(() => finish());
           if (localVideo.readyState >= 3 && !localVideo.seeking && !localVideo.paused) {
             finish();
@@ -5222,9 +5338,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     const attemptId = ++warmupAttemptIdRef.current;
     setPhoneOverlayStarting(true);
     try {
-      // Multi-GB direct MP4s (e.g. PikPak 7GB+) take ~1.8-3s to parse moov + seek; use a smart lead
-      // so ExoPlayer lands close to live playback on first ready without triggering a post-reveal re-seek!
-      const leadCompMs = video && !video.paused ? (isDirectMp4 ? 2200 : 800) : 0;
+      // Keep warm-up lead tight so ExoPlayer lands close to live playback without extra catch-up seeks
+      const leadCompMs = video && !video.paused ? (isDirectMp4 ? 1200 : 400) : 0;
       const res = await startNativeFloatingPip({
         url: displayStreamUrl,
         streamType: effectiveOverlayStreamType,
@@ -5264,7 +5379,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       let catchUpIssuedAtMs = 0;
 
       while (Date.now() < deadline) {
-        await new Promise((r) => window.setTimeout(r, 60));
+        await new Promise((r) => window.setTimeout(r, 50));
         if (attemptId !== warmupAttemptIdRef.current) return;
         const st = await getNativeOverlayStatus();
         if (attemptId !== warmupAttemptIdRef.current) return;
@@ -5294,11 +5409,11 @@ export const PlaybackPreviewPlayer = forwardRef<
         if (firstReadyAtMs === 0) {
           firstReadyAtMs = now;
         }
-        // Prefer waiting for a real rendered first frame on TextureView (fallback after 900ms for older APKs)
+        // Prefer waiting for a real rendered first frame on TextureView (fallback after 550ms for older APKs)
         const frameReady =
           st.firstFrameRendered === true ||
           (st.firstFrameRendered === undefined && st.ready) ||
-          now - firstReadyAtMs >= 900;
+          now - firstReadyAtMs >= 550;
         if (!frameReady) continue;
 
         const liveVideo = videoRef.current;
@@ -5338,7 +5453,8 @@ export const PlaybackPreviewPlayer = forwardRef<
           continue;
         }
 
-        // Mute inline video at exact handoff millisecond so zero double-audio overlap while overlay morphs out
+        // Mute inline video at exact handoff millisecond so zero double-audio overlap while overlay settles
+        suppressBufferingUi(1600);
         if (liveVideo) {
           liveVideo.muted = true;
         }
@@ -6425,14 +6541,14 @@ export const PlaybackPreviewPlayer = forwardRef<
                   ? webDurSec > 0
                     ? '正在加载首帧画面'
                     : '正在解析视频流'
-                  : '缓冲中';
+                  : '';
                 return (
                   <div
                     data-testid={isInitialParse ? 'player-stream-skeleton' : 'player-rebuffer-overlay'}
                     className={`pointer-events-none absolute inset-0 z-10 overflow-hidden flex items-center justify-center transition-opacity duration-200 ${
                       isInitialParse
                         ? 'bg-gradient-to-br from-[#070b14] via-[#0c1322] to-[#080d18]'
-                        : 'bg-black/28'
+                        : 'bg-transparent'
                     }`}
                   >
                     {/* Soft breathing ambient aurora glow (initial parse only so paused frames stay legible) */}
@@ -6443,13 +6559,13 @@ export const PlaybackPreviewPlayer = forwardRef<
                       />
                     )}
 
-                    {/* Diagonal luminous light sweep */}
-                    <div
-                      aria-hidden="true"
-                      className={`absolute inset-y-[-10%] left-0 w-[44%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent ${
-                        isInitialParse ? 'via-white/[0.085]' : 'via-white/[0.06]'
-                      } to-transparent`}
-                    />
+                    {/* Diagonal luminous light sweep (initial parse only so mid-playback never flashes) */}
+                    {isInitialParse && (
+                      <div
+                        aria-hidden="true"
+                        className="absolute inset-y-[-10%] left-0 w-[44%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent via-white/[0.085] to-transparent"
+                      />
+                    )}
 
                     {/* Subtle cinema skeleton chrome hints during initial parse (hidden in mini or when real controls are open) */}
                     {isInitialParse && !isFloating && !controlsVisible && (
@@ -6471,17 +6587,17 @@ export const PlaybackPreviewPlayer = forwardRef<
                       </div>
                     )}
 
-                    {/* Center frosted dual-ring spinner + staggered wave bars + concise label */}
+                    {/* Center frosted dual-ring spinner (compact ring only for mid-playback rebuffer; no "缓冲中" flash) */}
                     <div
-                      className={`relative z-10 inline-flex items-center rounded-full border border-white/14 bg-slate-950/62 backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.5)] ${
-                        isFloating ? 'p-2' : 'gap-2.5 px-3.5 py-1.5'
+                      className={`relative z-10 inline-flex items-center rounded-full border border-white/14 bg-slate-950/55 backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.45)] ${
+                        isFloating || !isInitialParse ? 'p-2' : 'gap-2.5 px-3.5 py-1.5'
                       }`}
                     >
                       <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
                         <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
                         <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
                       </span>
-                      {!isFloating && (
+                      {isInitialParse && !isFloating && (
                         <>
                           <span className="text-[11.5px] font-medium tracking-[0.02em] text-white/92 whitespace-nowrap">
                             {statusLabel}
@@ -6713,7 +6829,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* Subtle post-seek / remote stream rebuffering badge for hardware ExoPlayer */}
+            {/* Quiet frosted spinner only on sustained remote rebuffering (no flashing "缓冲中" text) */}
             {useSingleNativeEngine &&
               status === 'ready' &&
               nativeBuffering &&
@@ -6725,9 +6841,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                   data-testid="native-exo-buffering-badge"
                   className="pointer-events-none absolute inset-0 z-[24] flex items-center justify-center"
                 >
-                  <div className="inline-flex items-center gap-2 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 px-3 py-1.5 text-white/95 shadow-lg">
-                    <span className="h-3.5 w-3.5 rounded-full border-[1.75px] border-white/25 border-t-sky-300 animate-spin" />
-                    <span className="text-[11px] font-medium tracking-wide">缓冲中...</span>
+                  <div className="inline-flex items-center justify-center rounded-full bg-black/50 backdrop-blur-sm border border-white/15 p-2 shadow-lg">
+                    <span className="h-4 w-4 rounded-full border-[1.75px] border-white/25 border-t-sky-300 animate-spin" />
                   </div>
                 </div>
               )}
@@ -6948,11 +7063,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                           e.stopPropagation();
                           void handleOpenNativeComposePlayer();
                         }}
-                        aria-label="原生影院全屏"
-                        title="Kotlin + Compose Material 3 原生影院播放器（零 WebView 渲染）"
-                        className="h-7 px-2 inline-flex items-center justify-center rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/30 active:scale-95 text-[11px] font-medium transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                        aria-label="影院全屏"
+                        title="影院全屏"
+                        className="h-8 w-8 inline-flex items-center justify-center rounded-full text-emerald-300/95 hover:bg-white/15 active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
                       >
-                        原生播放
+                        <MonitorPlay className="h-4 w-4" />
                       </button>
                     )}
                     <button
@@ -7452,18 +7567,21 @@ export const PlaybackPreviewPlayer = forwardRef<
             {isPhoneOverlayActive && (
               <div
                 data-testid="phone-overlay-active"
-                className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-950/90 px-4 text-center backdrop-blur-sm"
+                className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-b from-slate-950/92 via-slate-950/88 to-slate-950/94 px-4 text-center backdrop-blur-sm"
               >
-                <div className="h-10 w-10 rounded-2xl bg-gradient-to-tr from-indigo-500/25 to-cyan-400/25 border border-cyan-400/35 flex items-center justify-center shadow-lg shadow-cyan-500/10">
+                <div className="h-11 w-11 rounded-2xl bg-gradient-to-tr from-indigo-500/20 to-cyan-400/20 border border-cyan-400/30 flex items-center justify-center shadow-lg shadow-cyan-500/10">
                   <Layers className="h-5 w-5 text-cyan-300" />
                 </div>
-                <div className="text-xs font-medium text-white">置顶悬浮中</div>
-                <div className="flex items-center justify-center gap-2">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold text-white tracking-wide">置顶悬浮中</div>
+                  <div className="text-[10px] text-slate-400">可随时无缝收回原窗口继续播放</div>
+                </div>
+                <div className="flex items-center justify-center gap-2 pt-0.5">
                   <button
                     type="button"
                     onClick={() => void handleTogglePhoneOverlay()}
                     aria-label="回到当前窗口播放"
-                    className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 px-3 py-1.5 text-[11px] font-medium text-white shadow-sm transition-all"
+                    className="inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-indigo-500 to-cyan-500 hover:from-indigo-400 hover:to-cyan-400 active:scale-95 px-3.5 py-1.5 text-[11px] font-medium text-white shadow-sm transition-all"
                   >
                     <Maximize2 className="h-3 w-3" />
                     <span>收回</span>
@@ -7472,7 +7590,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     type="button"
                     onClick={() => void handleStopPhoneOverlayOnly()}
                     aria-label="关闭置顶悬浮"
-                    className="inline-flex items-center gap-1 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition-colors"
+                    className="inline-flex items-center gap-1 rounded-full bg-white/10 hover:bg-white/18 active:scale-95 border border-white/12 px-3 py-1.5 text-[11px] font-medium text-slate-200 transition-all"
                   >
                     <X className="h-3 w-3" />
                     <span>关闭</span>

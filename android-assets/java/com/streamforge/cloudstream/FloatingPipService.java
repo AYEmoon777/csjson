@@ -1032,6 +1032,17 @@ public class FloatingPipService extends Service {
     private int savedOverlayY = 0;
     private int savedOverlayWidthPx = 0;
 
+    // Cached rootView background & WindowManager layout tuple to eliminate redundant IPCs & allocations
+    private int lastBgFillColor = 0;
+    private int lastBgStrokeColor = -1;
+    private int lastBgRadiusDp = -1;
+    private int lastWmX = Integer.MIN_VALUE;
+    private int lastWmY = Integer.MIN_VALUE;
+    private int lastWmW = -1;
+    private int lastWmH = -1;
+    private int lastWmFlags = -1;
+    private boolean hasLastWmLayout = false;
+
     // Ephemeral loopback proxy state
     private ServerSocket proxyServer;
     private ExecutorService proxyExecutor;
@@ -1453,26 +1464,24 @@ public class FloatingPipService extends Service {
             final int endW = Math.max(1, dockW);
             final int endH = Math.max(1, dockH);
 
-            if (!animate || (!wasDocked && !isAppVisible) || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
-                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
-                refreshNotificationNow();
-                return;
+            // Atomic one-shot WindowManager snap (0ms relayout storm, 0 dropped frames on TextureView!)
+            rootView.animate().cancel();
+            rootView.setScaleX(1f);
+            rootView.setScaleY(1f);
+            rootView.setTranslationX(0f);
+            rootView.setTranslationY(0f);
+            applyDockedBounds(endX, endY, endW, endH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible, dockAlpha);
+            if (animate && wasDocked == false && isAppVisible && dockVisible && endW > 4 && endH > 4) {
+                rootView.setAlpha(Math.min(dockAlpha, 0.9f));
+                rootView.animate()
+                        .alpha(dockAlpha)
+                        .setDuration(110L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
             }
-            if (rootView.getAlpha() < 0.99f) {
-                rootView.setAlpha(1f);
-            }
-            resetTextureFill();
-            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 200L, new Runnable() {
-                @Override
-                public void run() {
-                    if (isDockedMode) {
-                        applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
-                    }
-                }
-            });
             refreshNotificationNow();
         } else {
-            // Popping out to Screen-Top Floating Overlay — ZERO reload, ZERO seek, ZERO audio gap!
+            // Popping out to Screen-Top Floating Overlay — ONE atomic layout commit + GPU-only settle!
             DisplayMetrics dm = getResources().getDisplayMetrics();
             int screenW = dm.widthPixels;
             int screenH = dm.heightPixels;
@@ -1495,42 +1504,46 @@ public class FloatingPipService extends Service {
             currentWidthPx = endW;
             applyVisualChromeForCurrentMode(false);
             resetTextureFill();
+            wmParams.x = endX;
+            wmParams.y = endY;
+            wmParams.width = endW;
+            wmParams.height = endH;
             rootView.setVisibility(View.VISIBLE);
-            if (wasWarmingUp || rootView.getAlpha() < 0.98f) {
-                rootView.animate().cancel();
-                rootView.animate().alpha(1f).setDuration(90L).start();
+            safeUpdateLayout();
+            updateRatioLabel();
+            setHudVisible(true, true);
+
+            rootView.animate().cancel();
+            if (animate && (wasDocked || wasWarmingUp)) {
+                rootView.setScaleX(0.94f);
+                rootView.setScaleY(0.94f);
+                rootView.setAlpha(wasWarmingUp ? 0.0f : 0.88f);
+                rootView.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .alpha(1f)
+                        .setDuration(140L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
             } else {
+                rootView.setScaleX(1f);
+                rootView.setScaleY(1f);
                 rootView.setAlpha(1f);
             }
-
-            if (!animate || (Math.abs(startX - endX) < 3 && Math.abs(startY - endY) < 3 && Math.abs(startW - endW) < 3)) {
-                wmParams.x = endX;
-                wmParams.y = endY;
-                wmParams.width = endW;
-                wmParams.height = endH;
-                safeUpdateLayout();
-                updateRatioLabel();
-                setHudVisible(true, true);
-                refreshNotificationNow();
-                return;
-            }
-            morphWindow(startX, startY, startW, startH, endX, endY, endW, endH, 200L, new Runnable() {
-                @Override
-                public void run() {
-                    if (!isDockedMode) {
-                        currentWidthPx = endW;
-                        wmParams.x = endX;
-                        wmParams.y = endY;
-                        wmParams.width = endW;
-                        wmParams.height = endH;
-                        safeUpdateLayout();
-                        updateRatioLabel();
-                        setHudVisible(true, true);
-                    }
-                }
-            });
             refreshNotificationNow();
         }
+    }
+
+    private void applyRootBackgroundCached(int fillColor, int strokeColor, int radiusDp) {
+        if (rootView == null) return;
+        int safeRadius = Math.max(0, radiusDp);
+        if (lastBgFillColor == fillColor && lastBgStrokeColor == strokeColor && lastBgRadiusDp == safeRadius) {
+            return;
+        }
+        lastBgFillColor = fillColor;
+        lastBgStrokeColor = strokeColor;
+        lastBgRadiusDp = safeRadius;
+        rootView.setBackground(roundedBg(fillColor, strokeColor, safeRadius));
     }
 
     private void morphWindow(
@@ -1607,7 +1620,7 @@ public class FloatingPipService extends Service {
         }
         if (docked) {
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp)));
+            applyRootBackgroundCached(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp));
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(0f);
                 rootView.setClipToOutline(true);
@@ -1629,7 +1642,7 @@ public class FloatingPipService extends Service {
             mainHandler.removeCallbacks(hideHudRunnable);
         } else {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), 14));
+            applyRootBackgroundCached(Color.BLACK, Color.parseColor("#40FFFFFF"), 14);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(dp(14));
                 rootView.setClipToOutline(true);
@@ -1638,7 +1651,7 @@ public class FloatingPipService extends Service {
                 progressBar.setVisibility(View.VISIBLE);
             }
             if (loadingSpinner != null) {
-                loadingSpinner.setVisibility((!sReady && sLastError.isEmpty()) ? View.VISIBLE : View.GONE);
+                loadingSpinner.setVisibility((!sReady && !hasPlayedSuccessfully && sLastError.isEmpty()) ? View.VISIBLE : View.GONE);
             }
             if (errorView != null && !sLastError.isEmpty()) {
                 errorView.setText("无法播放：" + sLastError + "\n点右上角返回应用观看");
@@ -1701,7 +1714,7 @@ public class FloatingPipService extends Service {
             rootView.setAlpha(clampedAlpha);
         }
         rootView.setVisibility(View.VISIBLE);
-        rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp)));
+        applyRootBackgroundCached(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp));
         if (textureView != null) {
             ViewGroup.LayoutParams lp = textureView.getLayoutParams();
             int targetTexH = Math.max(height, dockFullH);
@@ -4077,8 +4090,22 @@ public class FloatingPipService extends Service {
         if (!isDockedMode && !isWarmingUp) {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
+        if (hasLastWmLayout
+                && lastWmX == wmParams.x
+                && lastWmY == wmParams.y
+                && lastWmW == wmParams.width
+                && lastWmH == wmParams.height
+                && lastWmFlags == wmParams.flags) {
+            return;
+        }
         try {
             windowManager.updateViewLayout(rootView, wmParams);
+            lastWmX = wmParams.x;
+            lastWmY = wmParams.y;
+            lastWmW = wmParams.width;
+            lastWmH = wmParams.height;
+            lastWmFlags = wmParams.flags;
+            hasLastWmLayout = true;
         } catch (Exception ignored) {
         }
     }
@@ -5984,6 +6011,15 @@ public class FloatingPipService extends Service {
             }
         }
         rootView = null;
+        hasLastWmLayout = false;
+        lastWmX = Integer.MIN_VALUE;
+        lastWmY = Integer.MIN_VALUE;
+        lastWmW = -1;
+        lastWmH = -1;
+        lastWmFlags = -1;
+        lastBgFillColor = 0;
+        lastBgStrokeColor = -1;
+        lastBgRadiusDp = -1;
     }
 
     private void stopSelfClean() {
