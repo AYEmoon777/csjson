@@ -33,6 +33,7 @@ data class NativeSiteItem(
     val useProxy: Boolean,
     val ruleCount: Int,
     val playableVerified: Boolean,
+    val summaryLine: String,
     val searchBlob: String,
     val rawJson: JSONObject,
 )
@@ -714,9 +715,10 @@ object NativeStore {
                 }
             }
             if (changed) {
-                val finalList = if (frontItem != null) {
+                val promotedHead = frontItem
+                val finalList = if (promotedHead != null) {
                     val promoted = ArrayList<NativeWatchHistoryItem>(nextList.size + 1)
-                    promoted.add(frontItem!!)
+                    promoted.add(promotedHead)
                     promoted.addAll(nextList)
                     promoted
                 } else {
@@ -825,6 +827,33 @@ object NativeStore {
             } else {
                 loadSnapshot(context, forceReload = true)
             }
+        }
+    }
+
+    fun toggleMemoryProxy(context: Context, host: String): NativeAppSnapshot {
+        synchronized(ioLock) {
+            val target = host.lowercase(Locale.US)
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextList = snap.memoryRecords.map { rec ->
+                if (rec.host.lowercase(Locale.US) != target) rec
+                else {
+                    changed = true
+                    val nextProxy = !rec.useProxy
+                    val objCopy = copyJsonObject(rec.rawJson)
+                    objCopy.put("useProxy", nextProxy)
+                    rec.copy(useProxy = nextProxy, rawJson = objCopy)
+                }
+            }
+            if (!changed) return snap
+            val arr = JSONArray()
+            for (rec in nextList) {
+                arr.put(rec.rawJson)
+            }
+            writeText(File(dir(context), FILE_MEMORY), arr.toString())
+            val updated = snap.copy(memoryRecords = nextList)
+            cachedSnapshot = updated
+            return updated
         }
     }
 
@@ -1202,6 +1231,7 @@ object NativeStore {
         val name = s.optString("name", host.ifBlank { "未命名站点" }).ifBlank { host.ifBlank { "未命名站点" } }
         val selectors = s.optJSONObject("selectors")
         val ruleCount = selectors?.length() ?: 0
+        val summaryLine = "${host.ifBlank { baseUrl }} · $ruleCount 项规则"
         val blob = "$name $host $baseUrl".lowercase(Locale.US)
         return NativeSiteItem(
             id = s.optString("id", "site-$wsIndex-$siteIndex").ifBlank { "site-$wsIndex-$siteIndex" },
@@ -1212,6 +1242,7 @@ object NativeStore {
             useProxy = s.optBoolean("useProxy", false),
             ruleCount = ruleCount,
             playableVerified = s.optBoolean("playableVerified", false),
+            summaryLine = summaryLine,
             searchBlob = blob,
             rawJson = s,
         )

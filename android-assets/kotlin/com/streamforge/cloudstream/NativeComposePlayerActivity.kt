@@ -194,8 +194,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val asrControlLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val d = result.data!!
+        val d = result.data
+        if (result.resultCode == Activity.RESULT_OK && d != null) {
             d.getStringExtra(NativeAsrControlActivity.RESULT_MODEL)?.let {
                 localModelState.value = LiveSubtitleEngine.normalizeLocalModel(it)
             }
@@ -562,6 +562,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
         } catch (_: Exception) {
         }
         exoPlayer = null
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        NativePosterLoader.trimMemory(level)
     }
 
     private fun parseHeadersJson(raw: String?): Map<String, String> {
@@ -1472,17 +1477,28 @@ private fun formatClockMs(ms: Long): String {
     val h = totalSec / 3600L
     val m = (totalSec % 3600L) / 60L
     val s = totalSec % 60L
-    return if (h > 0L) {
-        String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
-    } else {
-        String.format(java.util.Locale.US, "%02d:%02d", m, s)
+    return buildString(8) {
+        if (h > 0L) {
+            append(h).append(':')
+        }
+        if (m < 10L) append('0')
+        append(m).append(':')
+        if (s < 10L) append('0')
+        append(s)
     }
 }
 
 private fun formatPlayerOffsetLabel(offsetMs: Int): String {
     if (offsetMs == 0) return "0.0s (默认)"
-    val sec = String.format(java.util.Locale.US, "%.1f", offsetMs / 1000f)
-    return if (offsetMs > 0) "+${sec}s (提前)" else "${sec}s (延后)"
+    val absMs = if (offsetMs < 0) -offsetMs else offsetMs
+    val tenths = (absMs + 50) / 100
+    val whole = tenths / 10
+    val frac = tenths % 10
+    return buildString(14) {
+        append(if (offsetMs > 0) '+' else '-')
+        append(whole).append('.').append(frac).append("s ")
+        append(if (offsetMs > 0) "(提前)" else "(延后)")
+    }
 }
 
 /**

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,6 +77,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -383,6 +387,14 @@ private fun NativeMainShell(
                     },
                     onOpenMemorySite = { host ->
                         onOpenInAppBrowser("https://$host")
+                    },
+                    onToggleMemoryProxy = { host ->
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.toggleMemoryProxy(context, host)
+                            }
+                            snapshot = updated
+                        }
                     },
                     onDeleteMemory = { host ->
                         scope.launch {
@@ -1296,7 +1308,7 @@ private fun NativeExtractorScreen(
                                     }
                                 }
                                 Text(
-                                    text = "${site.host.ifBlank { site.baseUrl }} · ${site.ruleCount} 项规则",
+                                    text = site.summaryLine,
                                     fontSize = 11.sp,
                                     color = StreamForgeLightColors.Slate500,
                                     maxLines = 1,
@@ -1338,6 +1350,7 @@ private fun NativeMemoryAndHistoryScreen(
     onDeleteHistory: (String) -> Unit,
     onRequestClearHistory: () -> Unit,
     onOpenMemorySite: (String) -> Unit,
+    onToggleMemoryProxy: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
 ) {
     var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
@@ -1397,24 +1410,35 @@ private fun NativeMemoryAndHistoryScreen(
     }
 
     val context = LocalContext.current
-    LaunchedEffect(mode, filteredHistory) {
-        if (mode == 0 && filteredHistory.isNotEmpty()) {
-            val targets = filteredHistory
-                .asSequence()
-                .filter { it.posterUrl.isNotBlank() }
-                .take(8)
-                .map {
-                    Triple(
-                        it.posterUrl,
-                        it.referer.ifBlank { it.detailUrl.ifBlank { it.pageUrl } },
-                        it.useProxy,
-                    )
-                }
-                .toList()
-            if (targets.isNotEmpty()) {
-                NativePosterLoader.prefetch(context, targets, maxDimPx = 280)
-            }
+    val historyListState = rememberLazyListState()
+    LaunchedEffect(mode, filteredHistory, historyListState) {
+        if (mode != 0 || filteredHistory.isEmpty()) return@LaunchedEffect
+        snapshotFlow {
+            historyListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
         }
+            .distinctUntilChanged()
+            .collectLatest { lastVisible ->
+                val start = (lastVisible - 2).coerceAtLeast(0)
+                val end = (lastVisible + 8).coerceAtMost(filteredHistory.lastIndex)
+                if (start <= end) {
+                    val targets = ArrayList<Triple<String, String, Boolean>>(end - start + 1)
+                    for (i in start..end) {
+                        val item = filteredHistory[i]
+                        if (item.posterUrl.isNotBlank()) {
+                            targets.add(
+                                Triple(
+                                    item.posterUrl,
+                                    item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
+                                    item.useProxy,
+                                )
+                            )
+                        }
+                    }
+                    if (targets.isNotEmpty()) {
+                        NativePosterLoader.prefetch(context, targets, maxDimPx = 280)
+                    }
+                }
+            }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1471,7 +1495,9 @@ private fun NativeMemoryAndHistoryScreen(
                         )
                         availableTags.forEach { (tagLabel, tagCount) ->
                             val isSelected = selectedTag?.equals(tagLabel, ignoreCase = true) == true
-                            val palette = NativeStore.resolveTagColorPalette(tagLabel, snapshot.tagColorMap)
+                            val palette = remember(tagLabel, snapshot.tagColorMap) {
+                                NativeStore.resolveTagColorPalette(tagLabel, snapshot.tagColorMap)
+                            }
                             Surface(
                                 color = if (isSelected) palette.pillActiveBg else palette.pillBg,
                                 border = BorderStroke(
@@ -1531,6 +1557,7 @@ private fun NativeMemoryAndHistoryScreen(
             }
 
             LazyColumn(
+                state = historyListState,
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxSize(),
@@ -1645,14 +1672,27 @@ private fun NativeMemoryAndHistoryScreen(
                                         }
                                     }
                                 }
-                                Icon(
-                                    imageVector = StreamForgeIcons.Trash,
-                                    contentDescription = "删除",
-                                    tint = StreamForgeLightColors.Slate400,
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clickable { onDeleteMemory(rec.host) },
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = StreamForgeIcons.Network,
+                                        contentDescription = if (rec.useProxy) "切换为直连" else "开启代理",
+                                        tint = if (rec.useProxy) StreamForgeLightColors.Violet600 else StreamForgeLightColors.Slate400,
+                                        modifier = Modifier
+                                            .size(15.dp)
+                                            .clickable { onToggleMemoryProxy(rec.host) },
+                                    )
+                                    Icon(
+                                        imageVector = StreamForgeIcons.Trash,
+                                        contentDescription = "删除",
+                                        tint = StreamForgeLightColors.Slate400,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable { onDeleteMemory(rec.host) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -2068,13 +2108,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 4）",
+                    text = "纯原生无 WebView 架构（Phase 5）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "局部增量快照写入 + 后台限并发海报预取 + 异步 JSON 构建 + 标签哈希缓存；支持原生新增/编辑站点、SOCKS5 测速、日志查看与更新检查。",
+                    text = "滚动窗口动态海报预取 + 零正则播放器时钟 + 记忆库一键代理切换 + 局部增量写入与低内存回收；原版布局与图标保持不变。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
