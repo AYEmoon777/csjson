@@ -44,6 +44,10 @@ object NativePosterLoader {
         }
     }
 
+    // Negative cache for broken/404 poster URLs so scrolling never re-fetches dead links
+    private const val FAILED_TTL_MS = 60_000L
+    private val failedCache = LruCache<String, Long>(240)
+
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
     private val writeCounter = AtomicInteger(0)
@@ -61,6 +65,29 @@ object NativePosterLoader {
         memoryCache.evictAll()
     }
 
+    fun clearFailedCache() {
+        failedCache.evictAll()
+    }
+
+    fun trimMemory(level: Int) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        ) {
+            memoryCache.evictAll()
+        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            memoryCache.trimToSize(MAX_RAM_BYTES / 2)
+        }
+    }
+
+    private fun isRecentlyFailed(url: String): Boolean {
+        val ts = failedCache.get(url) ?: return false
+        if (System.currentTimeMillis() - ts < FAILED_TTL_MS) {
+            return true
+        }
+        failedCache.remove(url)
+        return false
+    }
+
     suspend fun load(
         context: Context,
         rawUrl: String,
@@ -74,6 +101,7 @@ object NativePosterLoader {
         val cacheKey = buildCacheKey(url, targetDim)
 
         memoryCache.get(cacheKey)?.let { return it }
+        if (isRecentlyFailed(url)) return null
 
         var isOwner = false
         val deferred: CompletableDeferred<ImageBitmap?>
@@ -100,6 +128,9 @@ object NativePosterLoader {
             }
             if (result != null) {
                 memoryCache.put(cacheKey, result)
+                failedCache.remove(url)
+            } else {
+                failedCache.put(url, System.currentTimeMillis())
             }
             return result
         } finally {

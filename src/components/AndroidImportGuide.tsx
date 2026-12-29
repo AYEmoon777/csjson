@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 2）</span>
+              <span>纯原生无 WebView 界面（Phase 3）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              打开时自动同步全部仓库、观看历史、彩色标签与站点记忆，支持双层海报缓存、实时搜索筛选与播放器进度回写。
+              打开时自动同步全部数据；新增原生站点/标签管理、SOCKS5 测速、日志查看、Release 更新检查及多级内存与检索优化。
             </p>
           </div>
           <button

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -20,6 +21,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -96,13 +100,12 @@ private fun emptySnapshot(): NativeAppSnapshot {
 }
 
 /**
- * Pure Kotlin + Jetpack Compose zero-WebView main shell (Phase 2).
- * Features:
- * - Zero main-thread disk I/O with volatile snapshot caching
- * - Async two-tier LRU poster cache (RAM + disk, RGB_565 downsampled)
- * - Exact Web schema parity & colored tag palette (FNV-1a hashed)
- * - Live search + status/tag filter bars with derivedStateOf & safe deduplicated LazyColumn keys
- * - NativeComposePlayerActivity progress write-back with request headers passthrough
+ * Pure Kotlin + Jetpack Compose zero-WebView main shell (Phase 3).
+ * Preserves the exact original TopBar, app icon, light Slate/Blue/Violet palette,
+ * 4-tab layout, and Lucide vector icons while delivering full native diagnostics,
+ * SOCKS5 handshake testing, GitHub release check, site/history editors,
+ * precomputed searchBlob filtering, ThreadLocal date formatters, and
+ * two-tier LRU poster caching with negative failure TTL.
  */
 class NativeMainActivity : ComponentActivity() {
 
@@ -133,6 +136,11 @@ class NativeMainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        NativePosterLoader.trimMemory(level)
+    }
 }
 
 @Composable
@@ -147,6 +155,13 @@ private fun NativeMainShell(
     var snapshot by remember { mutableStateOf(NativeStore.getCachedSnapshot() ?: emptySnapshot()) }
     var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
+    var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var crashLogsTick by remember { mutableStateOf(0) }
+    var isCheckingRelease by remember { mutableStateOf(false) }
+    var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var editingSitePair by remember { mutableStateOf<Pair<String, NativeSiteItem>?>(null) }
+    var editingHistoryKey by remember { mutableStateOf<String?>(null) }
+    var releaseResult by remember { mutableStateOf<NativeReleaseCheckResult?>(null) }
     var jsonPreviewTitle by remember { mutableStateOf<String?>(null) }
     var jsonPreviewBody by remember { mutableStateOf("") }
     var statusBanner by remember { mutableStateOf<String?>(null) }
@@ -154,7 +169,6 @@ private fun NativeMainShell(
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
 
-    // Async initial snapshot load off the main thread for instant first paint
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
             NativeStore.loadSnapshot(context, forceReload = true)
@@ -170,8 +184,9 @@ private fun NativeMainShell(
         activePlaybackHistoryKey = null
         activePlaybackDurationMs = 0L
 
-        if (result.resultCode == Activity.RESULT_OK && result.data != null && !histKey.isNullOrBlank()) {
-            val posMs = result.data!!.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null && !histKey.isNullOrBlank()) {
+            val posMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
             if (posMs >= 0L) {
                 scope.launch {
                     val updated = withContext(Dispatchers.IO) {
@@ -242,6 +257,9 @@ private fun NativeMainShell(
     }
 
     val canBackup = snapshot.nonEmptyRepoCount > 0 || snapshot.memoryRecords.isNotEmpty()
+    val editingHistoryItem = remember(snapshot.watchHistory, editingHistoryKey) {
+        if (editingHistoryKey == null) null else snapshot.watchHistory.firstOrNull { it.key == editingHistoryKey }
+    }
 
     Scaffold(
         containerColor = StreamForgeLightColors.Slate50,
@@ -312,6 +330,9 @@ private fun NativeMainShell(
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onOpenRepoTab = { activeTab = NativeTab.REPO },
+                    onManageSite = { wsId, site ->
+                        editingSitePair = wsId to site
+                    },
                 )
 
                 NativeTab.MEMORY -> NativeMemoryAndHistoryScreen(
@@ -343,6 +364,9 @@ private fun NativeMainShell(
                             Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
                         }
                     },
+                    onManageHistory = { item ->
+                        editingHistoryKey = item.key
+                    },
                     onDeleteHistory = { key ->
                         scope.launch {
                             val updated = withContext(Dispatchers.IO) {
@@ -350,6 +374,9 @@ private fun NativeMainShell(
                             }
                             snapshot = updated
                         }
+                    },
+                    onRequestClearHistory = {
+                        showClearHistoryConfirm = true
                     },
                     onOpenMemorySite = { host ->
                         onOpenInAppBrowser("https://$host")
@@ -380,17 +407,40 @@ private fun NativeMainShell(
 
                 NativeTab.GITHUB -> NativeGitHubAndSystemScreen(
                     snapshot = snapshot,
+                    crashLogsTick = crashLogsTick,
+                    isCheckingRelease = isCheckingRelease,
                     onOpenProxy = { showProxyDialog = true },
                     onOpenAsrPanel = onOpenNativeAsrPanel,
+                    onOpenCrashLogs = { showCrashLogsDialog = true },
                     onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onRefreshSnapshot = {
                         scope.launch {
+                            NativePosterLoader.clearFailedCache()
                             val reloaded = withContext(Dispatchers.IO) {
                                 NativeStore.loadSnapshot(context, forceReload = true)
                             }
                             snapshot = reloaded
-                            Toast.makeText(context, "已刷新本地缓存数据", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "已刷新缓存并重置海报重试", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onCheckRelease = { repoText, versionText ->
+                        if (!isCheckingRelease) {
+                            isCheckingRelease = true
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        NativeStore.checkLatestGitHubRelease(
+                                            rawRepo = repoText,
+                                            currentVersion = versionText,
+                                            useProxy = snapshot.proxyConfig.enabled,
+                                        )
+                                    }
+                                    releaseResult = res
+                                } finally {
+                                    isCheckingRelease = false
+                                }
+                            }
                         }
                     },
                     onBackToWebShell = onBackToWebShell,
@@ -425,6 +475,155 @@ private fun NativeMainShell(
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
+            },
+        )
+    }
+
+    val sitePair = editingSitePair
+    if (sitePair != null) {
+        val (wsId, site) = sitePair
+        NativeSiteManageDialog(
+            site = site,
+            onDismiss = { editingSitePair = null },
+            onOpenBrowser = {
+                editingSitePair = null
+                onOpenInAppBrowser(site.baseUrl)
+            },
+            onToggleEnabled = {
+                editingSitePair = null
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.toggleSiteEnabled(context, wsId, site.id)
+                    }
+                    snapshot = updated
+                }
+            },
+            onToggleProxy = {
+                editingSitePair = null
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.toggleSiteProxy(context, wsId, site.id)
+                    }
+                    snapshot = updated
+                }
+            },
+            onDelete = {
+                editingSitePair = null
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.removeSite(context, wsId, site.id)
+                    }
+                    snapshot = updated
+                    Toast.makeText(context, "已删除站点 ${site.name}", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
+    if (editingHistoryItem != null) {
+        NativeHistoryManageDialog(
+            item = editingHistoryItem,
+            tagColorMap = snapshot.tagColorMap,
+            onDismiss = { editingHistoryKey = null },
+            onToggleCompleted = {
+                val targetKey = editingHistoryItem.key
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.toggleWatchHistoryCompleted(context, targetKey)
+                    }
+                    snapshot = updated
+                }
+            },
+            onResetProgress = {
+                val targetKey = editingHistoryItem.key
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.resetWatchHistoryProgress(context, targetKey)
+                    }
+                    snapshot = updated
+                    Toast.makeText(context, "已重置观看进度", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onSaveTags = { newTags ->
+                val targetKey = editingHistoryItem.key
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.updateWatchHistoryTags(context, targetKey, newTags)
+                    }
+                    snapshot = updated
+                }
+            },
+            onCopyStreamUrl = {
+                copyPlainText(context, "流地址", editingHistoryItem.streamUrl)
+            },
+            onOpenPage = { url ->
+                editingHistoryKey = null
+                onOpenInAppBrowser(url)
+            },
+        )
+    }
+
+    if (showClearHistoryConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryConfirm = false },
+            containerColor = StreamForgeLightColors.White,
+            title = {
+                Text(
+                    text = "清空观看历史？",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+            },
+            text = {
+                Text(
+                    text = "将清空本地原生存储中的全部 ${snapshot.watchHistory.size} 条观看历史记录，此操作不可撤销。",
+                    fontSize = 12.sp,
+                    color = StreamForgeLightColors.Slate600,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearHistoryConfirm = false
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.clearWatchHistory(context)
+                            }
+                            snapshot = updated
+                            Toast.makeText(context, "已清空观看历史", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Rose600),
+                ) {
+                    Text("确认清空", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryConfirm = false }) {
+                    Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+                }
+            },
+        )
+    }
+
+    if (showCrashLogsDialog) {
+        NativeCrashLogsDialog(
+            onDismiss = {
+                showCrashLogsDialog = false
+                crashLogsTick++
+            },
+        )
+    }
+
+    val relRes = releaseResult
+    if (relRes != null) {
+        NativeReleaseCheckDialog(
+            result = relRes,
+            onDismiss = { releaseResult = null },
+            onOpenUrl = { url ->
+                releaseResult = null
+                openExternalUrl(context, url)
             },
         )
     }
@@ -532,7 +731,6 @@ private fun NativeTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    // Proxy pill matching TopBar.tsx
                     Surface(
                         color = if (proxyConfig.enabled) StreamForgeLightColors.Violet50 else StreamForgeLightColors.White,
                         border = BorderStroke(
@@ -572,7 +770,6 @@ private fun NativeTopBar(
                         }
                     }
 
-                    // Restore button matching TopBar.tsx
                     Surface(
                         color = StreamForgeLightColors.White,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
@@ -600,7 +797,6 @@ private fun NativeTopBar(
                         }
                     }
 
-                    // Backup button matching TopBar.tsx
                     Surface(
                         color = if (canBackup) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
                         shape = RoundedCornerShape(8.dp),
@@ -631,7 +827,6 @@ private fun NativeTopBar(
 
             HorizontalDivider(thickness = 1.dp, color = StreamForgeLightColors.Slate100)
 
-            // Exact 4-tab mobile navigation row matching TopBar.tsx
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -710,10 +905,11 @@ private fun NativeExtractorScreen(
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
     onOpenRepoTab: () -> Unit,
+    onManageSite: (String, NativeSiteItem) -> Unit,
 ) {
     var quickUrl by remember { mutableStateOf("") }
     var siteQuery by remember { mutableStateOf("") }
-    var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy
+    var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy, 3=disabled
 
     val activeWs = snapshot.activeWorkspace
     val filteredSites by remember(activeWs, siteQuery, siteFilter) {
@@ -724,13 +920,11 @@ private fun NativeExtractorScreen(
                 val filterOk = when (siteFilter) {
                     1 -> site.playableVerified
                     2 -> site.useProxy
+                    3 -> !site.enabled
                     else -> true
                 }
                 if (!filterOk) return@filter false
-                if (q.isEmpty()) true
-                else site.name.lowercase(Locale.US).contains(q) ||
-                    site.host.lowercase(Locale.US).contains(q) ||
-                    site.baseUrl.lowercase(Locale.US).contains(q)
+                q.isEmpty() || site.searchBlob.contains(q)
             }
         }
     }
@@ -740,7 +934,6 @@ private fun NativeExtractorScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        // Workspace switcher strip matching RepoSwitcherBar.tsx
         if (snapshot.workspaces.isNotEmpty()) {
             item(key = "ws-strip", contentType = "ws-strip") {
                 Row(
@@ -784,7 +977,6 @@ private fun NativeExtractorScreen(
             }
         }
 
-        // Quick URL browser / sniff entry card
         item(key = "extractor-header", contentType = "card-header") {
             Surface(
                 color = StreamForgeLightColors.White,
@@ -958,12 +1150,14 @@ private fun NativeExtractorScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         FilterChipPill("全部", active = siteFilter == 0, onClick = { siteFilter = 0 })
                         FilterChipPill("已验证", active = siteFilter == 1, onClick = { siteFilter = 1 })
                         FilterChipPill("需代理", active = siteFilter == 2, onClick = { siteFilter = 2 })
+                        FilterChipPill("已禁用", active = siteFilter == 3, onClick = { siteFilter = 3 })
                     }
                 }
             }
@@ -979,7 +1173,7 @@ private fun NativeExtractorScreen(
                     contentType = { _, _ -> "site-row" },
                 ) { _, site ->
                     Surface(
-                        color = StreamForgeLightColors.White,
+                        color = if (site.enabled) StreamForgeLightColors.White else StreamForgeLightColors.Slate50,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -1005,10 +1199,13 @@ private fun NativeExtractorScreen(
                                         text = site.name,
                                         fontSize = 13.5.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = StreamForgeLightColors.Slate900,
+                                        color = if (site.enabled) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate500,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
+                                    if (!site.enabled) {
+                                        SmallTag("禁用", StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate500, StreamForgeLightColors.Slate200)
+                                    }
                                     if (site.useProxy) {
                                         SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
                                     }
@@ -1024,12 +1221,25 @@ private fun NativeExtractorScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Icon(
-                                imageVector = StreamForgeIcons.ChevronRight,
-                                contentDescription = "打开",
-                                tint = StreamForgeLightColors.Slate400,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Wrench,
+                                    contentDescription = "站点管理",
+                                    tint = StreamForgeLightColors.Slate400,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { onManageSite(activeWs.id, site) },
+                                )
+                                Icon(
+                                    imageVector = StreamForgeIcons.ChevronRight,
+                                    contentDescription = "打开",
+                                    tint = StreamForgeLightColors.Slate400,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1042,7 +1252,9 @@ private fun NativeExtractorScreen(
 private fun NativeMemoryAndHistoryScreen(
     snapshot: NativeAppSnapshot,
     onResumeHistory: (NativeWatchHistoryItem) -> Unit,
+    onManageHistory: (NativeWatchHistoryItem) -> Unit,
     onDeleteHistory: (String) -> Unit,
+    onRequestClearHistory: () -> Unit,
     onOpenMemorySite: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
 ) {
@@ -1082,14 +1294,7 @@ private fun NativeMemoryAndHistoryScreen(
                     val hasTag = item.tags.any { it.trim().lowercase(Locale.US) == tagKey }
                     if (!hasTag) return@filter false
                 }
-                if (q.isEmpty()) true
-                else {
-                    item.title.lowercase(Locale.US).contains(q) ||
-                        item.siteName.lowercase(Locale.US).contains(q) ||
-                        item.episodeLabel.lowercase(Locale.US).contains(q) ||
-                        item.resolutionLabel.lowercase(Locale.US).contains(q) ||
-                        item.tags.any { it.lowercase(Locale.US).contains(q) }
-                }
+                q.isEmpty() || item.searchBlob.contains(q)
             }
         }
     }
@@ -1104,10 +1309,7 @@ private fun NativeMemoryAndHistoryScreen(
                     else -> true
                 }
                 if (!okFilter) return@filter false
-                if (q.isEmpty()) true
-                else rec.siteName.lowercase(Locale.US).contains(q) ||
-                    rec.host.lowercase(Locale.US).contains(q) ||
-                    rec.category.lowercase(Locale.US).contains(q)
+                q.isEmpty() || rec.searchBlob.contains(q)
             }
         }
     }
@@ -1134,7 +1336,6 @@ private fun NativeMemoryAndHistoryScreen(
         }
 
         if (mode == 0) {
-            // Sticky compact search & filter controls for watch history
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1201,6 +1402,28 @@ private fun NativeMemoryAndHistoryScreen(
                             }
                         }
                     }
+                    if (snapshot.watchHistory.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(StreamForgeLightColors.Slate200)
+                        )
+                        Surface(
+                            color = StreamForgeLightColors.Rose50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { onRequestClearHistory() },
+                        ) {
+                            Text(
+                                text = "清空",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Rose700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1227,6 +1450,7 @@ private fun NativeMemoryAndHistoryScreen(
                             item = item,
                             tagColorMap = snapshot.tagColorMap,
                             onResume = { onResumeHistory(item) },
+                            onManage = { onManageHistory(item) },
                             onDelete = { onDeleteHistory(item.key) },
                         )
                     }
@@ -1340,19 +1564,22 @@ private fun WatchHistoryRowCard(
     item: NativeWatchHistoryItem,
     tagColorMap: Map<String, Int>,
     onResume: () -> Unit,
+    onManage: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val pct = ((item.progressRatio.coerceIn(0.0, 1.0)) * 100.0).toInt()
+    val pct = remember(item.progressRatio) { ((item.progressRatio.coerceIn(0.0, 1.0)) * 100.0).toInt() }
+    val relTime = remember(item.updatedAtMs) { NativeStore.formatRelativeTime(item.updatedAtMs) }
+    val resText = remember(item.resolutionLabel, item.videoWidth, item.videoHeight) {
+        item.resolutionLabel.ifBlank {
+            if (item.videoWidth > 0 && item.videoHeight > 0) "${item.videoWidth}×${item.videoHeight}" else ""
+        }
+    }
     val poster = rememberRemotePoster(
         url = item.posterUrl,
         referer = item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
         useProxy = item.useProxy,
         maxDimPx = 280,
     )
-    val relTime = NativeStore.formatRelativeTime(item.updatedAtMs)
-    val resText = item.resolutionLabel.ifBlank {
-        if (item.videoWidth > 0 && item.videoHeight > 0) "${item.videoWidth}×${item.videoHeight}" else ""
-    }
 
     Surface(
         color = StreamForgeLightColors.White,
@@ -1371,7 +1598,6 @@ private fun WatchHistoryRowCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.Top,
             ) {
-                // Fixed-size poster thumbnail prevents layout shift during async decode
                 Box(
                     modifier = Modifier
                         .width(92.dp)
@@ -1434,14 +1660,27 @@ private fun WatchHistoryRowCard(
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(Modifier.width(6.dp))
-                        Icon(
-                            imageVector = StreamForgeIcons.Trash,
-                            contentDescription = "删除",
-                            tint = StreamForgeLightColors.Slate400,
-                            modifier = Modifier
-                                .size(15.dp)
-                                .clickable { onDelete() },
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Wrench,
+                                contentDescription = "管理标签与进度",
+                                tint = StreamForgeLightColors.Slate400,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clickable { onManage() },
+                            )
+                            Icon(
+                                imageVector = StreamForgeIcons.Trash,
+                                contentDescription = "删除",
+                                tint = StreamForgeLightColors.Slate400,
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .clickable { onDelete() },
+                            )
+                        }
                     }
 
                     Row(
@@ -1486,7 +1725,6 @@ private fun WatchHistoryRowCard(
                 }
             }
 
-            // Thin progress track
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1587,7 +1825,7 @@ private fun NativeRepoStudioScreen(
                                     color = StreamForgeLightColors.Slate900,
                                 )
                                 Text(
-                                    text = "${ws.githubRepoName} · ${ws.sites.size} 站点",
+                                    text = "${ws.githubRepoName} · ${ws.enabledSiteCount}/${ws.sites.size} 站点启用",
                                     fontSize = 11.sp,
                                     color = StreamForgeLightColors.Slate500,
                                 )
@@ -1596,7 +1834,7 @@ private fun NativeRepoStudioScreen(
                         }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             OutlinedButton(
                                 onClick = {
@@ -1605,10 +1843,22 @@ private fun NativeRepoStudioScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
-                                Text("预览 repo.json", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                                Text("repo.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onPreviewJson("${ws.label} - plugins.json", NativeStore.buildPluginsJson(ws))
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text("plugins.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
                             }
                             Button(
                                 onClick = {
@@ -1617,18 +1867,18 @@ private fun NativeRepoStudioScreen(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             ) {
-                                Text("复制 sources", fontSize = 11.5.sp)
+                                Text("复制源", fontSize = 11.sp)
                             }
                             OutlinedButton(
                                 onClick = {
                                     onShareText("${ws.label} sources.json", NativeStore.buildSourcesJson(ws))
                                 },
                                 modifier = Modifier.height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
                                 Icon(
@@ -1649,11 +1899,15 @@ private fun NativeRepoStudioScreen(
 @Composable
 private fun NativeGitHubAndSystemScreen(
     snapshot: NativeAppSnapshot,
+    crashLogsTick: Int,
+    isCheckingRelease: Boolean,
     onOpenProxy: () -> Unit,
     onOpenAsrPanel: () -> Unit,
+    onOpenCrashLogs: () -> Unit,
     onExportBackup: () -> Unit,
     onOpenRestore: () -> Unit,
     onRefreshSnapshot: () -> Unit,
+    onCheckRelease: (String, String) -> Unit,
     onBackToWebShell: () -> Unit,
     onSaveUpdateRepo: (String) -> Unit,
 ) {
@@ -1662,7 +1916,7 @@ private fun NativeGitHubAndSystemScreen(
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(crashLogsTick) {
         val info = withContext(Dispatchers.IO) {
             val v = CrashLogManager.getAppVersion(context).ifBlank { "未知版本" }
             val c = CrashLogManager.getLogs(context).length()
@@ -1672,10 +1926,17 @@ private fun NativeGitHubAndSystemScreen(
         crashCount = info.second
     }
 
-    val syncStatusText = if (snapshot.lastSyncedAtMs > 0L) {
-        "最近同步：${NativeStore.formatRelativeTime(snapshot.lastSyncedAtMs)} · ${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / ${snapshot.memoryRecords.size} 记忆"
-    } else {
-        "尚未从 Web 版自动同步（打开原生外壳时会自动同步）"
+    val syncStatusText = remember(
+        snapshot.lastSyncedAtMs,
+        snapshot.workspaces.size,
+        snapshot.watchHistory.size,
+        snapshot.memoryRecords.size,
+    ) {
+        if (snapshot.lastSyncedAtMs > 0L) {
+            "最近同步：${NativeStore.formatRelativeTime(snapshot.lastSyncedAtMs)} · ${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / ${snapshot.memoryRecords.size} 记忆"
+        } else {
+            "尚未从 Web 版自动同步（打开原生外壳时会自动同步）"
+        }
     }
 
     Column(
@@ -1685,7 +1946,6 @@ private fun NativeGitHubAndSystemScreen(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Pure-native status card
         Surface(
             color = StreamForgeLightColors.Blue50,
             border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
@@ -1697,13 +1957,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 2）",
+                    text = "纯原生无 WebView 架构（Phase 3）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "全异步 IO 内存缓存、双层 LRU 海报图缓存（RGB_565 降采样）、Web 一键无损同步、观看历史进度回写、彩色标签与实时搜索筛选。",
+                    text = "预编译搜索索引 + ThreadLocal 时间格式化 + 失败海报负缓存 + 低内存回收；支持原生站点/标签管理、SOCKS5 握手测速、异常日志查看与 Release 更新检查。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -1751,7 +2011,6 @@ private fun NativeGitHubAndSystemScreen(
             }
         }
 
-        // System info & quick controls
         Surface(
             color = StreamForgeLightColors.White,
             border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -1762,12 +2021,25 @@ private fun NativeGitHubAndSystemScreen(
                 modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "应用与网络",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = StreamForgeLightColors.Slate900,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "应用与网络",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = StreamForgeLightColors.Slate900,
+                    )
+                    Text(
+                        text = "查看日志 ›",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (crashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Blue600,
+                        modifier = Modifier.clickable { onOpenCrashLogs() },
+                    )
+                }
                 Text(
                     text = "当前版本：$versionStr · 异常日志：$crashCount 条",
                     fontSize = 11.5.sp,
@@ -1803,7 +2075,6 @@ private fun NativeGitHubAndSystemScreen(
             }
         }
 
-        // Update repo card
         Surface(
             color = StreamForgeLightColors.White,
             border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -1830,29 +2101,45 @@ private fun NativeGitHubAndSystemScreen(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Button(
                         onClick = { onSaveUpdateRepo(repoText) },
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
-                        Text("保存仓库", fontSize = 12.sp)
+                        Text("保存", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        enabled = !isCheckingRelease,
+                        onClick = { onCheckRelease(repoText, versionStr) },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Text(
+                            text = if (isCheckingRelease) "检查中..." else "检查更新",
+                            fontSize = 11.5.sp,
+                            color = if (isCheckingRelease) StreamForgeLightColors.Slate400 else StreamForgeLightColors.Blue700,
+                        )
                     }
                     OutlinedButton(
                         onClick = onOpenRestore,
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
-                        Text("导入备份", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                        Text("导入", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                     }
                     OutlinedButton(
                         onClick = onExportBackup,
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
-                        Text("导出备份", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                        Text("导出", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                     }
                 }
             }
@@ -1861,16 +2148,299 @@ private fun NativeGitHubAndSystemScreen(
 }
 
 @Composable
+private fun NativeSiteManageDialog(
+    site: NativeSiteItem,
+    onDismiss: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onToggleEnabled: () -> Unit,
+    onToggleProxy: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = site.name,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "${site.baseUrl}\n规则数：${site.ruleCount} · ${if (site.playableVerified) "已验证可播" else "未验证"}",
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    color = StreamForgeLightColors.Slate600,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onToggleEnabled,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = if (site.enabled) "禁用站点" else "启用站点",
+                            fontSize = 12.sp,
+                            color = StreamForgeLightColors.Slate700,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onToggleProxy,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = if (site.useProxy) "切为直连" else "开启代理",
+                            fontSize = 12.sp,
+                            color = StreamForgeLightColors.Violet700,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onOpenBrowser,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text("打开浏览", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onDelete,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text("删除", fontSize = 12.sp, color = StreamForgeLightColors.Rose600)
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeHistoryManageDialog(
+    item: NativeWatchHistoryItem,
+    tagColorMap: Map<String, Int>,
+    onDismiss: () -> Unit,
+    onToggleCompleted: () -> Unit,
+    onResetProgress: () -> Unit,
+    onSaveTags: (List<String>) -> Unit,
+    onCopyStreamUrl: () -> Unit,
+    onOpenPage: (String) -> Unit,
+) {
+    var customTag by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = item.title,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onToggleCompleted,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (item.completed) "标为观看中" else "标为已看完",
+                            fontSize = 11.5.sp,
+                            color = StreamForgeLightColors.Emerald700,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onResetProgress,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text("重置进度", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                }
+
+                Text(
+                    text = "标签（点击预设快速切换）",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = StreamForgeLightColors.Slate700,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    NativeStore.PRESET_TAGS.forEach { preset ->
+                        val active = item.tags.any { it.equals(preset, ignoreCase = true) }
+                        val palette = NativeStore.resolveTagColorPalette(preset, tagColorMap)
+                        Surface(
+                            color = if (active) palette.pillActiveBg else palette.pillBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) palette.pillActiveBg else palette.pillBorder,
+                            ),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.clickable {
+                                val next = if (active) {
+                                    item.tags.filterNot { it.equals(preset, ignoreCase = true) }
+                                } else {
+                                    item.tags + preset
+                                }
+                                onSaveTags(next)
+                            },
+                        ) {
+                            Text(
+                                text = preset,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (active) palette.pillActiveFg else palette.pillFg,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+
+                val customExisting = item.tags.filterNot { t ->
+                    NativeStore.PRESET_TAGS.any { it.equals(t, ignoreCase = true) }
+                }
+                if (customExisting.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        customExisting.forEach { tag ->
+                            val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                            Surface(
+                                color = palette.pillBg,
+                                border = BorderStroke(1.dp, palette.pillBorder),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable {
+                                    onSaveTags(item.tags.filterNot { it.equals(tag, ignoreCase = true) })
+                                },
+                            ) {
+                                Text(
+                                    text = "$tag ×",
+                                    fontSize = 11.sp,
+                                    color = palette.pillFg,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CompactTextField(
+                        value = customTag,
+                        onValueChange = { customTag = it.take(16) },
+                        placeholder = "新增自定义标签...",
+                        leadingIcon = StreamForgeIcons.Plus,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            val clean = NativeStore.normalizeTagName(customTag)
+                            if (clean.isNotEmpty()) {
+                                onSaveTags(item.tags + clean)
+                                customTag = ""
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(38.dp),
+                    ) {
+                        Text("添加", fontSize = 11.5.sp)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (item.streamUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = onCopyStreamUrl,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text("复制流地址", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                        }
+                    }
+                    val origUrl = item.detailUrl.ifBlank { item.pageUrl }
+                    if (origUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onOpenPage(origUrl) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text("打开原页", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("完成", fontSize = 12.sp, color = StreamForgeLightColors.Blue600)
+            }
+        },
+    )
+}
+
+@Composable
 private fun NativeProxySettingsDialog(
     initial: NativeProxyConfig,
     onDismiss: () -> Unit,
     onSave: (NativeProxyConfig) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var enabled by remember { mutableStateOf(initial.enabled) }
     var host by remember { mutableStateOf(initial.host) }
     var portStr by remember { mutableStateOf(initial.port.toString()) }
     var username by remember { mutableStateOf(initial.username) }
     var password by remember { mutableStateOf(initial.password) }
+    var testing by remember { mutableStateOf(false) }
+    var testMessage by remember { mutableStateOf<String?>(null) }
+    var testOk by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1950,25 +2520,71 @@ private fun NativeProxySettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (testMessage != null) {
+                    Surface(
+                        color = if (testOk) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Rose50,
+                        border = BorderStroke(
+                            1.dp,
+                            if (testOk) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Rose200,
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = testMessage ?: "",
+                            fontSize = 11.sp,
+                            color = if (testOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose700,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = {
-                    val p = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 10808
-                    onSave(
-                        NativeProxyConfig(
-                            enabled = enabled,
-                            host = host.trim().ifBlank { "127.0.0.1" },
-                            port = p,
-                            username = username.trim(),
-                            password = password,
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    enabled = !testing,
+                    onClick = {
+                        testing = true
+                        testMessage = "正在测试 SOCKS5 握手..."
+                        val testHost = host.trim().ifBlank { "127.0.0.1" }
+                        val testPort = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 10808
+                        val testUser = username.trim()
+                        val testPass = password
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                ProxyRouter.testSocks5Handshake(testHost, testPort, testUser, testPass, 4000)
+                            }
+                            testing = false
+                            testOk = res.ok
+                            testMessage = if (res.ok) {
+                                "${res.message} (${res.latencyMs}ms)"
+                            } else {
+                                res.message
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(if (testing) "测试中..." else "测速", fontSize = 12.sp, color = StreamForgeLightColors.Violet700)
+                }
+                Button(
+                    onClick = {
+                        val p = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 10808
+                        onSave(
+                            NativeProxyConfig(
+                                enabled = enabled,
+                                host = host.trim().ifBlank { "127.0.0.1" },
+                                port = p,
+                                username = username.trim(),
+                                password = password,
+                            )
                         )
-                    )
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Violet600),
-            ) {
-                Text("保存并应用", fontSize = 12.sp)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Violet600),
+                ) {
+                    Text("保存并应用", fontSize = 12.sp)
+                }
             }
         },
         dismissButton = {
@@ -1980,11 +2596,167 @@ private fun NativeProxySettingsDialog(
 }
 
 @Composable
+private fun NativeCrashLogsDialog(
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var logText by remember { mutableStateOf("正在读取日志...") }
+    var count by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            CrashLogManager.markRead(context)
+            val arr = CrashLogManager.getLogs(context)
+            val sb = StringBuilder()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                sb.append("[").append(obj.optString("timestamp", "")).append("] ")
+                sb.append(obj.optString("title", "Error")).append('\n')
+                val msg = obj.optString("message", "")
+                if (msg.isNotBlank()) sb.append(msg).append('\n')
+                val stack = obj.optString("stack", "")
+                if (stack.isNotBlank()) sb.append(stack.take(800)).append('\n')
+                sb.append("---\n")
+            }
+            arr.length() to if (sb.isEmpty()) "暂无异常崩溃日志。" else sb.toString()
+        }
+        count = loaded.first
+        logText = loaded.second
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = "原生异常日志 ($count)",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+            )
+        },
+        text = {
+            Surface(
+                color = StreamForgeLightColors.Slate900,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp),
+            ) {
+                Text(
+                    text = logText,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                    color = Color(0xFFE2E8F0),
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp),
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (count > 0) {
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { CrashLogManager.clearLogs(context) }
+                                count = 0
+                                logText = "日志已清空。"
+                            }
+                        }
+                    ) {
+                        Text("清空", fontSize = 12.sp, color = StreamForgeLightColors.Rose600)
+                    }
+                }
+                Button(
+                    onClick = { copyPlainText(context, "异常日志", logText) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                ) {
+                    Text("复制", fontSize = 12.sp)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NativeReleaseCheckDialog(
+    result: NativeReleaseCheckResult,
+    onDismiss: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = if (!result.ok) "检查更新失败" else if (result.hasUpdate) "发现新版本 ${result.latestTag}" else "已是最新版本",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = result.message,
+                    fontSize = 12.sp,
+                    color = if (result.ok) StreamForgeLightColors.Slate700 else StreamForgeLightColors.Rose600,
+                )
+                if (result.body.isNotBlank()) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = result.body,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = StreamForgeLightColors.Slate700,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val dl = result.apkUrl.ifBlank { result.htmlUrl }
+            if (result.ok && dl.isNotBlank()) {
+                Button(
+                    onClick = { onOpenUrl(dl) },
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                ) {
+                    Text(if (result.apkUrl.isNotBlank()) "下载 APK" else "查看发布页", fontSize = 12.sp)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
 private fun CompactTextField(
     value: String,
     onValueChange: (String) -> Unit,
     placeholder: String,
-    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    leadingIcon: ImageVector,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -2167,4 +2939,19 @@ private fun sharePlainText(context: Context, title: String, body: String) {
         putExtra(Intent.EXTRA_TEXT, body)
     }
     context.startActivity(Intent.createChooser(intent, title))
+}
+
+private fun openExternalUrl(context: Context, rawUrl: String) {
+    val trimmed = rawUrl.trim()
+    val low = trimmed.lowercase(Locale.US)
+    if (!low.startsWith("http://") && !low.startsWith("https://")) {
+        Toast.makeText(context, "链接格式无效", Toast.LENGTH_SHORT).show()
+        return
+    }
+    try {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
+        context.startActivity(intent)
+    } catch (_: Throwable) {
+        Toast.makeText(context, "未找到可打开此链接的应用", Toast.LENGTH_SHORT).show()
+    }
 }

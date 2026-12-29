@@ -5,6 +5,8 @@ import androidx.compose.ui.graphics.Color
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -14,7 +16,13 @@ import java.util.UUID
 /**
  * Pure-native, zero-WebView JSON persistence store aligned 1:1 with the Web app's
  * localStorage keys and full-backup v2 schema so records migrate losslessly.
- * Features a thread-safe volatile snapshot cache and atomic disk writes.
+ *
+ * Phase 3 optimizations:
+ * - ThreadLocal SimpleDateFormat cache (zero per-row formatter allocations)
+ * - Precomputed lowercase searchBlob on sites, history, and memory items
+ * - Thread-safe ioLock + volatile snapshot cache + atomic temp-rename writes
+ * - Full native mutation helpers (tags, completed, reset, site toggle/proxy/delete)
+ * - Pure-native GitHub release update check routed via ProxyRouter
  */
 data class NativeSiteItem(
     val id: String,
@@ -25,6 +33,7 @@ data class NativeSiteItem(
     val useProxy: Boolean,
     val ruleCount: Int,
     val playableVerified: Boolean,
+    val searchBlob: String,
     val rawJson: JSONObject,
 )
 
@@ -36,7 +45,10 @@ data class NativeWorkspaceItem(
     val config: JSONObject,
     val sites: List<NativeSiteItem>,
     val rawJson: JSONObject,
-)
+) {
+    val enabledSiteCount: Int
+        get() = sites.count { it.enabled }
+}
 
 data class NativeWatchHistoryItem(
     val key: String,
@@ -63,6 +75,7 @@ data class NativeWatchHistoryItem(
     val lastWatchedAt: String,
     val tags: List<String>,
     val useProxy: Boolean,
+    val searchBlob: String,
     val rawJson: JSONObject,
 )
 
@@ -74,6 +87,7 @@ data class NativeMemoryItem(
     val playableVerified: Boolean,
     val searchVerified: Boolean,
     val updatedAt: String,
+    val searchBlob: String,
     val rawJson: JSONObject,
 )
 
@@ -100,6 +114,18 @@ data class NativeSyncResult(
     val siteCount: Int,
     val historyCount: Int,
     val memoryCount: Int,
+)
+
+data class NativeReleaseCheckResult(
+    val ok: Boolean,
+    val hasUpdate: Boolean = false,
+    val latestTag: String = "",
+    val currentVersion: String = "",
+    val releaseName: String = "",
+    val body: String = "",
+    val apkUrl: String = "",
+    val htmlUrl: String = "",
+    val message: String = "",
 )
 
 data class NativeAppSnapshot(
@@ -133,11 +159,47 @@ object NativeStore {
     private const val KEY_UPDATE_REPO = "update_repo"
     private const val KEY_LAST_SYNC_MS = "last_synced_at_ms"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
+    private const val MAX_TAGS_PER_ITEM = 8
+
+    val PRESET_TAGS: List<String> = listOf("电影", "剧集", "动漫", "综艺", "纪录", "收藏", "精彩", "待看")
 
     private val ioLock = Any()
+    private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val VERSION_NUM_REGEX = Regex("\\d+")
 
     @Volatile
     private var cachedSnapshot: NativeAppSnapshot? = null
+
+    private val utcIsoMillisFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat {
+            return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+        }
+    }
+
+    private val utcIsoSecFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat {
+            return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+        }
+    }
+
+    private val utcPlainFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat {
+            return SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+        }
+    }
+
+    private val shortMonthDayFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat {
+            return SimpleDateFormat("MM-dd", Locale.US)
+        }
+    }
 
     /**
      * Exact 14-color Tailwind palette mirroring WATCH_HISTORY_TAG_PALETTE in src/lib/watchHistory.ts.
@@ -174,7 +236,7 @@ object NativeStore {
     )
 
     fun resolveTagColorPalette(tag: String, colorMap: Map<String, Int>): NativeTagColorToken {
-        val key = tag.trim().replace(Regex("\\s+"), " ").take(16).lowercase(Locale.US)
+        val key = normalizeTagName(tag).lowercase(Locale.US)
         val mapped = colorMap[key]
         val idx = if (mapped != null && mapped in TAG_PALETTE.indices) {
             mapped
@@ -183,6 +245,10 @@ object NativeStore {
             (h % TAG_PALETTE.size.toLong()).toInt()
         }
         return TAG_PALETTE[idx]
+    }
+
+    fun normalizeTagName(tag: String): String {
+        return tag.trim().replace(WHITESPACE_REGEX, " ").take(16)
     }
 
     /** Exact FNV-1a 32-bit unsigned hash matching hashTagString in src/lib/watchHistory.ts. */
@@ -407,6 +473,109 @@ object NativeStore {
         }
     }
 
+    private fun mutateWorkspaceSite(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        transform: (JSONObject) -> JSONObject?,
+    ): NativeAppSnapshot {
+        synchronized(ioLock) {
+            val file = File(dir(context), FILE_WORKSPACES)
+            val arr = try {
+                JSONArray(readText(file) ?: "[]")
+            } catch (_: Throwable) {
+                JSONArray()
+            }
+            var changed = false
+            for (i in 0 until arr.length()) {
+                val wsObj = arr.optJSONObject(i) ?: continue
+                if (wsObj.optString("id", "ws-$i") != workspaceId) continue
+                val sites = wsObj.optJSONArray("sites") ?: JSONArray()
+                val nextSites = JSONArray()
+                for (j in 0 until sites.length()) {
+                    val sObj = sites.optJSONObject(j) ?: continue
+                    val id = sObj.optString("id", "site-$i-$j").ifBlank { "site-$i-$j" }
+                    if (id == siteId) {
+                        val updated = transform(JSONObject(sObj.toString()))
+                        if (updated != null) {
+                            nextSites.put(updated)
+                        }
+                        changed = true
+                    } else {
+                        nextSites.put(sObj)
+                    }
+                }
+                wsObj.put("sites", nextSites)
+                break
+            }
+            if (changed) {
+                writeText(file, arr.toString())
+                cachedSnapshot = null
+                return loadSnapshot(context, forceReload = true)
+            }
+            return loadSnapshot(context)
+        }
+    }
+
+    fun toggleSiteEnabled(context: Context, workspaceId: String, siteId: String): NativeAppSnapshot {
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            site.put("enabled", !site.optBoolean("enabled", true))
+            site
+        }
+    }
+
+    fun toggleSiteProxy(context: Context, workspaceId: String, siteId: String): NativeAppSnapshot {
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            site.put("useProxy", !site.optBoolean("useProxy", false))
+            site
+        }
+    }
+
+    fun removeSite(context: Context, workspaceId: String, siteId: String): NativeAppSnapshot {
+        return mutateWorkspaceSite(context, workspaceId, siteId) { null }
+    }
+
+    private fun mutateWatchHistoryItem(
+        context: Context,
+        itemKey: String,
+        moveToFront: Boolean = false,
+        transform: (JSONObject) -> JSONObject?,
+    ): NativeAppSnapshot {
+        if (itemKey.isBlank()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val file = File(dir(context), FILE_HISTORY)
+            val arr = try {
+                JSONArray(readText(file) ?: "[]")
+            } catch (_: Throwable) {
+                JSONArray()
+            }
+            var changed = false
+            var frontObj: JSONObject? = null
+            val outList = ArrayList<JSONObject>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (!changed && resolveHistoryItemKey(obj, i) == itemKey) {
+                    val updated = transform(JSONObject(obj.toString()))
+                    changed = true
+                    if (updated != null) {
+                        if (moveToFront) frontObj = updated else outList.add(updated)
+                    }
+                } else {
+                    outList.add(obj)
+                }
+            }
+            if (changed) {
+                val next = JSONArray()
+                if (frontObj != null) next.put(frontObj)
+                for (o in outList) next.put(o)
+                writeText(file, next.toString())
+                cachedSnapshot = null
+                return loadSnapshot(context, forceReload = true)
+            }
+            return loadSnapshot(context)
+        }
+    }
+
     /**
      * Writes back returned playback position from NativeComposePlayerActivity into watch history.
      * Guards against wiping saved progress (>3s) with transient <0.5s positions on fast close.
@@ -417,83 +586,82 @@ object NativeStore {
         positionMs: Long,
         durationMs: Long = 0L,
     ): NativeAppSnapshot {
-        if (itemKey.isBlank()) return loadSnapshot(context)
-        synchronized(ioLock) {
-            val storeDir = dir(context)
-            val file = File(storeDir, FILE_HISTORY)
-            val arr = try {
-                JSONArray(readText(file) ?: "[]")
-            } catch (_: Throwable) {
-                JSONArray()
+        val incomingCurSec = (positionMs / 1000.0).coerceAtLeast(0.0)
+        val incomingDurSec = (durationMs / 1000.0).coerceAtLeast(0.0)
+        return mutateWatchHistoryItem(context, itemKey, moveToFront = true) { copy ->
+            val prevCur = copy.optDouble("currentTimeSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+            val prevDur = copy.optDouble("durationSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+            if (incomingCurSec <= 0.5 && prevCur >= 3.0) {
+                return@mutateWatchHistoryItem copy
             }
+            val nextDur = if (incomingDurSec > 0.0) incomingDurSec else prevDur
+            val clampedCur = if (nextDur > 0.0) incomingCurSec.coerceAtMost(nextDur) else incomingCurSec
+            val ratio = if (nextDur > 0.0) (clampedCur / nextDur).coerceIn(0.0, 1.0) else 0.0
+            val completed = nextDur >= 10.0 && ratio >= COMPLETE_THRESHOLD_RATIO
+            val nowMs = System.currentTimeMillis()
 
-            val incomingCurSec = (positionMs / 1000.0).coerceAtLeast(0.0)
-            val incomingDurSec = (durationMs / 1000.0).coerceAtLeast(0.0)
-            var matchedObj: JSONObject? = null
-            val others = ArrayList<JSONObject>(arr.length())
+            copy.put("currentTimeSeconds", Math.round(clampedCur * 100.0) / 100.0)
+            copy.put("durationSeconds", Math.round(nextDur * 100.0) / 100.0)
+            copy.put("progressRatio", Math.round(ratio * 10000.0) / 10000.0)
+            copy.put("completed", completed)
+            copy.put("lastWatchedAt", formatIsoUtc(nowMs))
+            copy.put("updatedAtMs", nowMs)
+            copy
+        }
+    }
 
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val key = resolveHistoryItemKey(obj, i)
-                if (matchedObj == null && key == itemKey) {
-                    val prevCur = obj.optDouble("currentTimeSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-                    val prevDur = obj.optDouble("durationSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-
-                    // Preserve existing progress if closing quickly before playback started
-                    if (incomingCurSec <= 0.5 && prevCur >= 3.0) {
-                        matchedObj = obj
-                        continue
-                    }
-
-                    val nextDur = if (incomingDurSec > 0.0) incomingDurSec else prevDur
-                    val clampedCur = if (nextDur > 0.0) incomingCurSec.coerceAtMost(nextDur) else incomingCurSec
-                    val ratio = if (nextDur > 0.0) (clampedCur / nextDur).coerceIn(0.0, 1.0) else 0.0
-                    val completed = nextDur >= 10.0 && ratio >= COMPLETE_THRESHOLD_RATIO
-                    val nowMs = System.currentTimeMillis()
-                    val nowIso = formatIsoUtc(nowMs)
-
-                    val copy = JSONObject(obj.toString())
-                    copy.put("currentTimeSeconds", Math.round(clampedCur * 100.0) / 100.0)
-                    copy.put("durationSeconds", Math.round(nextDur * 100.0) / 100.0)
-                    copy.put("progressRatio", Math.round(ratio * 10000.0) / 10000.0)
-                    copy.put("completed", completed)
-                    copy.put("lastWatchedAt", nowIso)
-                    copy.put("updatedAtMs", nowMs)
-                    matchedObj = copy
-                } else {
-                    others.add(obj)
+    fun toggleWatchHistoryCompleted(context: Context, itemKey: String): NativeAppSnapshot {
+        return mutateWatchHistoryItem(context, itemKey) { copy ->
+            val dur = copy.optDouble("durationSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+            val curCompleted = copy.optBoolean("completed", false)
+            val nextCompleted = !curCompleted
+            copy.put("completed", nextCompleted)
+            if (nextCompleted) {
+                copy.put("progressRatio", 1.0)
+                if (dur > 0.0) copy.put("currentTimeSeconds", dur)
+            } else {
+                val cur = copy.optDouble("currentTimeSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+                if (dur > 0.0 && cur >= dur * COMPLETE_THRESHOLD_RATIO) {
+                    copy.put("currentTimeSeconds", 0.0)
+                    copy.put("progressRatio", 0.0)
                 }
             }
+            copy
+        }
+    }
 
-            if (matchedObj != null) {
-                val next = JSONArray()
-                next.put(matchedObj)
-                for (o in others) next.put(o)
-                writeText(file, next.toString())
-                cachedSnapshot = null
-                return loadSnapshot(context, forceReload = true)
-            }
-            return loadSnapshot(context)
+    fun resetWatchHistoryProgress(context: Context, itemKey: String): NativeAppSnapshot {
+        return mutateWatchHistoryItem(context, itemKey) { copy ->
+            copy.put("currentTimeSeconds", 0.0)
+            copy.put("progressRatio", 0.0)
+            copy.put("completed", false)
+            copy
+        }
+    }
+
+    fun updateWatchHistoryTags(context: Context, itemKey: String, tags: List<String>): NativeAppSnapshot {
+        val seen = HashSet<String>()
+        val cleanArr = JSONArray()
+        for (raw in tags) {
+            val clean = normalizeTagName(raw)
+            val lower = clean.lowercase(Locale.US)
+            if (clean.isEmpty() || !seen.add(lower)) continue
+            cleanArr.put(clean)
+            if (cleanArr.length() >= MAX_TAGS_PER_ITEM) break
+        }
+        return mutateWatchHistoryItem(context, itemKey) { copy ->
+            copy.put("tags", cleanArr)
+            copy
         }
     }
 
     fun removeWatchHistory(context: Context, key: String): NativeAppSnapshot {
+        return mutateWatchHistoryItem(context, key) { null }
+    }
+
+    fun clearWatchHistory(context: Context): NativeAppSnapshot {
         synchronized(ioLock) {
-            val storeDir = dir(context)
-            val file = File(storeDir, FILE_HISTORY)
-            val arr = try {
-                JSONArray(readText(file) ?: "[]")
-            } catch (_: Throwable) {
-                JSONArray()
-            }
-            val next = JSONArray()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (resolveHistoryItemKey(obj, i) != key) {
-                    next.put(obj)
-                }
-            }
-            writeText(file, next.toString())
+            writeText(File(dir(context), FILE_HISTORY), "[]")
             cachedSnapshot = null
             return loadSnapshot(context, forceReload = true)
         }
@@ -501,8 +669,7 @@ object NativeStore {
 
     fun removeMemoryRecord(context: Context, host: String): NativeAppSnapshot {
         synchronized(ioLock) {
-            val storeDir = dir(context)
-            val file = File(storeDir, FILE_MEMORY)
+            val file = File(dir(context), FILE_MEMORY)
             val arr = try {
                 JSONArray(readText(file) ?: "[]")
             } catch (_: Throwable) {
@@ -664,12 +831,145 @@ object NativeStore {
         }.toString(2)
     }
 
+    fun buildPluginsJson(workspace: NativeWorkspaceItem): String {
+        val cfg = workspace.config
+        val rawBase = cfg.optString(
+            "baseRawUrl",
+            "https://raw.githubusercontent.com/your-username/${workspace.githubRepoName}/builds"
+        ).trimEnd('/')
+        val arr = JSONArray()
+        for (site in workspace.sites) {
+            if (!site.enabled) continue
+            val safeName = site.name.replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]+"), "")
+            val internalName = site.rawJson.optString("internalName", safeName.ifBlank { site.id })
+            arr.put(
+                JSONObject().apply {
+                    put("name", site.name)
+                    put("internalName", internalName)
+                    put("url", "$rawBase/$internalName.cs3")
+                    put("version", site.rawJson.optInt("version", 1))
+                    put("status", 1)
+                    put("language", site.rawJson.optString("language", "zh"))
+                    put("authors", JSONArray().put(cfg.optString("author", "CloudStreamForge")))
+                }
+            )
+        }
+        return arr.toString(2)
+    }
+
     fun buildSourcesJson(workspace: NativeWorkspaceItem): String {
         val arr = JSONArray()
         for (site in workspace.sites) {
             arr.put(site.rawJson)
         }
         return arr.toString(2)
+    }
+
+    /**
+     * Pure-native GitHub latest Release check routed through ProxyRouter.
+     * Never throws; always returns a structured NativeReleaseCheckResult.
+     */
+    fun checkLatestGitHubRelease(
+        rawRepo: String,
+        currentVersion: String,
+        useProxy: Boolean,
+    ): NativeReleaseCheckResult {
+        val slug = rawRepo.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .trim('/')
+            .removeSuffix(".git")
+        if (!REPO_SLUG_REGEX.matches(slug)) {
+            return NativeReleaseCheckResult(
+                ok = false,
+                currentVersion = currentVersion,
+                message = "请输入有效的 GitHub 仓库（格式 owner/repo）",
+            )
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            val apiUrl = "https://api.github.com/repos/$slug/releases/latest"
+            conn = ProxyRouter.openConnection(URL(apiUrl), useProxy)
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 8000
+            conn.readTimeout = 9000
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            conn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+
+            val code = conn.responseCode
+            if (code == 404) {
+                return NativeReleaseCheckResult(
+                    ok = false,
+                    currentVersion = currentVersion,
+                    message = "未找到该仓库的 Release 发布（HTTP 404）",
+                )
+            }
+            if (code !in 200..299) {
+                return NativeReleaseCheckResult(
+                    ok = false,
+                    currentVersion = currentVersion,
+                    message = "检查更新失败（HTTP $code）",
+                )
+            }
+            val bodyStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(bodyStr)
+            val tag = json.optString("tag_name", "").trim()
+            val name = json.optString("name", tag).ifBlank { tag }
+            val notes = json.optString("body", "").trim().take(1200)
+            val htmlUrl = json.optString("html_url", "https://github.com/$slug/releases").trim()
+            var apkUrl = ""
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val dl = a.optString("browser_download_url", "")
+                    if (dl.endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = dl
+                        break
+                    }
+                }
+            }
+            val hasUpdate = compareVersionTags(tag, currentVersion) > 0
+            NativeReleaseCheckResult(
+                ok = true,
+                hasUpdate = hasUpdate,
+                latestTag = tag,
+                currentVersion = currentVersion,
+                releaseName = name,
+                body = notes,
+                apkUrl = apkUrl,
+                htmlUrl = htmlUrl,
+                message = if (hasUpdate) "发现新版本 $tag" else "当前已是最新版本 ($tag)",
+            )
+        } catch (t: Throwable) {
+            NativeReleaseCheckResult(
+                ok = false,
+                currentVersion = currentVersion,
+                message = "网络请求失败：${t.message ?: t.javaClass.simpleName}",
+            )
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+                // ignore
+            }
+        }
+    }
+
+    private fun compareVersionTags(remoteTag: String, localVersion: String): Int {
+        val localMain = localVersion.substringBefore(" (").trim()
+        val rNums = VERSION_NUM_REGEX.findAll(remoteTag).mapNotNull { it.value.toIntOrNull() }.toList()
+        val lNums = VERSION_NUM_REGEX.findAll(localMain).mapNotNull { it.value.toIntOrNull() }.toList()
+        if (rNums.isEmpty() || lNums.isEmpty()) {
+            return if (remoteTag.trim().equals(localMain, ignoreCase = true)) 0 else 0
+        }
+        val maxLen = maxOf(rNums.size, lNums.size)
+        for (i in 0 until maxLen) {
+            val rv = rNums.getOrElse(i) { 0 }
+            val lv = lNums.getOrElse(i) { 0 }
+            if (rv != lv) return rv.compareTo(lv)
+        }
+        return 0
     }
 
     private fun validateJsonArray(raw: String): JSONArray? {
@@ -721,18 +1021,21 @@ object NativeStore {
                     val s = sitesArr.optJSONObject(j) ?: continue
                     val baseUrl = s.optString("baseUrl", s.optString("url", ""))
                     val host = extractHost(baseUrl)
+                    val name = s.optString("name", host.ifBlank { "未命名站点" }).ifBlank { host.ifBlank { "未命名站点" } }
                     val selectors = s.optJSONObject("selectors")
                     val ruleCount = selectors?.length() ?: 0
+                    val blob = "$name $host $baseUrl".lowercase(Locale.US)
                     sites.add(
                         NativeSiteItem(
                             id = s.optString("id", "site-$i-$j").ifBlank { "site-$i-$j" },
-                            name = s.optString("name", host.ifBlank { "未命名站点" }).ifBlank { host.ifBlank { "未命名站点" } },
+                            name = name,
                             baseUrl = baseUrl,
                             host = host,
                             enabled = s.optBoolean("enabled", true),
                             useProxy = s.optBoolean("useProxy", false),
                             ruleCount = ruleCount,
                             playableVerified = s.optBoolean("playableVerified", false),
+                            searchBlob = blob,
                             rawJson = s,
                         )
                     )
@@ -783,6 +1086,7 @@ object NativeStore {
                     val v = tagsArr.optString(t, "").trim()
                     if (v.isNotEmpty()) tags.add(v)
                 }
+                val title = obj.optString("title", "未命名视频").ifBlank { "未命名视频" }
                 val streamUrl = obj.optString("streamUrl", obj.optString("lastStreamUrl", "")).trim()
                 val pageUrl = obj.optString("pageUrl", "").trim()
                 val detailUrl = obj.optString("detailUrl", "").trim()
@@ -799,21 +1103,28 @@ object NativeStore {
                 val completed = obj.optBoolean("completed", durSec >= 10.0 && ratio >= COMPLETE_THRESHOLD_RATIO)
                 val lastWatchedIso = obj.optString("lastWatchedAt", obj.optString("updatedAt", "")).trim()
                 val rawUpdatedMs = obj.optLong("updatedAtMs", 0L)
-                val updatedAtMs = if (rawUpdatedMs > 0L) {
-                    rawUpdatedMs
-                } else {
-                    parseIsoEpochMs(lastWatchedIso)
-                }
+                val updatedAtMs = if (rawUpdatedMs > 0L) rawUpdatedMs else parseIsoEpochMs(lastWatchedIso)
                 val hostFallback = extractHost(detailUrl.ifBlank { pageUrl.ifBlank { streamUrl } })
+                val siteName = obj.optString("siteName", hostFallback).ifBlank { hostFallback }
                 val resLabel = obj.optString("resolutionLabel", "").trim()
+                val epLabel = obj.optString("episodeLabel", "").trim()
                 val vw = obj.optInt("videoWidth", 0)
                 val vh = obj.optInt("videoHeight", 0)
+                val searchBlob = buildString(96) {
+                    append(title).append(' ')
+                    append(siteName).append(' ')
+                    append(epLabel).append(' ')
+                    append(resLabel).append(' ')
+                    for (t in tags) {
+                        append(t).append(' ')
+                    }
+                }.lowercase(Locale.US)
 
                 list.add(
                     NativeWatchHistoryItem(
                         key = resolveHistoryItemKey(obj, i),
-                        title = obj.optString("title", "未命名视频").ifBlank { "未命名视频" },
-                        siteName = obj.optString("siteName", hostFallback).ifBlank { hostFallback },
+                        title = title,
+                        siteName = siteName,
                         pageUrl = pageUrl,
                         detailUrl = detailUrl,
                         posterUrl = obj.optString("posterUrl", "").trim(),
@@ -822,7 +1133,7 @@ object NativeStore {
                         origin = obj.optString("origin", "").trim(),
                         userAgent = obj.optString("userAgent", "").trim(),
                         resolutionLabel = resLabel,
-                        episodeLabel = obj.optString("episodeLabel", "").trim(),
+                        episodeLabel = epLabel,
                         isHls = obj.optString("streamType", "").equals("hls", ignoreCase = true) ||
                             streamUrl.contains(".m3u8", ignoreCase = true),
                         currentTimeSeconds = curSec,
@@ -836,6 +1147,7 @@ object NativeStore {
                         lastWatchedAt = lastWatchedIso,
                         tags = tags,
                         useProxy = obj.optBoolean("useProxy", false),
+                        searchBlob = searchBlob,
                         rawJson = obj,
                     )
                 )
@@ -855,17 +1167,20 @@ object NativeStore {
                 val obj = arr.optJSONObject(i) ?: continue
                 val host = obj.optString("host", "").trim()
                 if (host.isBlank()) continue
+                val siteName = obj.optString("siteName", host).ifBlank { host }
+                val category = obj.optString("category", "").trim()
                 list.add(
                     NativeMemoryItem(
                         host = host,
-                        siteName = obj.optString("siteName", host).ifBlank { host },
-                        category = obj.optString("category", "").trim(),
+                        siteName = siteName,
+                        category = category,
                         useProxy = obj.optBoolean("useProxy", false),
                         playableVerified = obj.optBoolean("playableVerified", false) ||
                             obj.optString("playbackStatus", "").equals("ok", ignoreCase = true),
                         searchVerified = obj.optBoolean("searchVerified", false) ||
                             obj.optString("searchStatus", "").equals("ok", ignoreCase = true),
                         updatedAt = obj.optString("updatedAt", "").trim(),
+                        searchBlob = "$siteName $host $category".lowercase(Locale.US),
                         rawJson = obj,
                     )
                 )
@@ -886,32 +1201,24 @@ object NativeStore {
     }
 
     private fun formatIsoUtc(epochMs: Long): String {
-        return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(epochMs))
+        return (utcIsoMillisFmt.get() ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)).format(Date(epochMs))
     }
 
-    /** API-24-safe ISO-8601 UTC timestamp parser (avoids java.time). */
+    /** API-24-safe ISO-8601 UTC timestamp parser using ThreadLocal formatters (avoids java.time). */
     fun parseIsoEpochMs(iso: String): Long {
         val clean = iso.trim()
         if (clean.isEmpty()) return 0L
         clean.toLongOrNull()?.let { num ->
             return if (num > 0L) num else 0L
         }
-        val patterns = arrayOf(
-            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-            "yyyy-MM-dd'T'HH:mm:ss'Z'",
-            "yyyy-MM-dd HH:mm:ss",
-        )
-        for (pattern in patterns) {
+        val fmts = arrayOf(utcIsoMillisFmt.get(), utcIsoSecFmt.get(), utcPlainFmt.get())
+        for (fmt in fmts) {
+            if (fmt == null) continue
             try {
-                val fmt = SimpleDateFormat(pattern, Locale.US).apply {
-                    timeZone = TimeZone.getTimeZone("UTC")
-                }
                 val parsed = fmt.parse(clean)
                 if (parsed != null) return parsed.time
             } catch (_: Throwable) {
-                // try next pattern
+                // try next formatter
             }
         }
         return 0L
@@ -937,9 +1244,7 @@ object NativeStore {
             diffSec < 3600L -> "${diffSec / 60L} 分钟前"
             diffSec < 86400L -> "${diffSec / 3600L} 小时前"
             diffSec < 86400L * 30L -> "${diffSec / 86400L} 天前"
-            else -> {
-                SimpleDateFormat("MM-dd", Locale.US).format(Date(epochMs))
-            }
+            else -> (shortMonthDayFmt.get() ?: SimpleDateFormat("MM-dd", Locale.US)).format(Date(epochMs))
         }
     }
 }
