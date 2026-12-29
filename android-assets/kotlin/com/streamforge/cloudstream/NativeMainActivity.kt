@@ -161,6 +161,7 @@ private fun NativeMainShell(
     var showProxyDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
     var showAddSiteDialog by remember { mutableStateOf(false) }
+    var showAddWorkspaceDialog by remember { mutableStateOf(false) }
     var crashLogsTick by remember { mutableStateOf(0) }
     var posterCacheTick by remember { mutableStateOf(0) }
     var isCheckingRelease by remember { mutableStateOf(false) }
@@ -336,6 +337,7 @@ private fun NativeMainShell(
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onOpenRepoTab = { activeTab = NativeTab.REPO },
+                    onAddWorkspace = { showAddWorkspaceDialog = true },
                     onAddSite = { showAddSiteDialog = true },
                     onManageSite = { wsId, site ->
                         editingSitePair = wsId to site
@@ -521,6 +523,26 @@ private fun NativeMainShell(
         )
     }
 
+    if (showAddWorkspaceDialog) {
+        NativeAddWorkspaceDialog(
+            onDismiss = { showAddWorkspaceDialog = false },
+            onAdd = { label, category ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.addWorkspace(context, label, category)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        showAddWorkspaceDialog = false
+                        Toast.makeText(context, "已创建仓库「$label」", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "创建失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        )
+    }
+
     if (showAddSiteDialog) {
         NativeAddSiteDialog(
             onDismiss = { showAddSiteDialog = false },
@@ -630,6 +652,14 @@ private fun NativeMainShell(
                     snapshot = updated
                 }
             },
+            onSetTagColor = { tag, colorIdx ->
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.setTagColor(context, tag, colorIdx)
+                    }
+                    snapshot = updated
+                }
+            },
             onCopyStreamUrl = {
                 copyPlainText(context, "流地址", editingHistoryItem.streamUrl)
             },
@@ -706,6 +736,19 @@ private fun NativeMainShell(
     }
 
     if (jsonPreviewTitle != null) {
+        val previewLimit = 16_000
+        val displayJson = remember(jsonPreviewBody) {
+            if (jsonPreviewBody.length <= previewLimit) {
+                jsonPreviewBody
+            } else {
+                buildString(previewLimit + 80) {
+                    append(jsonPreviewBody, 0, previewLimit)
+                    append("\n\n…（预览已截断，完整共 ")
+                    append(jsonPreviewBody.length)
+                    append(" 字符；点击下方「复制」可复制全部内容）")
+                }
+            }
+        }
         AlertDialog(
             onDismissRequest = { jsonPreviewTitle = null },
             containerColor = StreamForgeLightColors.White,
@@ -726,7 +769,7 @@ private fun NativeMainShell(
                         .height(260.dp),
                 ) {
                     Text(
-                        text = jsonPreviewBody,
+                        text = displayJson,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         lineHeight = 14.sp,
@@ -982,6 +1025,7 @@ private fun NativeExtractorScreen(
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
     onOpenRepoTab: () -> Unit,
+    onAddWorkspace: () -> Unit,
     onAddSite: () -> Unit,
     onManageSite: (String, NativeSiteItem) -> Unit,
 ) {
@@ -1049,6 +1093,24 @@ private fun NativeExtractorScreen(
                                     color = if (selected) Color(0xFF93C5FD) else StreamForgeLightColors.Slate500,
                                 )
                             }
+                        }
+                    }
+                    Surface(
+                        color = StreamForgeLightColors.White,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.clickable { onAddWorkspace() },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Plus,
+                                contentDescription = "新建仓库",
+                                tint = StreamForgeLightColors.Slate600,
+                                modifier = Modifier.size(14.dp),
+                            )
                         }
                     }
                 }
@@ -2108,13 +2170,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 5）",
+                    text = "纯原生无 WebView 架构（Phase 6）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "滚动窗口动态海报预取 + 零正则播放器时钟 + 记忆库一键代理切换 + 局部增量写入与低内存回收；原版布局与图标保持不变。",
+                    text = "全端零 String.format + 大 JSON 预览自动截断保流畅；支持纯原生新建仓库与 14 色标签自定义配色，原版布局与图标保持不变。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -2497,6 +2559,63 @@ private fun NativeSiteManageDialog(
     )
 }
 
+@Composable
+private fun NativeAddWorkspaceDialog(
+    onDismiss: () -> Unit,
+    onAdd: (label: String, category: String) -> Unit,
+) {
+    var label by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("综合影视") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = "新建仓库",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("仓库名称", fontSize = 11.5.sp) },
+                    placeholder = { Text("例如 动漫源库", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("分类", fontSize = 11.5.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onAdd(label, category) },
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text("创建", fontSize = 12.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NativeHistoryManageDialog(
@@ -2506,10 +2625,12 @@ private fun NativeHistoryManageDialog(
     onToggleCompleted: () -> Unit,
     onResetProgress: () -> Unit,
     onSaveTags: (List<String>) -> Unit,
+    onSetTagColor: (tag: String, colorIndex: Int) -> Unit,
     onCopyStreamUrl: () -> Unit,
     onOpenPage: (String) -> Unit,
 ) {
     var customTag by remember { mutableStateOf("") }
+    var colorTargetTag by remember(item.key) { mutableStateOf(item.tags.firstOrNull() ?: "") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2619,6 +2740,66 @@ private fun NativeHistoryManageDialog(
                                     fontSize = 11.sp,
                                     color = palette.pillFg,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (item.tags.isNotEmpty()) {
+                    val activeTarget = item.tags.firstOrNull { it.equals(colorTargetTag, ignoreCase = true) }
+                        ?: item.tags.first()
+                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                            text = "标签配色（$activeTarget）",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate600,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            item.tags.forEach { t ->
+                                val isTarget = t.equals(activeTarget, ignoreCase = true)
+                                val p = remember(t, tagColorMap) {
+                                    NativeStore.resolveTagColorPalette(t, tagColorMap)
+                                }
+                                Surface(
+                                    color = if (isTarget) p.pillActiveBg else p.pillBg,
+                                    border = BorderStroke(1.dp, if (isTarget) p.pillActiveBg else p.pillBorder),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.clickable { colorTargetTag = t },
+                                ) {
+                                    Text(
+                                        text = t,
+                                        fontSize = 10.sp,
+                                        color = if (isTarget) p.pillActiveFg else p.pillFg,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            val activePalette = remember(activeTarget, tagColorMap) {
+                                NativeStore.resolveTagColorPalette(activeTarget, tagColorMap)
+                            }
+                            NativeStore.TAG_PALETTE.forEachIndexed { idx, token ->
+                                val isSelected = token.name == activePalette.name
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(token.dot)
+                                        .border(
+                                            width = if (isSelected) 2.dp else 0.5.dp,
+                                            color = if (isSelected) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate200,
+                                            shape = CircleShape,
+                                        )
+                                        .clickable { onSetTagColor(activeTarget, idx) }
                                 )
                             }
                         }

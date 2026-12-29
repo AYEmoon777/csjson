@@ -1499,6 +1499,13 @@ private fun RuntimeStatusRow(
 
 private fun formatOffsetLabel(offsetMs: Int): String {
     if (offsetMs == 0) return "0.0s (默认)"
-    val sec = String.format(java.util.Locale.US, "%.1f", offsetMs / 1000f)
-    return if (offsetMs > 0) "+${sec}s (提前)" else "${sec}s (延后)"
+    val absMs = if (offsetMs < 0) -offsetMs else offsetMs
+    val tenths = (absMs + 50) / 100
+    val whole = tenths / 10
+    val frac = tenths % 10
+    return buildString(14) {
+        append(if (offsetMs > 0) '+' else '-')
+        append(whole).append('.').append(frac).append("s ")
+        append(if (offsetMs > 0) "(提前)" else "(延后)")
+    }
 }

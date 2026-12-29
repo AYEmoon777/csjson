@@ -543,6 +543,68 @@ object NativeStore {
         writeText(File(dir(context), FILE_HISTORY), arr.toString())
     }
 
+    fun setTagColor(context: Context, rawTag: String, paletteIndex: Int): NativeAppSnapshot {
+        val key = normalizeTagName(rawTag).lowercase(Locale.US)
+        if (key.isEmpty() || paletteIndex !in TAG_PALETTE.indices) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nextMap = HashMap<String, Int>(snap.tagColorMap.size + 1)
+            nextMap.putAll(snap.tagColorMap)
+            nextMap[key] = paletteIndex
+            val obj = JSONObject()
+            for ((k, v) in nextMap) {
+                obj.put(k, v)
+            }
+            writeText(File(dir(context), FILE_TAG_COLORS), obj.toString())
+            val updated = snap.copy(tagColorMap = nextMap)
+            cachedSnapshot = updated
+            return updated
+        }
+    }
+
+    fun addWorkspace(
+        context: Context,
+        rawLabel: String,
+        rawCategory: String = "综合影视",
+    ): Result<NativeAppSnapshot> {
+        val cleanLabel = rawLabel.trim().take(24)
+        if (cleanLabel.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入仓库名称"))
+        }
+        val cleanCat = rawCategory.trim().ifBlank { "综合影视" }.take(16)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nowMs = System.currentTimeMillis()
+            val id = "ws-$nowMs-${(cleanLabel.hashCode() and 0xFFFF)}"
+            val slug = cleanLabel.replace(PLUGIN_NAME_REGEX, "-").trim('-').ifBlank { "custom-repo" }
+            val wsJson = JSONObject().apply {
+                put("id", id)
+                put("label", cleanLabel)
+                put("category", cleanCat)
+                put("githubRepoName", "cloudstream-$slug")
+                put("config", JSONObject().put("name", cleanLabel))
+                put("sites", JSONArray())
+            }
+            val newWs = NativeWorkspaceItem(
+                id = id,
+                label = cleanLabel,
+                category = cleanCat,
+                githubRepoName = "cloudstream-$slug",
+                config = JSONObject().put("name", cleanLabel),
+                sites = emptyList(),
+                rawJson = wsJson,
+            )
+            val nextWorkspaces = snap.workspaces + newWs
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            context.applicationContext
+                .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_WS, id)
+                .apply()
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, id))
+        }
+    }
+
     fun addSite(
         context: Context,
         workspaceId: String,
