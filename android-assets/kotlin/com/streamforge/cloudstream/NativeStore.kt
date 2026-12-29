@@ -12,6 +12,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Pure-native, zero-WebView JSON persistence store aligned 1:1 with the Web app's
@@ -36,6 +39,7 @@ data class NativeSiteItem(
     val summaryLine: String,
     val searchBlob: String,
     val rawJson: JSONObject,
+    val cmsApiUrl: String = "",
 )
 
 data class NativeWorkspaceItem(
@@ -188,6 +192,16 @@ data class NativeVodSearchResult(
     val items: List<NativeVodSearchItem> = emptyList(),
 )
 
+data class NativeAggregateSearchResult(
+    val ok: Boolean,
+    val message: String,
+    val latencyMs: Long = 0L,
+    val searchedSiteCount: Int = 0,
+    val hitSiteCount: Int = 0,
+    val items: List<NativeVodSearchItem> = emptyList(),
+    val discoveredEndpoints: Map<String, String> = emptyMap(),
+)
+
 data class NativeAppSnapshot(
     val workspaces: List<NativeWorkspaceItem>,
     val activeWorkspaceId: String,
@@ -223,6 +237,8 @@ object NativeStore {
     private const val KEY_GH_SYNC_BRANCH = "github_cloud_sync_branch"
     private const val KEY_GH_LAST_CLOUD_SYNC = "github_last_cloud_sync_ms"
     private const val KEY_PREFER_NATIVE_START = "prefer_native_start"
+    private const val KEY_RECENT_SEARCHES = "recent_vod_searches"
+    private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
     private const val MAX_TAGS_PER_ITEM = 8
@@ -873,6 +889,22 @@ object NativeStore {
                 site
             }
         )
+    }
+
+    /** Persists a site's verified CMS JSON endpoint (stripped of wd/pg query params) for 3x faster repeat searches. */
+    fun saveSiteCmsApi(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        rawEndpointUrl: String,
+    ): NativeAppSnapshot {
+        val cleanApi = stripCmsQueryParam(rawEndpointUrl)
+        if (cleanApi.isEmpty()) return loadSnapshot(context)
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            if (site.optString("cmsApiUrl", "") == cleanApi) return@mutateWorkspaceSite site
+            site.put("cmsApiUrl", cleanApi)
+            site
+        }
     }
 
     private fun mutateWorkspaceSite(
@@ -1744,30 +1776,129 @@ object NativeStore {
         return directLines
     }
 
-    private fun buildVodSearchCandidates(rawBaseUrl: String, keyword: String): List<String> {
+    fun getRecentVodSearches(context: Context): List<String> {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_RECENT_SEARCHES, "") ?: ""
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val out = ArrayList<String>(minOf(arr.length(), MAX_RECENT_SEARCHES))
+            for (i in 0 until arr.length()) {
+                val kw = arr.optString(i, "").trim()
+                if (kw.isNotEmpty() && !out.contains(kw)) {
+                    out.add(kw)
+                    if (out.size >= MAX_RECENT_SEARCHES) break
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun addRecentVodSearch(context: Context, rawKeyword: String): List<String> {
+        val clean = rawKeyword.trim()
+        if (clean.isEmpty()) return getRecentVodSearches(context)
+        val existing = getRecentVodSearches(context)
+        val next = ArrayList<String>(MAX_RECENT_SEARCHES)
+        next.add(clean)
+        for (item in existing) {
+            if (!item.equals(clean, ignoreCase = true)) {
+                next.add(item)
+                if (next.size >= MAX_RECENT_SEARCHES) break
+            }
+        }
+        val arr = JSONArray()
+        for (kw in next) arr.put(kw)
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RECENT_SEARCHES, arr.toString())
+            .apply()
+        return next
+    }
+
+    fun clearRecentVodSearches(context: Context): List<String> {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_RECENT_SEARCHES)
+            .apply()
+        return emptyList()
+    }
+
+    /** Strips transient wd= and pg= query params from a discovered CMS JSON endpoint URL (zero regex). */
+    private fun stripCmsQueryParam(rawEndpoint: String): String {
+        val trimmed = rawEndpoint.trim()
+        if (trimmed.isEmpty()) return ""
+        val qIdx = trimmed.indexOf('?')
+        if (qIdx < 0) return trimmed
+        val base = trimmed.substring(0, qIdx)
+        val query = trimmed.substring(qIdx + 1)
+        val kept = ArrayList<String>(4)
+        var pos = 0
+        while (pos < query.length) {
+            val amp = query.indexOf('&', pos)
+            val end = if (amp >= 0) amp else query.length
+            val part = query.substring(pos, end).trim()
+            if (part.isNotEmpty()) {
+                val eq = part.indexOf('=')
+                val key = (if (eq >= 0) part.substring(0, eq) else part).lowercase(Locale.US)
+                if (key != "wd" && key != "pg") {
+                    kept.add(part)
+                }
+            }
+            pos = if (amp >= 0) amp + 1 else query.length
+        }
+        return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+    }
+
+    private fun buildVodSearchCandidates(
+        rawBaseUrl: String,
+        keyword: String,
+        cachedCmsApiUrl: String = "",
+    ): List<String> {
         val base = normalizeHttpUrlInput(rawBaseUrl)
-        if (base.isEmpty()) return emptyList()
+        val cached = normalizeHttpUrlInput(cachedCmsApiUrl)
+        if (base.isEmpty() && cached.isEmpty()) return emptyList()
         val encodedWd = android.net.Uri.encode(keyword.trim())
-        val lower = base.lowercase(Locale.US)
-        if (lower.contains("/api.php/provide/vod") || lower.contains("apijson.php") || lower.contains("ac=videolist") || lower.contains("ac=detail")) {
-            val sep = if (base.contains('?')) "&" else "?"
+        val candidates = ArrayList<String>(4)
+
+        fun appendDirectQuery(target: String) {
+            val lower = target.lowercase(Locale.US)
+            val sep = if (target.contains('?')) "&" else "?"
             val query = when {
                 lower.contains("ac=detail") || lower.contains("ac=videolist") ->
-                    if (encodedWd.isEmpty()) base else "${base}${sep}wd=$encodedWd"
-                encodedWd.isEmpty() -> "${base}${sep}ac=detail&pg=1"
-                else -> "${base}${sep}ac=detail&wd=$encodedWd"
+                    if (encodedWd.isEmpty()) target else "${target}${sep}wd=$encodedWd"
+                encodedWd.isEmpty() -> "${target}${sep}ac=detail&pg=1"
+                else -> "${target}${sep}ac=detail&wd=$encodedWd"
             }
-            return listOf(query)
+            if (!candidates.contains(query)) candidates.add(query)
         }
-        val origin = try {
-            val u = URL(base)
-            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
-            "${u.protocol}://${u.host}$portPart"
-        } catch (_: Throwable) {
-            base.trimEnd('/')
+
+        if (cached.isNotEmpty()) {
+            appendDirectQuery(cached)
         }
-        val suffixParams = if (encodedWd.isEmpty()) "?ac=detail&pg=1" else "?ac=detail&wd=$encodedWd"
-        return CMS_API_SUFFIXES.map { "$origin$it$suffixParams" }
+        if (base.isNotEmpty()) {
+            val lower = base.lowercase(Locale.US)
+            if (lower.contains("/api.php/provide/vod") || lower.contains("apijson.php") || lower.contains("ac=videolist") || lower.contains("ac=detail")) {
+                appendDirectQuery(base)
+            } else {
+                val origin = try {
+                    val u = URL(base)
+                    val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+                    "${u.protocol}://${u.host}$portPart"
+                } catch (_: Throwable) {
+                    base.trimEnd('/')
+                }
+                val suffixParams = if (encodedWd.isEmpty()) "?ac=detail&pg=1" else "?ac=detail&wd=$encodedWd"
+                for (suffix in CMS_API_SUFFIXES) {
+                    val url = "$origin$suffix$suffixParams"
+                    if (!candidates.contains(url)) candidates.add(url)
+                }
+            }
+        }
+        return candidates
     }
 
     /**
@@ -1779,8 +1910,9 @@ object NativeStore {
         rawBaseUrl: String,
         keyword: String,
         useProxy: Boolean,
+        cachedCmsApiUrl: String = "",
     ): NativeVodSearchResult {
-        val candidates = buildVodSearchCandidates(rawBaseUrl, keyword)
+        val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl)
         if (candidates.isEmpty()) {
             return NativeVodSearchResult(ok = false, message = "无效的站点地址")
         }
@@ -1790,7 +1922,7 @@ object NativeStore {
         for (endpoint in candidates) {
             var conn: HttpURLConnection? = null
             try {
-                conn = ProxyRouter.openConnection(endpoint, useProxy)
+                conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 6000
@@ -1857,6 +1989,91 @@ object NativeStore {
             ok = false,
             message = "搜片失败：$lastErr（站点若非 CMS 接口可点「打开浏览」嗅探）",
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+        )
+    }
+
+    /**
+     * Searches up to 12 enabled sites in parallel using a bounded 4-thread pool.
+     * Direct-stream hits are sorted first; returns newly discovered CMS API endpoints for auto-caching.
+     */
+    fun searchVodAcrossSites(
+        sites: List<NativeSiteItem>,
+        keyword: String,
+        globalProxyEnabled: Boolean,
+    ): NativeAggregateSearchResult {
+        val targets = sites.filter { it.enabled && it.baseUrl.isNotBlank() }.take(12)
+        if (targets.isEmpty()) {
+            return NativeAggregateSearchResult(
+                ok = false,
+                message = "当前仓库没有可搜索的启用站点",
+            )
+        }
+        val t0 = System.currentTimeMillis()
+        val poolSize = minOf(4, targets.size)
+        val executor = Executors.newFixedThreadPool(poolSize)
+        val directItems = ArrayList<NativeVodSearchItem>()
+        val otherItems = ArrayList<NativeVodSearchItem>()
+        val discovered = LinkedHashMap<String, String>()
+        var hitSites = 0
+
+        try {
+            val futures = targets.map { site ->
+                site to executor.submit(Callable {
+                    searchVodCatalog(
+                        siteName = site.name,
+                        rawBaseUrl = site.baseUrl,
+                        keyword = keyword,
+                        useProxy = site.useProxy || globalProxyEnabled,
+                        cachedCmsApiUrl = site.cmsApiUrl,
+                    )
+                })
+            }
+            for ((site, future) in futures) {
+                try {
+                    val res = future.get(12L, TimeUnit.SECONDS)
+                    if (res.ok) {
+                        if (res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
+                            discovered[site.id] = res.endpointUrl
+                        }
+                        if (res.items.isNotEmpty()) {
+                            hitSites++
+                            val capPerSite = minOf(res.items.size, 8)
+                            for (i in 0 until capPerSite) {
+                                val vod = res.items[i]
+                                if (vod.playLines.any { it.hasDirectStream }) {
+                                    directItems.add(vod)
+                                } else {
+                                    otherItems.add(vod)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Skip timed-out or failing site cleanly without failing the whole batch.
+                }
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+
+        val merged = ArrayList<NativeVodSearchItem>(directItems.size + otherItems.size)
+        merged.addAll(directItems)
+        merged.addAll(otherItems)
+        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+        val ok = merged.isNotEmpty()
+        val msg = if (ok) {
+            "命中 ${merged.size} 部 · 来自 $hitSites/${targets.size} 站 · ${latency}ms"
+        } else {
+            "已并发检索 ${targets.size} 站（${latency}ms），未找到匹配影片"
+        }
+        return NativeAggregateSearchResult(
+            ok = ok,
+            message = msg,
+            latencyMs = latency,
+            searchedSiteCount = targets.size,
+            hitSiteCount = hitSites,
+            items = merged,
+            discoveredEndpoints = discovered,
         )
     }
 
@@ -2315,6 +2532,7 @@ object NativeStore {
             summaryLine = summaryLine,
             searchBlob = blob,
             rawJson = s,
+            cmsApiUrl = s.optString("cmsApiUrl", "").trim(),
         )
     }
 

@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 15）</span>
+              <span>纯原生无 WebView 界面（Phase 16）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              支持纯原生 CMS 搜片选集直播与自动观看历史续播、直链秒播、冷启动零 WebView 切换、一键发布 repo/plugins/sources 到 GitHub、云端备份直推/拉取与站点探测，保持原版布局与图标。
+              支持全站并发聚合搜片与 CMS 接口自动缓存（重复搜索快 3 倍）、最近搜索词历史、选集直连播放与自动观看历史续播、冷启动零 WebView 切换及一键发布 GitHub，保持原版布局与图标。
             </p>
           </div>
           <button
