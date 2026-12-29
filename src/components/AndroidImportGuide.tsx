@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 30）</span>
+              <span>纯原生无 WebView 界面（Phase 31）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              新增纯原生自动提取与批量流水线、应用内 APK 更新下载与直装、CloudStream Kotlin Provider 源码生成与整库 ZIP 导出，以及观看历史批量多选管理与独立历史导出。
+              新增影片完整详情页与单集流校验、并发真流播校验队列（HLS/分片/容器魔数/分辨率检测），以及非 CMS 站点 SSR 水合/HTML 规则搜片与加密播放地址自动解密。
             </p>
           </div>
           <button

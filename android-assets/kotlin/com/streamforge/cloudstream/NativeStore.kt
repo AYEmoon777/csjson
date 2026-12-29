@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Base64
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -14,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,6 +26,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Pure-native, zero-WebView JSON persistence store aligned 1:1 with the Web app's
@@ -191,6 +196,12 @@ data class NativeVodSearchItem(
     val playLines: List<NativeVodPlayLine>,
     val sourceSiteName: String,
     val sourceBaseUrl: String,
+    val score: String = "",
+    val director: String = "",
+    val actors: String = "",
+    val plot: String = "",
+    val detailUrl: String = "",
+    val engineTag: String = "CMS",
 )
 
 data class NativeVodCategory(
@@ -319,6 +330,52 @@ data class NativeAutoPipelineSummary(
     val memorySavedCount: Int,
     val failedCount: Int,
     val items: List<NativeAutoExtractResult>,
+    val snapshot: NativeAppSnapshot? = null,
+)
+
+data class NativeStreamVerifyResult(
+    val ok: Boolean,
+    val streamUrl: String,
+    val finalUrl: String = "",
+    val statusCode: Int = 0,
+    val latencyMs: Long = 0L,
+    val containerType: String = "",
+    val isHls: Boolean = false,
+    val isMasterPlaylist: Boolean = false,
+    val variantCount: Int = 0,
+    val segmentCount: Int = 0,
+    val firstSegmentOk: Boolean = false,
+    val firstSegmentBytes: Int = 0,
+    val resolutionLabel: String = "",
+    val codecHint: String = "",
+    val estimatedDurationSec: Int = 0,
+    val encrypted: Boolean = false,
+    val message: String = "",
+)
+
+data class NativeSiteVerifyQueueItem(
+    val siteId: String,
+    val siteName: String,
+    val baseUrl: String,
+    val ok: Boolean,
+    val statusLabel: String = "",
+    val sampleTitle: String = "",
+    val sampleStreamUrl: String = "",
+    val streamVerify: NativeStreamVerifyResult? = null,
+    val cmsApiUrl: String = "",
+    val engineTag: String = "",
+    val latencyMs: Long = 0L,
+    val message: String = "",
+)
+
+data class NativeSiteVerifyQueueSummary(
+    val totalSites: Int,
+    val playableCount: Int,
+    val cmsCount: Int,
+    val htmlSsrCount: Int,
+    val failedCount: Int,
+    val latencyMs: Long = 0L,
+    val items: List<NativeSiteVerifyQueueItem> = emptyList(),
     val snapshot: NativeAppSnapshot? = null,
 )
 
@@ -4207,6 +4264,25 @@ class $className : MainAPI() {
                 }
                 val stream = conn.inputStream ?: continue
                 val body = readBoundedUtf8(stream, 1_500_000).trim()
+                if (body.startsWith("<")) {
+                    val xmlItems = parseCmsXmlVodItems(body, siteName, rawBaseUrl)
+                    if (xmlItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        appendLog("INFO", "CMS_XML", "${siteName.ifBlank { extractHost(rawBaseUrl) }} XML 命中 ${xmlItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = "CMS-XML 找到 ${xmlItems.size} 部 · ${latency}ms",
+                            endpointUrl = endpoint,
+                            latencyMs = latency,
+                            items = xmlItems,
+                            page = safePage,
+                            pageCount = 1,
+                            total = xmlItems.size,
+                        )
+                    }
+                    lastErr = "接口返回非标准 XML/HTML"
+                    continue
+                }
                 if (!body.startsWith("{")) {
                     lastErr = "接口未返回 JSON 数据"
                     continue
@@ -4226,11 +4302,17 @@ class $className : MainAPI() {
                         obj.optString("vod_play_from", ""),
                         obj.optString("vod_play_url", ""),
                     )
+                    val rawPlot = obj.optString("vod_content", "").ifBlank { obj.optString("vod_blurb", "") }
+                    val cleanPlot = stripHtmlTagsCompact(rawPlot, 600)
+                    val scoreStr = obj.optString("vod_douban_score", "")
+                        .ifBlank { obj.optString("vod_score", "") }
+                        .trim()
+                        .takeIf { it.isNotEmpty() && it != "0" && it != "0.0" } ?: ""
                     items.add(
                         NativeVodSearchItem(
                             id = obj.optString("vod_id", "$i"),
                             title = vodName,
-                            posterUrl = obj.optString("vod_pic", "").trim(),
+                            posterUrl = resolveRelativeHttpUrl(rawBaseUrl, obj.optString("vod_pic", "").trim()),
                             remarks = obj.optString("vod_remarks", "").trim(),
                             typeName = obj.optString("type_name", "").trim(),
                             year = obj.optString("vod_year", "").trim(),
@@ -4238,6 +4320,12 @@ class $className : MainAPI() {
                             playLines = playLines,
                             sourceSiteName = siteName.ifBlank { extractHost(rawBaseUrl) },
                             sourceBaseUrl = rawBaseUrl,
+                            score = scoreStr,
+                            director = obj.optString("vod_director", "").trim(),
+                            actors = obj.optString("vod_actor", "").trim(),
+                            plot = cleanPlot,
+                            detailUrl = "",
+                            engineTag = "CMS",
                         )
                     )
                 }
@@ -4271,10 +4359,22 @@ class $className : MainAPI() {
                 }
             }
         }
+        // Fallback: Non-CMS SSR Hydration & HTML rule search engine (Phase 31)
+        if (safePage == 1 && typeId.isBlank()) {
+            val htmlFallback = searchVodHtmlOrSsrFallback(
+                siteName = siteName,
+                rawBaseUrl = rawBaseUrl,
+                keyword = keyword,
+                useProxy = useProxy,
+            )
+            if (htmlFallback.ok && htmlFallback.items.isNotEmpty()) {
+                return htmlFallback
+            }
+        }
         appendLog("WARN", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$lastErr")
         return NativeVodSearchResult(
             ok = false,
-            message = "搜片失败：$lastErr（站点若非 CMS 接口可点「打开浏览」嗅探）",
+            message = "搜片失败：$lastErr（已尝试 CMS/SSR/HTML 引擎，可点「打开浏览」嗅探）",
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
         )
     }
@@ -5439,4 +5539,1202 @@ class $className : MainAPI() {
             else -> (shortMonthDayFmt.get() ?: SimpleDateFormat("MM-dd", Locale.US)).format(Date(epochMs))
         }
     }
+
+    // =========================================================================
+    // Phase 31: Pure-Native AutoDecrypt, SSR Hydration, HTML Rule Search,
+    // Detail Resolver, Real Stream Playback Verifier & Concurrent Verify Queue
+    // =========================================================================
+
+    private val HTML_TAG_STRIP_REGEX = Regex("<[^>]+>")
+    private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
+    private val UNICODE_ESCAPE_REGEX = Regex("\\\\u([0-9a-fA-F]{4})")
+    private val PERCENT_U_ESCAPE_REGEX = Regex("%u([0-9a-fA-F]{4})", RegexOption.IGNORE_CASE)
+    private val PLAYER_AAAA_OBJ_REGEX = Regex("player_aaaa\\s*=\\s*(\\{[\\s\\S]{10,4000}?\\})\\s*[;<\\n]", RegexOption.IGNORE_CASE)
+    private val MAC_URL_REGEX = Regex("(?:mac_url|MacPlayer\\.PlayUrl)\\s*=\\s*['\"]([^'\"]{8,1200})['\"]", RegexOption.IGNORE_CASE)
+    private val IFRAME_SRC_REGEX = Regex("<iframe[^>]+src\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val SOURCE_SRC_REGEX = Regex("<(?:source|video)[^>]+src\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val INLINE_MEDIA_URL_REGEX = Regex("https?://[^\\s'\"<>\\\\]+\\.(?:m3u8|mp4|mkv|webm|flv)(?:\\?[^\\s'\"<>\\\\]*)?", RegexOption.IGNORE_CASE)
+    private val NEXT_DATA_REGEX = Regex("<script[^>]+id\\s*=\\s*['\"]__NEXT_DATA__['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
+    private val LD_JSON_REGEX = Regex("<script[^>]+type\\s*=\\s*['\"]application/ld\\+json['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
+    private val WINDOW_STATE_REGEX = Regex("window\\.(?:__INITIAL_STATE__|__NUXT_DATA__|__PRELOADED_STATE__)\\s*=\\s*(\\{[\\s\\S]{20,200000}?\\})\\s*;?\\s*</script>", RegexOption.IGNORE_CASE)
+    private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{4,600})>([\\s\\S]{0,600}?)</a>", RegexOption.IGNORE_CASE)
+    private val ATTR_HREF_REGEX = Regex("\\bhref\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val ATTR_TITLE_REGEX = Regex("\\b(?:title|alt)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val ATTR_IMG_SRC_REGEX = Regex("\\b(?:data-original|data-src|data-lazy-src|src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val META_DESC_REGEX = Regex("<meta[^>]+(?:name\\s*=\\s*['\"]description['\"]|property\\s*=\\s*['\"]og:description['\"])[^>]+content\\s*=\\s*['\"]([^'\"]{8,800})['\"]", RegexOption.IGNORE_CASE)
+    private val META_IMG_REGEX = Regex("<meta[^>]+property\\s*=\\s*['\"]og:image['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val AES_KEY_HINT_REGEX = Regex("(?:bt_token|le_token|_token|aesKey|secretKey|var\\s+key)\\s*[:=]\\s*['\"]([A-Za-z0-9+/=_-]{16,32})['\"]")
+    private val AES_IV_HINT_REGEX = Regex("(?:aesIv|iv|var\\s+iv)\\s*[:=]\\s*['\"]([A-Za-z0-9+/=_-]{16})['\"]")
+    private val HLS_RES_REGEX = Regex("RESOLUTION=(\\d+x\\d+)", RegexOption.IGNORE_CASE)
+    private val HLS_CODECS_REGEX = Regex("CODECS=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+    private val HLS_EXTINF_REGEX = Regex("#EXTINF:([0-9.]+)")
+    private val XML_VIDEO_BLOCK_REGEX = Regex("<video>([\\s\\S]*?)</video>", RegexOption.IGNORE_CASE)
+    private val XML_TAG_CACHE = HashMap<String, Regex>()
+
+    private fun stripHtmlTagsCompact(raw: String, maxLen: Int = 500): String {
+        if (raw.isBlank()) return ""
+        val decoded = raw
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+        val noTags = HTML_TAG_STRIP_REGEX.replace(decoded, " ")
+        return WHITESPACE_COLLAPSE_REGEX.replace(noTags, " ").trim().take(maxLen)
+    }
+
+    private fun resolveRelativeHttpUrl(baseUrl: String, candidate: String): String {
+        val clean = candidate.trim().replace("\\/", "/")
+        if (clean.isEmpty()) return ""
+        if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+            return clean
+        }
+        if (clean.startsWith("//")) return "https:$clean"
+        if (clean.startsWith("javascript:", ignoreCase = true) || clean.startsWith("data:", ignoreCase = true) || clean.startsWith("#")) {
+            return ""
+        }
+        return try {
+            URL(URL(normalizeHttpUrlInput(baseUrl)), clean).toString()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun decodeJsUnescape(input: String): String {
+        var s = input
+        if (s.contains("%u", ignoreCase = true)) {
+            s = PERCENT_U_ESCAPE_REGEX.replace(s) { m ->
+                val code = m.groupValues[1].toIntOrNull(16) ?: return@replace m.value
+                code.toChar().toString()
+            }
+        }
+        if (s.contains('%')) {
+            try {
+                s = URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+            } catch (_: Throwable) {
+            }
+        }
+        if (s.contains("\\u")) {
+            s = UNICODE_ESCAPE_REGEX.replace(s) { m ->
+                val code = m.groupValues[1].toIntOrNull(16) ?: return@replace m.value
+                code.toChar().toString()
+            }
+        }
+        return s.replace("\\/", "/").trim()
+    }
+
+    private fun tryDecodeBase64Utf8(raw: String): String? {
+        val clean = raw.trim().replace('-', '+').replace('_', '/')
+        if (clean.length < 8) return null
+        val padded = when (clean.length % 4) {
+            2 -> "$clean=="
+            3 -> "$clean="
+            else -> clean
+        }
+        return try {
+            val bytes = Base64.decode(padded, Base64.DEFAULT)
+            if (bytes.isEmpty()) null else String(bytes, Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun tryDecodeHexUtf8(raw: String): String? {
+        val clean = raw.trim()
+        if (clean.length < 16 || clean.length % 2 != 0) return null
+        for (ch in clean) {
+            if (ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F') return null
+        }
+        return try {
+            val out = ByteArray(clean.length / 2)
+            for (i in out.indices) {
+                out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            String(out, Charsets.UTF_8)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun tryAesCbcDecrypt(cipherB64: String, keyStr: String, ivStr: String): String? {
+        return try {
+            val keyBytes = keyStr.toByteArray(Charsets.UTF_8)
+            val validKey = when {
+                keyBytes.size >= 32 -> keyBytes.copyOf(32)
+                keyBytes.size >= 24 -> keyBytes.copyOf(24)
+                keyBytes.size >= 16 -> keyBytes.copyOf(16)
+                else -> return null
+            }
+            val ivBytes = ivStr.toByteArray(Charsets.UTF_8).let {
+                if (it.size >= 16) it.copyOf(16) else ByteArray(16).also { dst -> System.arraycopy(it, 0, dst, 0, it.size) }
+            }
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(validKey, "AES"), IvParameterSpec(ivBytes))
+            val rawBytes = Base64.decode(cipherB64.trim(), Base64.DEFAULT)
+            val plain = String(cipher.doFinal(rawBytes), Charsets.UTF_8).trim()
+            if (plain.startsWith("http://", ignoreCase = true) || plain.startsWith("https://", ignoreCase = true)) plain else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Pure-native playback URL auto-decrypter (Phase 31):
+     * Supports MacCMS encrypt=1 (unescape), encrypt=2 (Base64 + unescape),
+     * raw Base64 URLs, Hex URLs, reversed URLs, Unicode escapes, and AES-CBC hints.
+     */
+    fun autoDecryptPlayUrl(rawUrl: String, encryptMode: Int = 0, pageHtml: String = ""): String {
+        val initial = rawUrl.trim().replace("\\/", "/")
+        if (initial.isEmpty()) return ""
+        if (initial.startsWith("http://", ignoreCase = true) || initial.startsWith("https://", ignoreCase = true)) {
+            return initial
+        }
+
+        // 1. Explicit MacCMS encrypt modes
+        if (encryptMode == 1) {
+            val decoded = decodeJsUnescape(initial)
+            if (decoded.startsWith("http://", ignoreCase = true) || decoded.startsWith("https://", ignoreCase = true)) {
+                return decoded
+            }
+        } else if (encryptMode == 2) {
+            tryDecodeBase64Utf8(initial)?.let { b64 ->
+                val unesc = decodeJsUnescape(b64)
+                if (unesc.startsWith("http://", ignoreCase = true) || unesc.startsWith("https://", ignoreCase = true)) {
+                    return unesc
+                }
+            }
+        }
+
+        // 2. Auto-detect unescape / URL-encoded HTTP URL
+        val unescaped = decodeJsUnescape(initial)
+        if (unescaped.startsWith("http://", ignoreCase = true) || unescaped.startsWith("https://", ignoreCase = true)) {
+            return unescaped
+        }
+
+        // 3. Auto-detect Base64 (plain or Base64 -> unescape)
+        tryDecodeBase64Utf8(initial)?.let { b64 ->
+            val cand = decodeJsUnescape(b64)
+            if (cand.startsWith("http://", ignoreCase = true) || cand.startsWith("https://", ignoreCase = true)) {
+                return cand
+            }
+            val rev = cand.reversed()
+            if (rev.startsWith("http://", ignoreCase = true) || rev.startsWith("https://", ignoreCase = true)) {
+                return rev
+            }
+        }
+
+        // 4. Reversed string check
+        val reversed = initial.reversed()
+        if (reversed.startsWith("http://", ignoreCase = true) || reversed.startsWith("https://", ignoreCase = true)) {
+            return reversed
+        }
+
+        // 5. Hex-encoded URL check
+        tryDecodeHexUtf8(initial)?.let { hex ->
+            val cand = decodeJsUnescape(hex)
+            if (cand.startsWith("http://", ignoreCase = true) || cand.startsWith("https://", ignoreCase = true)) {
+                return cand
+            }
+        }
+
+        // 6. AES-CBC heuristic decryption when pageHtml contains key/iv token hints
+        if (pageHtml.isNotBlank() && initial.length >= 24) {
+            val keyMatch = AES_KEY_HINT_REGEX.find(pageHtml)?.groupValues?.getOrNull(1)
+            if (!keyMatch.isNullOrBlank()) {
+                val ivMatch = AES_IV_HINT_REGEX.find(pageHtml)?.groupValues?.getOrNull(1) ?: keyMatch.take(16)
+                tryAesCbcDecrypt(initial, keyMatch, ivMatch)?.let { return it }
+                tryAesCbcDecrypt(initial, keyMatch, "0000000000000000")?.let { return it }
+            }
+        }
+        return ""
+    }
+
+    /** Extracts and auto-decrypts embedded stream URLs (player_aaaa, mac_url, video/source, raw m3u8/mp4) from HTML. */
+    fun extractEmbeddedStreamsFromHtml(html: String, baseUrl: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val found = LinkedHashSet<String>()
+
+        // 1. MacCMS player_aaaa JSON object
+        PLAYER_AAAA_OBJ_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { jsonStr ->
+            try {
+                val obj = JSONObject(jsonStr)
+                val enc = obj.optInt("encrypt", 0)
+                val rawU = obj.optString("url", "")
+                val decrypted = autoDecryptPlayUrl(rawU, enc, html)
+                if (decrypted.isNotEmpty()) {
+                    found.add(decrypted)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 2. mac_url / MacPlayer.PlayUrl
+        MAC_URL_REGEX.findAll(html).forEach { m ->
+            val raw = m.groupValues[1]
+            val decrypted = autoDecryptPlayUrl(raw, 0, html)
+            if (decrypted.isNotEmpty()) found.add(decrypted)
+        }
+
+        // 3. <video> / <source> tags
+        SOURCE_SRC_REGEX.findAll(html).forEach { m ->
+            val u = resolveRelativeHttpUrl(baseUrl, m.groupValues[1])
+            if (u.isNotEmpty() && isDirectMediaUrl(u)) found.add(u)
+        }
+
+        // 4. Inline m3u8/mp4/mkv/flv links
+        val unescaped = html.replace("\\/", "/")
+        INLINE_MEDIA_URL_REGEX.findAll(unescaped).take(12).forEach { m ->
+            val u = m.value.trim().trimEnd('"', '\'', ',', ';', ')', '}')
+            if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+                found.add(u)
+            }
+        }
+        return found.toList()
+    }
+
+    private fun extractXmlTag(block: String, tag: String): String {
+        val regex = synchronized(XML_TAG_CACHE) {
+            XML_TAG_CACHE.getOrPut(tag) {
+                Regex("<$tag[^>]*>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</$tag>", RegexOption.IGNORE_CASE)
+            }
+        }
+        val m = regex.find(block) ?: return ""
+        return stripHtmlTagsCompact(m.groupValues[1], 600)
+    }
+
+    private fun parseCmsXmlVodItems(xml: String, siteName: String, rawBaseUrl: String): List<NativeVodSearchItem> {
+        val out = ArrayList<NativeVodSearchItem>()
+        XML_VIDEO_BLOCK_REGEX.findAll(xml).take(40).forEachIndexed { idx, m ->
+            val block = m.groupValues[1]
+            val title = extractXmlTag(block, "name")
+            if (title.isEmpty()) return@forEachIndexed
+            val id = extractXmlTag(block, "id").ifBlank { "$idx" }
+            val pic = resolveRelativeHttpUrl(rawBaseUrl, extractXmlTag(block, "pic"))
+            val typeName = extractXmlTag(block, "type")
+            val year = extractXmlTag(block, "year")
+            val area = extractXmlTag(block, "area")
+            val note = extractXmlTag(block, "note")
+            val director = extractXmlTag(block, "director")
+            val actor = extractXmlTag(block, "actor")
+            val des = extractXmlTag(block, "des")
+            val ddRegex = Regex("<dd[^>]*flag\\s*=\\s*['\"]([^'\"]*)['\"][^>]*>(?:<!\\[CDATA\\[)?([\\s\\S]*?)(?:\\]\\]>)?</dd>", RegexOption.IGNORE_CASE)
+            val fromList = ArrayList<String>()
+            val urlList = ArrayList<String>()
+            ddRegex.findAll(block).forEach { dm ->
+                fromList.add(dm.groupValues[1].ifBlank { "XML线路" })
+                urlList.add(dm.groupValues[2].trim())
+            }
+            val lines = if (urlList.isNotEmpty()) {
+                parseVodPlayLines(fromList.joinToString("$$$"), urlList.joinToString("$$$"))
+            } else {
+                emptyList()
+            }
+            out.add(
+                NativeVodSearchItem(
+                    id = id,
+                    title = title,
+                    posterUrl = pic,
+                    remarks = note,
+                    typeName = typeName,
+                    year = year,
+                    area = area,
+                    playLines = lines,
+                    sourceSiteName = siteName.ifBlank { extractHost(rawBaseUrl) },
+                    sourceBaseUrl = rawBaseUrl,
+                    director = director,
+                    actors = actor,
+                    plot = des,
+                    engineTag = "CMS-XML",
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Pure-native SSR Hydration extractor (Phase 31):
+     * Parses __NEXT_DATA__, __INITIAL_STATE__, __NUXT__, and Schema.org JSON-LD blocks.
+     */
+    fun extractSsrHydrationVodItems(
+        html: String,
+        siteName: String,
+        baseUrl: String,
+        keyword: String = "",
+    ): List<NativeVodSearchItem> {
+        if (html.isBlank()) return emptyList()
+        val results = ArrayList<NativeVodSearchItem>()
+        val seenTitles = HashSet<String>()
+        val kwLower = keyword.trim().lowercase(Locale.US)
+
+        fun collectFromJsonNode(node: Any?, depth: Int) {
+            if (node == null || depth > 7 || results.size >= 30) return
+            when (node) {
+                is JSONArray -> {
+                    val limit = minOf(node.length(), 40)
+                    for (i in 0 until limit) {
+                        collectFromJsonNode(node.opt(i), depth + 1)
+                    }
+                }
+                is JSONObject -> {
+                    val rawTitle = node.optString("vod_name", "")
+                        .ifBlank { node.optString("title", "") }
+                        .ifBlank { node.optString("name", "") }
+                        .trim()
+                    val rawUrl = node.optString("url", "")
+                        .ifBlank { node.optString("detailUrl", "") }
+                        .ifBlank { node.optString("href", "") }
+                        .ifBlank { node.optString("slug", "") }
+                        .trim()
+                    val rawPic = node.optString("vod_pic", "")
+                        .ifBlank { node.optString("poster", "") }
+                        .ifBlank { node.optString("cover", "") }
+                        .ifBlank { node.optString("image", "") }
+                        .ifBlank { node.optString("thumbnailUrl", "") }
+                        .trim()
+                    val rawStream = node.optString("contentUrl", "")
+                        .ifBlank { node.optString("streamUrl", "") }
+                        .ifBlank { node.optString("playUrl", "") }
+                        .trim()
+                    val typeTag = node.optString("@type", "")
+                    val looksLikeMedia = typeTag.equals("Movie", ignoreCase = true) ||
+                        typeTag.equals("TVSeries", ignoreCase = true) ||
+                        typeTag.equals("VideoObject", ignoreCase = true) ||
+                        node.has("vod_id") || node.has("vod_play_url") ||
+                        (rawTitle.length in 2..80 && (rawPic.isNotBlank() || rawStream.isNotBlank()) && rawUrl.isNotBlank())
+
+                    if (looksLikeMedia && rawTitle.isNotBlank()) {
+                        val titleKey = rawTitle.lowercase(Locale.US)
+                        val kwOk = kwLower.isEmpty() || titleKey.contains(kwLower)
+                        if (kwOk && seenTitles.add(titleKey)) {
+                            val playLines = if (node.has("vod_play_url")) {
+                                parseVodPlayLines(node.optString("vod_play_from", "SSR"), node.optString("vod_play_url", ""))
+                            } else if (rawStream.isNotBlank()) {
+                                val dec = autoDecryptPlayUrl(rawStream, 0, html).ifBlank { resolveRelativeHttpUrl(baseUrl, rawStream) }
+                                if (dec.isNotBlank()) {
+                                    listOf(
+                                        NativeVodPlayLine(
+                                            lineName = "SSR直链",
+                                            episodes = listOf(NativeVodEpisode("正片", dec, isHlsStreamUrl(dec))),
+                                            hasDirectStream = isDirectMediaUrl(dec),
+                                        )
+                                    )
+                                } else emptyList()
+                            } else emptyList()
+                            val detailAbs = resolveRelativeHttpUrl(baseUrl, rawUrl)
+                            results.add(
+                                NativeVodSearchItem(
+                                    id = node.optString("vod_id", "").ifBlank { node.optString("id", "ssr_${results.size}") },
+                                    title = stripHtmlTagsCompact(rawTitle, 90),
+                                    posterUrl = resolveRelativeHttpUrl(baseUrl, rawPic),
+                                    remarks = node.optString("vod_remarks", "").ifBlank { node.optString("remarks", "") }.trim(),
+                                    typeName = node.optString("type_name", "").ifBlank { typeTag }.trim(),
+                                    year = node.optString("vod_year", "").ifBlank { node.optString("year", "") }.trim(),
+                                    area = node.optString("vod_area", "").ifBlank { node.optString("area", "") }.trim(),
+                                    playLines = playLines,
+                                    sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
+                                    sourceBaseUrl = baseUrl,
+                                    score = node.optString("vod_score", "").ifBlank { node.optString("ratingValue", "") }.trim(),
+                                    director = node.optString("vod_director", "").trim(),
+                                    actors = node.optString("vod_actor", "").trim(),
+                                    plot = stripHtmlTagsCompact(
+                                        node.optString("vod_content", "").ifBlank { node.optString("description", "") },
+                                        500,
+                                    ),
+                                    detailUrl = detailAbs,
+                                    engineTag = "SSR",
+                                )
+                            )
+                        }
+                    }
+                    val keys = node.keys()
+                    var keyCount = 0
+                    while (keys.hasNext() && keyCount < 35 && results.size < 30) {
+                        val k = keys.next()
+                        keyCount++
+                        val child = node.opt(k)
+                        if (child is JSONObject || child is JSONArray) {
+                            collectFromJsonNode(child, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        NEXT_DATA_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()?.let { raw ->
+            try { collectFromJsonNode(JSONObject(raw), 0) } catch (_: Throwable) {}
+        }
+        LD_JSON_REGEX.findAll(html).take(6).forEach { m ->
+            val raw = m.groupValues[1].trim()
+            try {
+                if (raw.startsWith("[")) collectFromJsonNode(JSONArray(raw), 0)
+                else if (raw.startsWith("{")) collectFromJsonNode(JSONObject(raw), 0)
+            } catch (_: Throwable) {}
+        }
+        WINDOW_STATE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()?.let { raw ->
+            try { collectFromJsonNode(JSONObject(raw), 0) } catch (_: Throwable) {}
+        }
+        return results
+    }
+
+    private fun parseHtmlVodCards(
+        html: String,
+        siteName: String,
+        baseUrl: String,
+        keyword: String,
+    ): List<NativeVodSearchItem> {
+        val out = ArrayList<NativeVodSearchItem>()
+        val seenUrls = HashSet<String>()
+        val kwLower = keyword.trim().lowercase(Locale.US)
+        val detailHints = arrayOf("/voddetail/", "/detail/", "/video/", "/movie/", "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/watch/", "/film/")
+        val ignoreWords = arrayOf("首页", "登录", "注册", "留言", "APP", "下载", "排行", "专题", "分类", "更多", "下一页", "上一页")
+
+        HTML_ANCHOR_REGEX.findAll(html).forEach { m ->
+            if (out.size >= 30) return@forEach
+            val attrs = m.groupValues[1]
+            val inner = m.groupValues[2]
+            val rawHref = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
+            val absUrl = resolveRelativeHttpUrl(baseUrl, rawHref)
+            if (absUrl.isEmpty() || !seenUrls.add(absUrl)) return@forEach
+            val lowerHref = rawHref.lowercase(Locale.US)
+            val hasMediaPath = detailHints.any { lowerHref.contains(it) }
+            val hasImg = inner.contains("<img", ignoreCase = true) || attrs.contains("data-original", ignoreCase = true)
+            if (!hasMediaPath && !hasImg) return@forEach
+
+            val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()
+                ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
+                ?: stripHtmlTagsCompact(inner, 80)
+            val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
+            if (cleanTitle.length < 2 || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) }) return@forEach
+            if (kwLower.isNotEmpty() && !cleanTitle.lowercase(Locale.US).contains(kwLower) && !hasMediaPath) {
+                return@forEach
+            }
+
+            val rawImg = ATTR_IMG_SRC_REGEX.find(inner)?.groupValues?.getOrNull(1)
+                ?: ATTR_IMG_SRC_REGEX.find(attrs)?.groupValues?.getOrNull(1)
+                ?: ""
+            val posterUrl = resolveRelativeHttpUrl(baseUrl, rawImg)
+
+            out.add(
+                NativeVodSearchItem(
+                    id = "html_${absUrl.hashCode()}",
+                    title = cleanTitle,
+                    posterUrl = posterUrl,
+                    remarks = if (lowerHref.contains("/play/")) "直达播放页" else "点击查看详情与选集",
+                    typeName = "HTML",
+                    year = "",
+                    area = "",
+                    playLines = emptyList(),
+                    sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
+                    sourceBaseUrl = baseUrl,
+                    detailUrl = absUrl,
+                    engineTag = "HTML",
+                )
+            )
+        }
+        return out
+    }
+
+    /**
+     * Non-CMS fallback search engine (Phase 31):
+     * Tries SSR Hydration (__NEXT_DATA__/JSON-LD/__INITIAL_STATE__) + HTML VOD card parsing.
+     */
+    fun searchVodHtmlOrSsrFallback(
+        siteName: String,
+        rawBaseUrl: String,
+        keyword: String,
+        useProxy: Boolean,
+        customSearchTemplate: String = "",
+    ): NativeVodSearchResult {
+        val base = normalizeHttpUrlInput(rawBaseUrl)
+        if (base.isEmpty()) return NativeVodSearchResult(ok = false, message = "无效站点地址")
+        val origin = try {
+            val u = URL(base)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            base.trimEnd('/')
+        }
+        val cleanKw = keyword.trim()
+        val encoded = Uri.encode(cleanKw)
+        val candidates = ArrayList<String>(6)
+        if (cleanKw.isNotEmpty()) {
+            if (customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{keyword}")) {
+                val built = customSearchTemplate
+                    .replace("{q}", encoded)
+                    .replace("{keyword}", encoded)
+                val abs = resolveRelativeHttpUrl(origin, built)
+                if (abs.isNotEmpty()) candidates.add(abs)
+            }
+            candidates.add("$origin/vodsearch/-------------.html?wd=$encoded")
+            candidates.add("$origin/index.php/vod/search.html?wd=$encoded")
+            candidates.add("$origin/search.php?searchword=$encoded")
+            candidates.add("$origin/?s=$encoded")
+        } else {
+            candidates.add(base)
+        }
+
+        val t0 = System.currentTimeMillis()
+        for (target in candidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(target), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 5500
+                conn.readTimeout = 7500
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*")
+                if (conn.responseCode !in 200..299) continue
+                val html = readBoundedUtf8(conn.inputStream ?: continue, 450_000)
+                if (html.length < 120) continue
+                val finalUrl = conn.url?.toString() ?: target
+
+                // 1. SSR Hydration first
+                val ssrItems = extractSsrHydrationVodItems(html, siteName, finalUrl, cleanKw)
+                if (ssrItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "SSR_VOD", "${siteName.ifBlank { extractHost(base) }} SSR 命中 ${ssrItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "SSR 水合命中 ${ssrItems.size} 部 · ${latency}ms",
+                        endpointUrl = "",
+                        latencyMs = latency,
+                        items = ssrItems,
+                        total = ssrItems.size,
+                    )
+                }
+
+                // 2. HTML rule card parser
+                val htmlItems = parseHtmlVodCards(html, siteName, finalUrl, cleanKw)
+                if (htmlItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "HTML_VOD", "${siteName.ifBlank { extractHost(base) }} HTML 命中 ${htmlItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "HTML 规则命中 ${htmlItems.size} 部 · ${latency}ms（点详情自动解析选集）",
+                        endpointUrl = "",
+                        latencyMs = latency,
+                        items = htmlItems,
+                        total = htmlItems.size,
+                    )
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return NativeVodSearchResult(ok = false, message = "HTML/SSR 未命中结果")
+    }
+
+    /**
+     * Fetches detail page for HTML/SSR items (or enriches plot/episodes) and auto-decrypts embedded streams.
+     */
+    fun fetchVodItemDetail(item: NativeVodSearchItem, useProxy: Boolean): NativeVodSearchItem {
+        val target = item.detailUrl.trim()
+        if (target.isEmpty() || (!target.startsWith("http://", ignoreCase = true) && !target.startsWith("https://", ignoreCase = true))) {
+            return item
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = ProxyRouter.openConnection(URL(target), useProxy)
+            conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 6000
+            conn.readTimeout = 8000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+            conn.setRequestProperty("Referer", item.sourceBaseUrl)
+            if (conn.responseCode !in 200..299) return item
+            val html = readBoundedUtf8(conn.inputStream ?: return item, 450_000)
+            val finalUrl = conn.url?.toString() ?: target
+
+            val metaDesc = META_DESC_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { stripHtmlTagsCompact(it, 500) } ?: ""
+            val metaImg = META_IMG_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { resolveRelativeHttpUrl(finalUrl, it) } ?: ""
+            val ssrEnrich = extractSsrHydrationVodItems(html, item.sourceSiteName, finalUrl, "").firstOrNull()
+
+            val newLines = ArrayList<NativeVodPlayLine>(item.playLines)
+            val directStreams = extractEmbeddedStreamsFromHtml(html, finalUrl)
+            if (directStreams.isNotEmpty()) {
+                val eps = directStreams.mapIndexed { idx, u ->
+                    NativeVodEpisode(
+                        name = if (directStreams.size == 1) "直链播放" else "直链 ${idx + 1}",
+                        url = u,
+                        isHls = isHlsStreamUrl(u),
+                    )
+                }
+                newLines.add(0, NativeVodPlayLine("自动解密直链", eps, hasDirectStream = true))
+            }
+
+            // Parse HTML episode links (/vodplay/, /play/, /watch/, 第N集)
+            val epLinks = ArrayList<NativeVodEpisode>()
+            val seenEpUrls = HashSet<String>()
+            HTML_ANCHOR_REGEX.findAll(html).forEach { m ->
+                if (epLinks.size >= 80) return@forEach
+                val attrs = m.groupValues[1]
+                val inner = m.groupValues[2]
+                val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
+                val low = href.lowercase(Locale.US)
+                val label = stripHtmlTagsCompact(inner, 32)
+                val looksLikeEp = low.contains("/vodplay/") || low.contains("/play/") || low.contains("/watch/") ||
+                    label.startsWith("第") || label.contains("集") || label.equals("HD", ignoreCase = true) || label.contains("正片")
+                if (!looksLikeEp || label.isEmpty()) return@forEach
+                val abs = resolveRelativeHttpUrl(finalUrl, href)
+                if (abs.isNotEmpty() && seenEpUrls.add(abs)) {
+                    epLinks.add(NativeVodEpisode(label, abs, isHlsStreamUrl(abs)))
+                }
+            }
+            if (epLinks.isNotEmpty()) {
+                newLines.add(
+                    NativeVodPlayLine(
+                        lineName = "网页选集（点播自动解密）",
+                        episodes = epLinks,
+                        hasDirectStream = epLinks.any { isDirectMediaUrl(it.url) },
+                    )
+                )
+            }
+
+            item.copy(
+                posterUrl = item.posterUrl.ifBlank { ssrEnrich?.posterUrl ?: metaImg },
+                plot = item.plot.ifBlank { ssrEnrich?.plot ?: metaDesc },
+                director = item.director.ifBlank { ssrEnrich?.director ?: "" },
+                actors = item.actors.ifBlank { ssrEnrich?.actors ?: "" },
+                score = item.score.ifBlank { ssrEnrich?.score ?: "" },
+                year = item.year.ifBlank { ssrEnrich?.year ?: "" },
+                playLines = newLines,
+            )
+        } catch (_: Throwable) {
+            item
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Resolves an episode URL (direct stream OR HTML play page with encrypted player_aaaa / iframe)
+     * into a playable media stream URL using pure-native AutoDecrypt.
+     */
+    fun resolveEpisodeStreamUrl(epUrl: String, referer: String = "", useProxy: Boolean = false): String {
+        val clean = epUrl.trim()
+        if (clean.isEmpty()) return ""
+        if (isDirectMediaUrl(clean)) return clean
+        val decryptedDirect = autoDecryptPlayUrl(clean)
+        if (decryptedDirect.isNotEmpty() && isDirectMediaUrl(decryptedDirect)) return decryptedDirect
+
+        fun fetchAndExtract(targetUrl: String, ref: String, hop: Int): String {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 5500
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
+                if (conn.responseCode !in 200..299) return ""
+                val html = readBoundedUtf8(conn.inputStream ?: return "", 300_000)
+                val finalU = conn.url?.toString() ?: targetUrl
+                val streams = extractEmbeddedStreamsFromHtml(html, finalU)
+                streams.firstOrNull { isDirectMediaUrl(it) }?.let { return it }
+                if (hop == 0) {
+                    IFRAME_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { ifr ->
+                        val absIfr = resolveRelativeHttpUrl(finalU, ifr)
+                        if (absIfr.isNotEmpty() && absIfr != finalU) {
+                            return fetchAndExtract(absIfr, finalU, 1)
+                        }
+                    }
+                }
+                streams.firstOrNull() ?: ""
+            } catch (_: Throwable) {
+                ""
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return fetchAndExtract(clean, referer, 0)
+    }
+
+    private fun sniffContainerMagic(bytes: ByteArray, length: Int, contentType: String, url: String): String {
+        if (length >= 4) {
+            // Check #EXTM3U
+            if (length >= 7 && bytes[0] == '#'.code.toByte() && bytes[1] == 'E'.code.toByte() && bytes[2] == 'X'.code.toByte()) {
+                return "HLS"
+            }
+            // MPEG-TS (0x47 sync byte at 0, and optionally 188)
+            if ((bytes[0].toInt() and 0xFF) == 0x47 && (length < 189 || (bytes[188].toInt() and 0xFF) == 0x47)) {
+                return "MPEG-TS"
+            }
+            // M2TS (192-byte packet, 0x47 at byte 4)
+            if (length >= 197 && (bytes[4].toInt() and 0xFF) == 0x47 && (bytes[196].toInt() and 0xFF) == 0x47) {
+                return "M2TS"
+            }
+            // MP4 / fMP4 ('ftyp', 'moof', 'styp')
+            if (length >= 8) {
+                val box = String(bytes, 4, 4, Charsets.ISO_8859_1)
+                if (box == "ftyp" || box == "moof" || box == "styp" || box == "mdat") return "MP4/fMP4"
+            }
+            // MKV / WebM (EBML 0x1A 0x45 0xDF 0xA3)
+            if ((bytes[0].toInt() and 0xFF) == 0x1A && (bytes[1].toInt() and 0xFF) == 0x45 &&
+                (bytes[2].toInt() and 0xFF) == 0xDF && (bytes[3].toInt() and 0xFF) == 0xA3
+            ) {
+                return if (contentType.contains("webm", ignoreCase = true) || url.contains(".webm", ignoreCase = true)) "WebM" else "MKV"
+            }
+            // FLV ('FLV')
+            if (bytes[0] == 'F'.code.toByte() && bytes[1] == 'L'.code.toByte() && bytes[2] == 'V'.code.toByte()) {
+                return "FLV"
+            }
+            // PNG/JPEG/HTML masquerading check (common anti-hotlink fake TS segments)
+            if ((bytes[0].toInt() and 0xFF) == 0x89 && bytes[1] == 'P'.code.toByte() && bytes[2] == 'N'.code.toByte()) {
+                return "TS-PNG伪装"
+            }
+            if ((bytes[0].toInt() and 0xFF) == 0xFF && (bytes[1].toInt() and 0xFF) == 0xD8) {
+                return "TS-JPG伪装"
+            }
+        }
+        val lowCt = contentType.lowercase(Locale.US)
+        return when {
+            lowCt.contains("mpegurl") || isHlsStreamUrl(url) -> "HLS"
+            lowCt.contains("mp2t") -> "MPEG-TS"
+            lowCt.contains("mp4") -> "MP4"
+            lowCt.contains("webm") -> "WebM"
+            lowCt.contains("matroska") -> "MKV"
+            else -> "BINARY"
+        }
+    }
+
+    private fun formatResolutionTag(rawWxH: String): String {
+        val parts = rawWxH.lowercase(Locale.US).split('x')
+        if (parts.size != 2) return rawWxH
+        val w = parts[0].toIntOrNull() ?: return rawWxH
+        val h = parts[1].toIntOrNull() ?: return rawWxH
+        val shortEdge = minOf(w, h)
+        return when {
+            shortEdge >= 2160 -> "4K"
+            shortEdge >= 1440 -> "2K"
+            shortEdge >= 1080 -> "1080p"
+            shortEdge >= 720 -> "720p"
+            shortEdge >= 480 -> "480p"
+            else -> "${w}×${h}"
+        }
+    }
+
+    /**
+     * Real pure-native stream playback verifier (Phase 31):
+     * - For HLS (.m3u8): parses master/variant playlists, extracts resolution/codecs/duration/encryption,
+     *   resolves first media segment, and fetches ranged bytes (0..65535) to verify real TS/fMP4 playability.
+     * - For direct streams (MP4/MKV/FLV/TS): fetches ranged bytes (0..65535) and sniffs binary container magic.
+     */
+    fun verifyMediaStreamReal(
+        streamUrl: String,
+        referer: String = "",
+        useProxy: Boolean = false,
+    ): NativeStreamVerifyResult {
+        val cleanUrl = streamUrl.trim()
+        if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
+            return NativeStreamVerifyResult(ok = false, streamUrl = cleanUrl, message = "无效流地址")
+        }
+        val t0 = System.currentTimeMillis()
+
+        fun fetchBytes(url: String, ref: String, rangeHeader: String?, maxBytes: Int): Triple<Int, String, Pair<String, ByteArray>> {
+            var conn: HttpURLConnection? = null
+            return try {
+                conn = ProxyRouter.openConnection(URL(url), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 5500
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
+                if (!rangeHeader.isNullOrBlank()) conn.setRequestProperty("Range", rangeHeader)
+                val code = conn.responseCode
+                val finalU = conn.url?.toString() ?: url
+                val ct = conn.contentType ?: ""
+                if (code !in 200..299) {
+                    Triple(code, finalU, ct to ByteArray(0))
+                } else {
+                    val out = ByteArrayOutputStream(minOf(maxBytes, 32768))
+                    val buf = ByteArray(8192)
+                    conn.inputStream?.use { ins ->
+                        var total = 0
+                        while (total < maxBytes) {
+                            val n = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                            if (n == -1) break
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                    }
+                    Triple(code, finalU, ct to out.toByteArray())
+                }
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+
+        return try {
+            val looksHls = isHlsStreamUrl(cleanUrl)
+            val (code, finalU, ctAndBytes) = fetchBytes(
+                url = cleanUrl,
+                ref = referer,
+                rangeHeader = if (looksHls) null else "bytes=0-65535",
+                maxBytes = if (looksHls) 262_144 else 65_536,
+            )
+            val ct = ctAndBytes.first
+            val bytes = ctAndBytes.second
+            if (code !in 200..299 || bytes.isEmpty()) {
+                return NativeStreamVerifyResult(
+                    ok = false,
+                    streamUrl = cleanUrl,
+                    finalUrl = finalU,
+                    statusCode = code,
+                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                    message = if (code > 0) "流接口返回 HTTP $code" else "流拉取失败或空响应",
+                )
+            }
+
+            val headText = String(bytes, 0, minOf(bytes.size, 64), Charsets.UTF_8).trimStart()
+            val isM3u8 = headText.startsWith("#EXTM3U") || (looksHls && ct.contains("mpegurl", ignoreCase = true))
+            if (isM3u8) {
+                var playlistText = String(bytes, Charsets.UTF_8)
+                var playlistBase = finalU
+                var isMaster = false
+                var variantCount = 0
+                var resolutionLabel = ""
+                var codecHint = ""
+
+                if (playlistText.contains("#EXT-X-STREAM-INF")) {
+                    isMaster = true
+                    val lines = playlistText.lineSequence().map { it.trim() }.toList()
+                    var bestVariantUrl = ""
+                    var bestPixels = -1
+                    for (i in lines.indices) {
+                        val ln = lines[i]
+                        if (ln.startsWith("#EXT-X-STREAM-INF")) {
+                            variantCount++
+                            val resRaw = HLS_RES_REGEX.find(ln)?.groupValues?.getOrNull(1) ?: ""
+                            val codecs = HLS_CODECS_REGEX.find(ln)?.groupValues?.getOrNull(1) ?: ""
+                            var nextIdx = i + 1
+                            while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
+                                nextIdx++
+                            }
+                            if (nextIdx < lines.size) {
+                                val subUrl = resolveRelativeHttpUrl(playlistBase, lines[nextIdx])
+                                val pixels = resRaw.lowercase(Locale.US).split('x').let {
+                                    if (it.size == 2) (it[0].toIntOrNull() ?: 0) * (it[1].toIntOrNull() ?: 0) else 0
+                                }
+                                if (bestVariantUrl.isEmpty() || pixels > bestPixels) {
+                                    bestPixels = pixels
+                                    bestVariantUrl = subUrl
+                                    if (resRaw.isNotEmpty()) resolutionLabel = formatResolutionTag(resRaw)
+                                    if (codecs.isNotEmpty()) codecHint = codecs.substringBefore(',')
+                                }
+                            }
+                        }
+                    }
+                    if (bestVariantUrl.isNotEmpty()) {
+                        val (subCode, subFinal, subPair) = fetchBytes(bestVariantUrl, referer.ifBlank { playlistBase }, null, 262_144)
+                        if (subCode in 200..299 && subPair.second.isNotEmpty()) {
+                            playlistText = String(subPair.second, Charsets.UTF_8)
+                            playlistBase = subFinal
+                        }
+                    }
+                }
+
+                val encrypted = playlistText.contains("#EXT-X-KEY", ignoreCase = true) && !playlistText.contains("METHOD=NONE", ignoreCase = true)
+                var totalSec = 0.0
+                HLS_EXTINF_REGEX.findAll(playlistText).forEach { m ->
+                    totalSec += m.groupValues[1].toDoubleOrNull() ?: 0.0
+                }
+                val segUrls = playlistText.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") }
+                    .toList()
+                val segCount = segUrls.size
+                val firstSegUrl = segUrls.firstOrNull()?.let { resolveRelativeHttpUrl(playlistBase, it) } ?: ""
+
+                var firstSegOk = false
+                var firstSegBytes = 0
+                var segContainer = "HLS"
+                if (firstSegUrl.isNotEmpty()) {
+                    try {
+                        val (sCode, _, sPair) = fetchBytes(firstSegUrl, referer.ifBlank { playlistBase }, "bytes=0-32767", 32_768)
+                        firstSegBytes = sPair.second.size
+                        if (sCode in 200..299 && firstSegBytes >= 188) {
+                            val segHead = String(sPair.second, 0, minOf(firstSegBytes, 64), Charsets.UTF_8).trimStart()
+                            val segIsHtml = segHead.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                                segHead.startsWith("<html", ignoreCase = true) ||
+                                segHead.startsWith("<?xml", ignoreCase = true)
+                            if (segIsHtml) {
+                                segContainer = "HLS·HTML阻断"
+                                firstSegOk = false
+                            } else {
+                                val magic = sniffContainerMagic(sPair.second, firstSegBytes, sPair.first, firstSegUrl)
+                                segContainer = if (magic == "BINARY") "HLS" else "HLS·$magic"
+                                firstSegOk = true
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                val ok = segCount > 0 && (firstSegOk || encrypted)
+                val durStr = if (totalSec > 5.0) " · ${formatDuration(totalSec)}" else ""
+                val resPart = if (resolutionLabel.isNotEmpty()) " · $resolutionLabel" else ""
+                val encPart = if (encrypted) " · AES加密" else ""
+                val msg = if (ok) {
+                    "真播通过：$segContainer$resPart$durStr$encPart（${segCount}片 · ${latency}ms）"
+                } else {
+                    "清单可读但首分片不可达（${segCount}片 · ${latency}ms）"
+                }
+                NativeStreamVerifyResult(
+                    ok = ok,
+                    streamUrl = cleanUrl,
+                    finalUrl = playlistBase,
+                    statusCode = code,
+                    latencyMs = latency,
+                    containerType = segContainer,
+                    isHls = true,
+                    isMasterPlaylist = isMaster,
+                    variantCount = variantCount,
+                    segmentCount = segCount,
+                    firstSegmentOk = firstSegOk,
+                    firstSegmentBytes = firstSegBytes,
+                    resolutionLabel = resolutionLabel,
+                    codecHint = codecHint,
+                    estimatedDurationSec = totalSec.toInt(),
+                    encrypted = encrypted,
+                    message = msg,
+                )
+            } else {
+                val container = sniffContainerMagic(bytes, bytes.size, ct, finalU)
+                val isHtmlError = headText.startsWith("<!DOCTYPE", ignoreCase = true) || headText.startsWith("<html", ignoreCase = true)
+                val ok = !isHtmlError && bytes.size >= 512 && container != "BINARY"
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                NativeStreamVerifyResult(
+                    ok = ok,
+                    streamUrl = cleanUrl,
+                    finalUrl = finalU,
+                    statusCode = code,
+                    latencyMs = latency,
+                    containerType = if (isHtmlError) "HTML(非流)" else container,
+                    isHls = false,
+                    firstSegmentOk = ok,
+                    firstSegmentBytes = bytes.size,
+                    message = if (ok) {
+                        "真播通过：直链 $container（首包 ${formatBytes(bytes.size.toLong())} · ${latency}ms）"
+                    } else {
+                        "返回非媒体内容（${if (isHtmlError) "HTML 网页" else container} · ${latency}ms）"
+                    },
+                )
+            }
+        } catch (t: Throwable) {
+            NativeStreamVerifyResult(
+                ok = false,
+                streamUrl = cleanUrl,
+                latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                message = "流校验异常：${t.message?.take(60) ?: t.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /** Atomically writes back real playback verification results to workspace sites & memory records. */
+    fun applyVerifyQueueResults(
+        context: Context,
+        workspaceId: String,
+        items: List<NativeSiteVerifyQueueItem>,
+    ): NativeAppSnapshot {
+        val byId = HashMap<String, NativeSiteVerifyQueueItem>(items.size)
+        for (it in items) byId[it.siteId] = it
+        if (byId.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (ws.id != workspaceId) return@mapIndexed ws
+                var wsChanged = false
+                val nextSites = ws.sites.mapIndexed { siteIdx, site ->
+                    val res = byId[site.id] ?: return@mapIndexed site
+                    if (res.ok || res.cmsApiUrl.isNotBlank()) {
+                        val copy = copyJsonObject(site.rawJson)
+                        if (res.ok) copy.put("playableVerified", true)
+                        if (res.cmsApiUrl.isNotBlank()) copy.put("cmsApiUrl", res.cmsApiUrl)
+                        wsChanged = true
+                        changed = true
+                        parseSingleSiteItem(copy, wsIdx, siteIdx)
+                    } else {
+                        site
+                    }
+                }
+                if (wsChanged) ws.copy(sites = nextSites) else ws
+            }
+            if (!changed) return snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return patchWorkspacesSnapshot(context, nextWorkspaces)
+        }
+    }
+
+    /**
+     * Pure-native concurrent Real Playback Verification Queue (Phase 31):
+     * For each enabled site, fetches a live sample VOD item (CMS JSON/XML -> SSR -> HTML fallback),
+     * resolves & auto-decrypts a sample stream URL, runs real HLS/segment/container verification,
+     * and optionally writes verified playable status back into the workspace.
+     */
+    fun runRealPlaybackVerifyQueue(
+        context: Context,
+        workspaceId: String,
+        sites: List<NativeSiteItem>,
+        globalProxyEnabled: Boolean,
+        autoWriteBack: Boolean = true,
+        onProgress: (done: Int, total: Int, latest: NativeSiteVerifyQueueItem) -> Unit = { _, _, _ -> },
+    ): NativeSiteVerifyQueueSummary {
+        val targets = sites.filter { it.enabled && it.baseUrl.isNotBlank() }.take(20)
+        if (targets.isEmpty()) {
+            return NativeSiteVerifyQueueSummary(0, 0, 0, 0, 0)
+        }
+        val t0 = System.currentTimeMillis()
+        val total = targets.size
+        val results = Array<NativeSiteVerifyQueueItem?>(total) { null }
+        val pool = Executors.newFixedThreadPool(minOf(4, total))
+        val doneCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+        fun verifyOneSite(site: NativeSiteItem): NativeSiteVerifyQueueItem {
+            val st0 = System.currentTimeMillis()
+            val useProxy = site.useProxy || globalProxyEnabled
+            return try {
+                val searchRes = searchVodCatalog(
+                    siteName = site.name,
+                    rawBaseUrl = site.baseUrl,
+                    keyword = "",
+                    useProxy = useProxy,
+                    cachedCmsApiUrl = site.cmsApiUrl,
+                    page = 1,
+                )
+                if (!searchRes.ok || searchRes.items.isEmpty()) {
+                    return NativeSiteVerifyQueueItem(
+                        siteId = site.id,
+                        siteName = site.name,
+                        baseUrl = site.baseUrl,
+                        ok = false,
+                        statusLabel = "片库无响应",
+                        latencyMs = (System.currentTimeMillis() - st0).coerceAtLeast(0L),
+                        message = searchRes.message.ifBlank { "未拉取到样本影片" },
+                    )
+                }
+                var sample = searchRes.items.firstOrNull { vod -> vod.playLines.any { it.hasDirectStream } }
+                    ?: searchRes.items.first()
+                if (sample.playLines.isEmpty() && sample.detailUrl.isNotBlank()) {
+                    sample = fetchVodItemDetail(sample, useProxy)
+                }
+                val firstEp = sample.playLines.firstOrNull { it.hasDirectStream }?.episodes?.firstOrNull()
+                    ?: sample.playLines.firstOrNull()?.episodes?.firstOrNull()
+                if (firstEp == null) {
+                    return NativeSiteVerifyQueueItem(
+                        siteId = site.id,
+                        siteName = site.name,
+                        baseUrl = site.baseUrl,
+                        ok = false,
+                        statusLabel = "无直链样本",
+                        sampleTitle = sample.title,
+                        cmsApiUrl = searchRes.endpointUrl,
+                        engineTag = sample.engineTag,
+                        latencyMs = (System.currentTimeMillis() - st0).coerceAtLeast(0L),
+                        message = "获取到「${sample.title}」但无播放地址",
+                    )
+                }
+                val resolvedStream = resolveEpisodeStreamUrl(firstEp.url, sample.detailUrl.ifBlank { site.baseUrl }, useProxy)
+                    .ifBlank { firstEp.url }
+                val verifyRes = verifyMediaStreamReal(
+                    streamUrl = resolvedStream,
+                    referer = sample.detailUrl.ifBlank { site.baseUrl },
+                    useProxy = useProxy,
+                )
+                val badge = buildString {
+                    if (verifyRes.ok) {
+                        append(verifyRes.containerType.ifBlank { "可播" })
+                        if (verifyRes.resolutionLabel.isNotBlank()) append("·").append(verifyRes.resolutionLabel)
+                    } else {
+                        append("流校验失败")
+                    }
+                }
+                NativeSiteVerifyQueueItem(
+                    siteId = site.id,
+                    siteName = site.name,
+                    baseUrl = site.baseUrl,
+                    ok = verifyRes.ok,
+                    statusLabel = badge,
+                    sampleTitle = sample.title,
+                    sampleStreamUrl = resolvedStream,
+                    streamVerify = verifyRes,
+                    cmsApiUrl = searchRes.endpointUrl,
+                    engineTag = sample.engineTag,
+                    latencyMs = (System.currentTimeMillis() - st0).coerceAtLeast(0L),
+                    message = "${sample.title} · ${verifyRes.message}",
+                )
+            } catch (t: Throwable) {
+                NativeSiteVerifyQueueItem(
+                    siteId = site.id,
+                    siteName = site.name,
+                    baseUrl = site.baseUrl,
+                    ok = false,
+                    statusLabel = "异常",
+                    latencyMs = (System.currentTimeMillis() - st0).coerceAtLeast(0L),
+                    message = t.message?.take(60) ?: t.javaClass.simpleName,
+                )
+            }
+        }
+
+        try {
+            val futures = targets.mapIndexed { idx, site ->
+                idx to pool.submit(Callable {
+                    val item = verifyOneSite(site)
+                    results[idx] = item
+                    val done = doneCounter.incrementAndGet()
+                    try { onProgress(done, total, item) } catch (_: Throwable) {}
+                    item
+                })
+            }
+            for ((idx, future) in futures) {
+                try {
+                    future.get(22L, TimeUnit.SECONDS)
+                } catch (_: Throwable) {
+                    if (results[idx] == null) {
+                        val s = targets[idx]
+                        results[idx] = NativeSiteVerifyQueueItem(
+                            siteId = s.id,
+                            siteName = s.name,
+                            baseUrl = s.baseUrl,
+                            ok = false,
+                            statusLabel = "超时",
+                            message = "校验超时（22s）",
+                        )
+                    }
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val finalList = results.filterNotNull()
+        val playable = finalList.count { it.ok }
+        val cmsCnt = finalList.count { it.engineTag.startsWith("CMS") }
+        val htmlSsrCnt = finalList.count { it.engineTag == "SSR" || it.engineTag == "HTML" }
+        val failed = finalList.size - playable
+        val updatedSnap = if (autoWriteBack && workspaceId.isNotBlank() && finalList.any { it.ok || it.cmsApiUrl.isNotBlank() }) {
+            applyVerifyQueueResults(context, workspaceId, finalList)
+        } else {
+            null
+        }
+        val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+        appendLog("INFO", "VERIFY_QUEUE", "真播队列完成：$playable/$total 可播（CMS $cmsCnt / SSR·HTML $htmlSsrCnt，${elapsed}ms）")
+        return NativeSiteVerifyQueueSummary(
+            totalSites = total,
+            playableCount = playable,
+            cmsCount = cmsCnt,
+            htmlSsrCount = htmlSsrCnt,
+            failedCount = failed,
+            latencyMs = elapsed,
+            items = finalList,
+            snapshot = updatedSnap,
+        )
+    }
 }
+

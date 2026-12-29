@@ -235,6 +235,8 @@ private fun NativeMainShell(
     var pendingExportZipBytes by remember { mutableStateOf<ByteArray?>(null) }
     var showAutoPipelineDialog by remember { mutableStateOf(false) }
     var autoPipelineInitialUrl by remember { mutableStateOf("") }
+    var showVerifyQueueDialog by remember { mutableStateOf(false) }
+    var detailVodPair by remember { mutableStateOf<Pair<NativeVodSearchItem, Boolean>?>(null) }
     var codegenWorkspace by remember { mutableStateOf<NativeWorkspaceItem?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
@@ -876,6 +878,9 @@ private fun NativeMainShell(
                     },
                     onOpenBatchProbe = {
                         showBatchProbeDialog = true
+                    },
+                    onOpenVerifyQueue = {
+                        showVerifyQueueDialog = true
                     },
                     onOpenAutoPipeline = { initialUrl ->
                         autoPipelineInitialUrl = initialUrl
@@ -1829,6 +1834,9 @@ private fun NativeMainShell(
                     }
                 }
             },
+            onOpenDetail = { vodItem, itemProxy ->
+                detailVodPair = vodItem to itemProxy
+            },
             onPlayEpisode = { item, episode, lineEpisodes, epIndex ->
                 val proxyForPlay = if (isAggregateMode) {
                     activeWsForSearch?.sites?.firstOrNull { it.baseUrl == item.sourceBaseUrl }?.useProxy == true || snapshot.proxyConfig.enabled
@@ -1838,17 +1846,158 @@ private fun NativeMainShell(
                 val playlistJson = NativeStore.buildPlaylistJson(lineEpisodes)
                 vodSearchSite = null
                 showAggregateSearchDialog = false
+                if (NativeStore.isDirectMediaUrl(episode.url)) {
+                    launchPlayerWithHistory(
+                        item.title,
+                        item.sourceSiteName,
+                        item.sourceBaseUrl,
+                        episode.url,
+                        item.posterUrl,
+                        episode.name,
+                        episode.isHls,
+                        proxyForPlay,
+                        playlistJson,
+                        epIndex,
+                    )
+                } else {
+                    Toast.makeText(context, "正在自动解密解析播放流...", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val resolved = withContext(Dispatchers.IO) {
+                            NativeStore.resolveEpisodeStreamUrl(
+                                epUrl = episode.url,
+                                referer = item.detailUrl.ifBlank { item.sourceBaseUrl },
+                                useProxy = proxyForPlay,
+                            )
+                        }
+                        if (resolved.isNotBlank() && NativeStore.isDirectMediaUrl(resolved)) {
+                            launchPlayerWithHistory(
+                                item.title,
+                                item.sourceSiteName,
+                                item.sourceBaseUrl,
+                                resolved,
+                                item.posterUrl,
+                                episode.name,
+                                NativeStore.isHlsStreamUrl(resolved),
+                                proxyForPlay,
+                                playlistJson,
+                                epIndex,
+                            )
+                        } else {
+                            Toast.makeText(context, "未发现直链，已转原生浏览器嗅探", Toast.LENGTH_SHORT).show()
+                            onOpenInAppBrowser(episode.url)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    val detailTarget = detailVodPair
+    if (detailTarget != null) {
+        val (detailItem, detailUseProxy) = detailTarget
+        NativeVodDetailDialog(
+            initialItem = detailItem,
+            useProxy = detailUseProxy,
+            isFavorite = favoriteKeySet.contains(
+                NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName, detailItem.id)
+            ) || favoriteKeySet.contains(
+                NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName)
+            ),
+            onDismiss = { detailVodPair = null },
+            onToggleFavorite = { latestItem, lineEpisodes ->
+                scope.launch {
+                    val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
+                        NativeStore.toggleFavoriteFromVod(context, latestItem, lineEpisodes, detailUseProxy)
+                    }
+                    favorites = updatedFavs
+                    Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onCopyStreamUrl = { url ->
+                copyPlainText(context, "播放流链接", url)
+            },
+            onOpenBrowser = { url ->
+                detailVodPair = null
+                vodSearchSite = null
+                showAggregateSearchDialog = false
+                onOpenInAppBrowser(url)
+            },
+            onPlayEpisode = { latestItem, episode, lineEpisodes, epIndex ->
+                val playlistJson = NativeStore.buildPlaylistJson(lineEpisodes)
+                detailVodPair = null
+                vodSearchSite = null
+                showAggregateSearchDialog = false
+                if (NativeStore.isDirectMediaUrl(episode.url)) {
+                    launchPlayerWithHistory(
+                        latestItem.title,
+                        latestItem.sourceSiteName,
+                        latestItem.sourceBaseUrl,
+                        episode.url,
+                        latestItem.posterUrl,
+                        episode.name,
+                        episode.isHls,
+                        detailUseProxy,
+                        playlistJson,
+                        epIndex,
+                    )
+                } else {
+                    Toast.makeText(context, "正在自动解密解析播放流...", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val resolved = withContext(Dispatchers.IO) {
+                            NativeStore.resolveEpisodeStreamUrl(
+                                epUrl = episode.url,
+                                referer = latestItem.detailUrl.ifBlank { latestItem.sourceBaseUrl },
+                                useProxy = detailUseProxy,
+                            )
+                        }
+                        if (resolved.isNotBlank() && NativeStore.isDirectMediaUrl(resolved)) {
+                            launchPlayerWithHistory(
+                                latestItem.title,
+                                latestItem.sourceSiteName,
+                                latestItem.sourceBaseUrl,
+                                resolved,
+                                latestItem.posterUrl,
+                                episode.name,
+                                NativeStore.isHlsStreamUrl(resolved),
+                                detailUseProxy,
+                                playlistJson,
+                                epIndex,
+                            )
+                        } else {
+                            Toast.makeText(context, "未发现直链，已转原生浏览器嗅探", Toast.LENGTH_SHORT).show()
+                            onOpenInAppBrowser(episode.url)
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    if (showVerifyQueueDialog && activeWsForSearch != null) {
+        val targetWs = activeWsForSearch
+        NativeVerifyQueueDialog(
+            workspaceId = targetWs.id,
+            workspaceLabel = targetWs.label,
+            sites = targetWs.sites,
+            globalProxyEnabled = snapshot.proxyConfig.enabled,
+            onDismiss = { showVerifyQueueDialog = false },
+            onQueueCompleted = { summary ->
+                if (summary.snapshot != null) {
+                    snapshot = summary.snapshot
+                }
+                statusBanner = "真播校验完成：${summary.playableCount}/${summary.totalSites} 站实测可播（CMS ${summary.cmsCount} · SSR/HTML ${summary.htmlSsrCount}）"
+            },
+            onPlaySampleStream = { item ->
+                showVerifyQueueDialog = false
                 launchPlayerWithHistory(
-                    item.title,
-                    item.sourceSiteName,
-                    item.sourceBaseUrl,
-                    episode.url,
-                    item.posterUrl,
-                    episode.name,
-                    episode.isHls,
-                    proxyForPlay,
-                    playlistJson,
-                    epIndex,
+                    item.sampleTitle.ifBlank { item.siteName },
+                    item.siteName,
+                    item.baseUrl,
+                    item.sampleStreamUrl,
+                    "",
+                    item.statusLabel.ifBlank { "真播样本" },
+                    NativeStore.isHlsStreamUrl(item.sampleStreamUrl),
+                    snapshot.proxyConfig.enabled,
                 )
             },
         )
@@ -2383,6 +2532,7 @@ private fun NativeExtractorScreen(
     onOpenAggregateSearch: () -> Unit,
     onOpenImportSources: () -> Unit,
     onOpenBatchProbe: () -> Unit,
+    onOpenVerifyQueue: () -> Unit,
     onOpenAutoPipeline: (String) -> Unit,
     onEnableAllSites: (String) -> Unit,
     onRequestPruneDisabled: () -> Unit,
@@ -2806,6 +2956,23 @@ private fun NativeExtractorScreen(
                             )
                             Spacer(Modifier.width(3.dp))
                             Text("体检", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenVerifyQueue,
+                            enabled = activeWs != null && activeWs.sites.any { it.enabled },
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Play,
+                                contentDescription = null,
+                                tint = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("真播验证", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onOpenImportSources,
@@ -4781,13 +4948,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 30）",
+                    text = "纯原生无 WebView 架构（Phase 31）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "新增纯原生自动提取与批量流水线、应用内 APK 更新下载与直装、CloudStream Kotlin Provider 源码生成与整库 ZIP 导出，以及观看历史批量多选管理与独立历史导出。",
+                    text = "新增影片完整详情页（评分/导演/主演/剧情简介/多线倒序与单集流校验）、并发真流播校验队列（HLS/分片/容器魔数/分辨率检测），以及非 CMS 站点 SSR 水合/HTML 规则搜片与加密播放地址自动解密。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -6750,6 +6917,7 @@ private fun NativeVodSearchDialog(
     onDismiss: () -> Unit,
     onOpenBrowser: (String) -> Unit,
     onDiscoveredEndpoints: (Map<String, String>) -> Unit,
+    onOpenDetail: (NativeVodSearchItem, Boolean) -> Unit = { _, _ -> },
     onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode, List<NativeVodEpisode>, Int) -> Unit,
 ) {
     val context = LocalContext.current
@@ -7173,6 +7341,12 @@ private fun NativeVodSearchDialog(
                                                 if (isAggregate && item.sourceSiteName.isNotEmpty()) {
                                                     SmallTag(item.sourceSiteName, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
                                                 }
+                                                if (item.engineTag.isNotEmpty() && item.engineTag != "CMS") {
+                                                    SmallTag(item.engineTag, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                                                }
+                                                if (item.score.isNotEmpty()) {
+                                                    SmallTag("★ ${item.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
+                                                }
                                                 if (item.typeName.isNotEmpty()) {
                                                     SmallTag(item.typeName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
                                                 }
@@ -7183,11 +7357,36 @@ private fun NativeVodSearchDialog(
                                                     SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
                                                 }
                                             }
-                                            Text(
-                                                text = if (item.playLines.isEmpty()) "暂无可解析播放线路" else "${item.playLines.size} 条线路 · 点击${if (isExpanded) "收起" else "选集"}",
-                                                fontSize = 10.5.sp,
-                                                color = StreamForgeLightColors.Slate500,
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = if (item.playLines.isEmpty()) {
+                                                        if (item.detailUrl.isNotBlank()) "点击「详情」解析选集" else "暂无可解析播放线路"
+                                                    } else {
+                                                        "${item.playLines.size} 条线路 · 点击${if (isExpanded) "收起" else "选集"}"
+                                                    },
+                                                    fontSize = 10.5.sp,
+                                                    color = StreamForgeLightColors.Slate500,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Surface(
+                                                    color = StreamForgeLightColors.Blue50,
+                                                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    modifier = Modifier.clickable { onOpenDetail(item, itemProxy) },
+                                                ) {
+                                                    Text(
+                                                        text = "详情 ›",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = StreamForgeLightColors.Blue700,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
@@ -8273,3 +8472,683 @@ private fun NativeProviderCodegenDialog(
         },
     )
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeVodDetailDialog(
+    initialItem: NativeVodSearchItem,
+    useProxy: Boolean,
+    isFavorite: Boolean,
+    onDismiss: () -> Unit,
+    onToggleFavorite: (NativeVodSearchItem, List<NativeVodEpisode>) -> Unit,
+    onCopyStreamUrl: (String) -> Unit,
+    onOpenBrowser: (String) -> Unit,
+    onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode, List<NativeVodEpisode>, Int) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var item by remember(initialItem.id, initialItem.sourceBaseUrl) { mutableStateOf(initialItem) }
+    var isEnriching by remember(initialItem.id) { mutableStateOf(false) }
+    var selectedLineIndex by remember(initialItem.id) { mutableStateOf(0) }
+    var reverseOrder by remember(initialItem.id) { mutableStateOf(false) }
+    var epQuery by remember(initialItem.id) { mutableStateOf("") }
+    var isVerifyingStream by remember(initialItem.id) { mutableStateOf(false) }
+    var streamVerifyRes by remember(initialItem.id) { mutableStateOf<NativeStreamVerifyResult?>(null) }
+
+    LaunchedEffect(initialItem.id, initialItem.detailUrl) {
+        if (initialItem.detailUrl.isNotBlank() && (initialItem.playLines.isEmpty() || initialItem.plot.isBlank())) {
+            isEnriching = true
+            try {
+                val enriched = withContext(Dispatchers.IO) {
+                    NativeStore.fetchVodItemDetail(initialItem, useProxy)
+                }
+                item = enriched
+            } finally {
+                isEnriching = false
+            }
+        }
+    }
+
+    val posterBmp = rememberRemotePoster(
+        url = item.posterUrl,
+        referer = item.detailUrl.ifBlank { item.sourceBaseUrl },
+        useProxy = useProxy,
+        maxDimPx = 320,
+    )
+    val safeLineIdx = if (item.playLines.isEmpty()) 0 else selectedLineIndex.coerceIn(0, item.playLines.lastIndex)
+    val activeLine = item.playLines.getOrNull(safeLineIdx)
+    val activeEpisodes = activeLine?.episodes ?: emptyList()
+    val displayEpisodes = remember(activeEpisodes, reverseOrder, epQuery) {
+        val indexed = activeEpisodes.mapIndexed { idx, ep -> idx to ep }
+        val filtered = if (epQuery.isBlank()) {
+            indexed
+        } else {
+            val q = epQuery.trim().lowercase(Locale.US)
+            indexed.filter { it.second.name.lowercase(Locale.US).contains(q) }
+        }
+        if (reverseOrder) filtered.reversed() else filtered
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 64.dp, height = 90.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(StreamForgeLightColors.Slate100)
+                        .border(0.5.dp, StreamForgeLightColors.Slate200, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (posterBmp != null) {
+                        Image(
+                            bitmap = posterBmp,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = StreamForgeIcons.Play,
+                            contentDescription = null,
+                            tint = StreamForgeLightColors.Slate400,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = item.title,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = StreamForgeLightColors.Slate900,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (item.sourceSiteName.isNotBlank()) {
+                            SmallTag(item.sourceSiteName, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                        }
+                        if (item.engineTag.isNotBlank()) {
+                            SmallTag(item.engineTag, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                        }
+                        if (item.score.isNotBlank()) {
+                            SmallTag("★ ${item.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
+                        }
+                        if (item.year.isNotBlank() && item.year != "0") {
+                            SmallTag(item.year, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
+                        }
+                        if (item.area.isNotBlank()) {
+                            SmallTag(item.area, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
+                        }
+                        if (item.typeName.isNotBlank()) {
+                            SmallTag(item.typeName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                        }
+                        if (item.remarks.isNotBlank()) {
+                            SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                        }
+                    }
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (isEnriching) {
+                    Text(
+                        text = "正在拉取详情页元数据、选集与自动解密流...",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Blue700,
+                    )
+                }
+                if (item.director.isNotBlank()) {
+                    Text(
+                        text = "导演：${item.director}",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Slate700,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (item.actors.isNotBlank()) {
+                    Text(
+                        text = "主演：${item.actors}",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Slate700,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (item.plot.isNotBlank()) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = "剧情简介",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Slate800,
+                            )
+                            Text(
+                                text = item.plot,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = StreamForgeLightColors.Slate600,
+                            )
+                        }
+                    }
+                }
+
+                val verifyState = streamVerifyRes
+                if (verifyState != null) {
+                    Surface(
+                        color = if (verifyState.ok) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Rose50,
+                        border = BorderStroke(
+                            1.dp,
+                            if (verifyState.ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Rose200,
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Text(
+                                text = verifyState.message,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (verifyState.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose700,
+                            )
+                            if (verifyState.codecHint.isNotBlank() || verifyState.firstSegmentBytes > 0) {
+                                Text(
+                                    text = buildString {
+                                        if (verifyState.codecHint.isNotBlank()) append("编码 ${verifyState.codecHint} · ")
+                                        if (verifyState.firstSegmentBytes > 0) append("首包 ${NativeStore.formatBytes(verifyState.firstSegmentBytes.toLong())}")
+                                    },
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = StreamForgeLightColors.Slate600,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (item.playLines.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        item.playLines.forEachIndexed { idx, line ->
+                            val active = idx == safeLineIdx
+                            Surface(
+                                color = if (active) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate100,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (active) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate200,
+                                ),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable {
+                                    selectedLineIndex = idx
+                                    streamVerifyRes = null
+                                },
+                            ) {
+                                Text(
+                                    text = if (line.hasDirectStream) "${line.lineName}(${line.episodes.size})·直链" else "${line.lineName}(${line.episodes.size})",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "选集列表（共 ${activeEpisodes.size} 集）",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.Slate800,
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                color = StreamForgeLightColors.Slate100,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable { reverseOrder = !reverseOrder },
+                            ) {
+                                Text(
+                                    text = if (reverseOrder) "倒序" else "正序",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Slate700,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            val firstEp = activeEpisodes.firstOrNull()
+                            if (firstEp != null) {
+                                Surface(
+                                    color = StreamForgeLightColors.Emerald50,
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.clickable(enabled = !isVerifyingStream) {
+                                        isVerifyingStream = true
+                                        streamVerifyRes = null
+                                        scope.launch {
+                                            try {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    val streamUrl = NativeStore.resolveEpisodeStreamUrl(
+                                                        epUrl = firstEp.url,
+                                                        referer = item.detailUrl.ifBlank { item.sourceBaseUrl },
+                                                        useProxy = useProxy,
+                                                    ).ifBlank { firstEp.url }
+                                                    NativeStore.verifyMediaStreamReal(
+                                                        streamUrl = streamUrl,
+                                                        referer = item.detailUrl.ifBlank { item.sourceBaseUrl },
+                                                        useProxy = useProxy,
+                                                    )
+                                                }
+                                                streamVerifyRes = res
+                                            } finally {
+                                                isVerifyingStream = false
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(
+                                        text = if (isVerifyingStream) "校验中..." else "真播校验",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = StreamForgeLightColors.Emerald700,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (activeEpisodes.size > 16) {
+                        CompactTextField(
+                            value = epQuery,
+                            onValueChange = { epQuery = it },
+                            placeholder = "快速筛选集数（如 12 或 OVA）...",
+                            leadingIcon = StreamForgeIcons.Search,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        displayEpisodes.take(120).forEach { (origIdx, ep) ->
+                            Surface(
+                                color = StreamForgeLightColors.White,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable {
+                                    onPlayEpisode(item, ep, activeEpisodes, origIdx)
+                                },
+                            ) {
+                                Text(
+                                    text = ep.name,
+                                    fontSize = 10.5.sp,
+                                    color = StreamForgeLightColors.Blue700,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                } else if (!isEnriching) {
+                    Text(
+                        text = "当前未直接提取到选集，可点击下方「原页」用原生浏览器嗅探播放。",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onToggleFavorite(item, activeEpisodes) },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (isFavorite) StreamForgeLightColors.Amber200 else StreamForgeLightColors.Slate300,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    Text(
+                        text = if (isFavorite) "★ 已藏" else "☆ 收藏",
+                        fontSize = 11.sp,
+                        color = if (isFavorite) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Slate700,
+                    )
+                }
+                val firstEp = activeEpisodes.firstOrNull()
+                if (firstEp != null) {
+                    OutlinedButton(
+                        onClick = { onCopyStreamUrl(firstEp.url) },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        Text("复制链", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    Button(
+                        onClick = { onPlayEpisode(item, firstEp, activeEpisodes, 0) },
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        Text("播放", fontSize = 11.sp)
+                    }
+                } else {
+                    val pageUrl = item.detailUrl.ifBlank { item.sourceBaseUrl }
+                    if (pageUrl.isNotBlank()) {
+                        Button(
+                            onClick = { onOpenBrowser(pageUrl) },
+                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("原页嗅探", fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeVerifyQueueDialog(
+    workspaceId: String,
+    workspaceLabel: String,
+    sites: List<NativeSiteItem>,
+    globalProxyEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onQueueCompleted: (NativeSiteVerifyQueueSummary) -> Unit,
+    onPlaySampleStream: (NativeSiteVerifyQueueItem) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val enabledCount = remember(sites) { sites.count { it.enabled && it.baseUrl.isNotBlank() }.coerceAtMost(20) }
+    var autoWriteBack by remember { mutableStateOf(true) }
+    var running by remember { mutableStateOf(false) }
+    var doneCount by remember { mutableStateOf(0) }
+    var totalCount by remember { mutableStateOf(0) }
+    var liveItems by remember { mutableStateOf<List<NativeSiteVerifyQueueItem>>(emptyList()) }
+    var summary by remember { mutableStateOf<NativeSiteVerifyQueueSummary?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!running) onDismiss() },
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "纯原生真流播校验队列",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+                Text(
+                    text = "$workspaceLabel · 实测拉片 + 自动解密 + HLS/分片/容器魔数校验",
+                    fontSize = 10.5.sp,
+                    color = StreamForgeLightColors.Slate500,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "自动写回「实测可播」与 CMS 接口",
+                        fontSize = 11.5.sp,
+                        color = StreamForgeLightColors.Slate700,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = autoWriteBack,
+                        onCheckedChange = { autoWriteBack = it },
+                        enabled = !running,
+                    )
+                }
+
+                if (running || totalCount > 0) {
+                    val fraction = if (totalCount > 0) (doneCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f) else 0f
+                    val sum = summary
+                    Surface(
+                        color = StreamForgeLightColors.Blue50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = if (running) {
+                                    "正在并发真播校验：$doneCount / $totalCount..."
+                                } else if (sum != null) {
+                                    "实测可播 ${sum.playableCount}/${sum.totalSites} · CMS ${sum.cmsCount} · SSR/HTML ${sum.htmlSsrCount} · 耗时 ${sum.latencyMs}ms"
+                                } else {
+                                    "已校验 $doneCount / $totalCount"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Blue700,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(StreamForgeLightColors.Slate200),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction = fraction.coerceIn(0.03f, 1f))
+                                        .fillMaxHeight()
+                                        .background(
+                                            if (running) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Emerald600
+                                        ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (liveItems.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        liveItems.forEach { item ->
+                            val sv = item.streamVerify
+                            Surface(
+                                color = if (item.ok) StreamForgeLightColors.Slate50 else StreamForgeLightColors.Rose50,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (item.ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Rose200,
+                                ),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = item.siteName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = StreamForgeLightColors.Slate900,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = "${item.latencyMs}ms",
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (item.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose700,
+                                        )
+                                    }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (item.statusLabel.isNotBlank()) {
+                                            SmallTag(
+                                                text = item.statusLabel,
+                                                bg = if (item.ok) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Rose50,
+                                                fg = if (item.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose700,
+                                                border = if (item.ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Rose200,
+                                            )
+                                        }
+                                        if (item.engineTag.isNotBlank()) {
+                                            SmallTag(
+                                                text = item.engineTag,
+                                                bg = StreamForgeLightColors.Violet50,
+                                                fg = StreamForgeLightColors.Violet700,
+                                                border = StreamForgeLightColors.Violet300,
+                                            )
+                                        }
+                                        if (sv != null && sv.segmentCount > 0) {
+                                            SmallTag(
+                                                text = "${sv.segmentCount}片",
+                                                bg = StreamForgeLightColors.Blue50,
+                                                fg = StreamForgeLightColors.Blue700,
+                                                border = StreamForgeLightColors.Blue200,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = item.message,
+                                        fontSize = 10.5.sp,
+                                        color = StreamForgeLightColors.Slate600,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (item.ok && item.sampleStreamUrl.isNotBlank()) {
+                                        Button(
+                                            onClick = { onPlaySampleStream(item) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Emerald600),
+                                            shape = RoundedCornerShape(6.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(26.dp),
+                                        ) {
+                                            Text("试播样本", fontSize = 10.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !running && enabledCount > 0,
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    running = true
+                    doneCount = 0
+                    totalCount = enabledCount
+                    liveItems = emptyList()
+                    summary = null
+                    scope.launch {
+                        val res = withContext(Dispatchers.IO) {
+                            NativeStore.runRealPlaybackVerifyQueue(
+                                context = context,
+                                workspaceId = workspaceId,
+                                sites = sites,
+                                globalProxyEnabled = globalProxyEnabled,
+                                autoWriteBack = autoWriteBack,
+                                onProgress = { done, total, latest ->
+                                    scope.launch {
+                                        doneCount = done
+                                        totalCount = total
+                                        liveItems = liveItems + latest
+                                    }
+                                },
+                            )
+                        }
+                        running = false
+                        summary = res
+                        liveItems = res.items
+                        onQueueCompleted(res)
+                    }
+                },
+            ) {
+                Text(if (running) "校验中..." else "开始真播队列 ($enabledCount)", fontSize = 12.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !running,
+                onClick = onDismiss,
+            ) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
