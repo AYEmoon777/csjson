@@ -113,6 +113,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -170,6 +171,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_BASE_TITLE = "baseTitle"
         const val EXTRA_PLAYBACK_SPEED = "playbackSpeed"
         const val EXTRA_ASPECT_MODE = "aspectMode"
+        const val EXTRA_INTRO_SKIP_SEC = "introSkipSec"
 
         const val RESULT_POSITION_MS = "positionMs"
         const val RESULT_DURATION_MS = "durationMs"
@@ -190,6 +192,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
         const val RESULT_PLAYBACK_SPEED = "playbackSpeed"
         const val RESULT_ASPECT_MODE = "aspectMode"
+        const val RESULT_INTRO_SKIP_SEC = "introSkipSec"
     }
 
     private data class PlaylistEpisode(
@@ -216,6 +219,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val syncOffsetMsState = mutableIntStateOf(0)
     private val playbackSpeedState = mutableFloatStateOf(1.0f)
     private val aspectModeState = mutableStateOf("fit")
+    private val introSkipSecState = mutableIntStateOf(85)
     private var audioManager: AudioManager? = null
 
     private var enginePref = LiveSubtitleEngine.PREF_AUTO
@@ -347,6 +351,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         aspectModeState.value = intent.getStringExtra(EXTRA_ASPECT_MODE)?.takeIf {
             it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
         } ?: "fit"
+        introSkipSecState.intValue = intent.getIntExtra(EXTRA_INTRO_SKIP_SEC, 85).coerceIn(15, 300)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
 
@@ -462,6 +467,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     initialAspectMode = aspectModeState.value,
                     onAspectModeChange = { next ->
                         aspectModeState.value = if (next == "fit" || next == "fill" || next == "16:9" || next == "4:3") next else "fit"
+                    },
+                    initialIntroSkipSec = introSkipSecState.intValue,
+                    onIntroSkipSecChange = { next ->
+                        introSkipSecState.intValue = next.coerceIn(15, 300)
                     },
                     onGetBrightnessLevel = { readBrightnessLevel() },
                     onSetBrightnessLevel = { level -> applyBrightnessLevel(level) },
@@ -738,6 +747,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
             putExtra(RESULT_SYNC_OFFSET_MS, syncOffsetMsState.intValue)
             putExtra(RESULT_PLAYBACK_SPEED, playbackSpeedState.floatValue)
             putExtra(RESULT_ASPECT_MODE, aspectModeState.value)
+            putExtra(RESULT_INTRO_SKIP_SEC, introSkipSecState.intValue)
         }
         setResult(Activity.RESULT_OK, result)
         finish()
@@ -886,6 +896,8 @@ private fun NativeComposePlayerScreen(
     onPlaybackSpeedChange: (Float) -> Unit = {},
     initialAspectMode: String = "fit",
     onAspectModeChange: (String) -> Unit = {},
+    initialIntroSkipSec: Int = 85,
+    onIntroSkipSecChange: (Int) -> Unit = {},
     onGetBrightnessLevel: () -> Float = { 0.5f },
     onSetBrightnessLevel: (Float) -> Unit = {},
     onGetVolumeLevel: () -> Float = { 0.5f },
@@ -917,6 +929,9 @@ private fun NativeComposePlayerScreen(
     var durationMs by remember { mutableLongStateOf(max(0L, player.duration)) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     var aspectMode by remember { mutableStateOf(initialAspectMode) }
+    var introSkipSec by remember { mutableIntStateOf(initialIntroSkipSec) }
+    var loopStartMs by remember { mutableLongStateOf(-1L) }
+    var loopEndMs by remember { mutableLongStateOf(-1L) }
     var speed by remember { mutableFloatStateOf(initialPlaybackSpeed) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
@@ -1011,6 +1026,12 @@ private fun NativeComposePlayerScreen(
         }
     }
 
+    // Auto-reset A-B loop when switching episodes
+    LaunchedEffect(episodeIndex) {
+        loopStartMs = -1L
+        loopEndMs = -1L
+    }
+
     // Auto-hide transport HUD after 3.5s while playing
     LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet, showSleepSheet, showInfoSheet) {
         if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet) {
@@ -1058,6 +1079,11 @@ private fun NativeComposePlayerScreen(
                 }
                 if (durationMs != dur) {
                     durationMs = dur
+                }
+                if (playing && loopStartMs >= 0L && loopEndMs > loopStartMs + 500L && pos >= loopEndMs) {
+                    player.seekTo(loopStartMs)
+                    subtitleEngine.onSeek()
+                    positionMs = loopStartMs
                 }
                 subtitleEngine.audioProcessor.updateMediaClockAnchor(pos, playing)
             } catch (_: Throwable) {
@@ -1632,15 +1658,15 @@ private fun NativeComposePlayerScreen(
                         OutlinedButton(
                             onClick = {
                                 val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
-                                val target = min(maxDur, player.currentPosition + 85_000L)
+                                val target = min(maxDur, player.currentPosition + introSkipSec * 1000L)
                                 player.seekTo(target)
                                 subtitleEngine.onSeek()
                                 positionMs = target
-                                seekToast = "跳过片头 +85秒"
+                                seekToast = "跳过片头 +${introSkipSec}秒"
                                 hudInteractionTick++
                             },
                         ) {
-                            Text("跳过片头", color = Color.White)
+                            Text("跳过 ${introSkipSec}s", color = Color.White)
                         }
                         OutlinedButton(
                             onClick = {
@@ -1742,7 +1768,11 @@ private fun NativeComposePlayerScreen(
                                 hudInteractionTick++
                             },
                         ) {
-                            Text("信息", color = Color.White)
+                            val loopActive = loopStartMs >= 0L && loopEndMs > loopStartMs
+                            Text(
+                                text = if (loopActive) "信息 · AB" else "信息",
+                                color = if (loopActive) StreamForgeColors.ReadyGreen else Color.White,
+                            )
                         }
                     }
                 }
@@ -2218,6 +2248,7 @@ private fun NativeComposePlayerScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .navigationBarsPadding()
                         .padding(horizontal = 18.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -2229,7 +2260,7 @@ private fun NativeComposePlayerScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "媒体信息与播放操作",
+                                text = "媒体信息与播放工具",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -2263,6 +2294,207 @@ private fun NativeComposePlayerScreen(
                             fontFamily = FontFamily.Monospace,
                         )
                     }
+                    HorizontalDivider()
+                    // Intro skip duration selector
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "跳过片头时长：${introSkipSec} 秒",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(30, 60, 85, 90, 120).forEach { sec ->
+                                FilterChip(
+                                    selected = introSkipSec == sec,
+                                    onClick = {
+                                        introSkipSec = sec
+                                        onIntroSkipSecChange(sec)
+                                        seekToast = "片头跳过已设为 ${sec} 秒"
+                                    },
+                                    label = { Text("${sec}s") },
+                                )
+                            }
+                        }
+                    }
+                    // A-B Loop repeat control (great for language learning / highlight replay)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val abStatus = when {
+                            loopStartMs >= 0L && loopEndMs > loopStartMs ->
+                                "A-B 复读中：${formatClockMs(loopStartMs)} ⇄ ${formatClockMs(loopEndMs)}"
+                            loopStartMs >= 0L ->
+                                "已标记 A 点 (${formatClockMs(loopStartMs)}) · 播放至目标位置后点「设 B 点」"
+                            else -> "A-B 片段复读：未开启"
+                        }
+                        Text(
+                            text = abStatus,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val nowPos = max(0L, player.currentPosition)
+                                    when {
+                                        loopStartMs < 0L -> {
+                                            loopStartMs = nowPos
+                                            loopEndMs = -1L
+                                            seekToast = "已设 A 点：${formatClockMs(nowPos)}"
+                                        }
+                                        loopEndMs < 0L -> {
+                                            if (nowPos > loopStartMs + 1000L) {
+                                                loopEndMs = nowPos
+                                                player.seekTo(loopStartMs)
+                                                subtitleEngine.onSeek()
+                                                seekToast = "开启 A-B 复读"
+                                            } else {
+                                                seekToast = "B 点需晚于 A 点至少 1 秒"
+                                            }
+                                        }
+                                        else -> {
+                                            loopStartMs = -1L
+                                            loopEndMs = -1L
+                                            seekToast = "已关闭 A-B 复读"
+                                        }
+                                    }
+                                    showInfoSheet = false
+                                },
+                            ) {
+                                Text(
+                                    when {
+                                        loopStartMs < 0L -> "设 A 点"
+                                        loopEndMs < 0L -> "设 B 点"
+                                        else -> "取消 A-B"
+                                    }
+                                )
+                            }
+                            if (loopStartMs >= 0L) {
+                                OutlinedButton(
+                                    onClick = {
+                                        loopStartMs = -1L
+                                        loopEndMs = -1L
+                                        seekToast = "已清除 A-B 标记"
+                                        showInfoSheet = false
+                                    },
+                                ) {
+                                    Text("清除")
+                                }
+                            }
+                        }
+                    }
+                    // Lazy-sampled Media3 embedded Audio & Text tracks
+                    val currentTracks = player.currentTracks
+                    val audioTrackGroups = currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO && it.length > 0 }
+                    val textTrackGroups = currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT && it.length > 0 }
+                    if (audioTrackGroups.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "内嵌音轨切换",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                var trackNum = 0
+                                audioTrackGroups.forEach { grp ->
+                                    for (i in 0 until grp.length) {
+                                        trackNum++
+                                        val fmt = grp.getTrackFormat(i)
+                                        val label = buildString {
+                                            append(fmt.label?.takeIf { it.isNotBlank() } ?: fmt.language?.takeIf { it.isNotBlank() } ?: "音轨 $trackNum")
+                                            if (fmt.channelCount > 0) append(" ${fmt.channelCount}ch")
+                                        }
+                                        val selected = grp.isTrackSelected(i)
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = {
+                                                try {
+                                                    val params = player.trackSelectionParameters.buildUpon()
+                                                        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                                                        .setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, i))
+                                                        .build()
+                                                    player.trackSelectionParameters = params
+                                                    seekToast = "已切换音轨：$label"
+                                                } catch (_: Throwable) {
+                                                }
+                                                showInfoSheet = false
+                                            },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (textTrackGroups.isNotEmpty()) {
+                        val textDisabled = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "内嵌字幕轨",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = textDisabled,
+                                    onClick = {
+                                        try {
+                                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                                .build()
+                                            seekToast = "已关闭内嵌字幕轨"
+                                        } catch (_: Throwable) {
+                                        }
+                                        showInfoSheet = false
+                                    },
+                                    label = { Text("关闭") },
+                                )
+                                var subNum = 0
+                                textTrackGroups.forEach { grp ->
+                                    for (i in 0 until grp.length) {
+                                        subNum++
+                                        val fmt = grp.getTrackFormat(i)
+                                        val label = fmt.label?.takeIf { it.isNotBlank() }
+                                            ?: fmt.language?.takeIf { it.isNotBlank() }
+                                            ?: "内嵌字幕 $subNum"
+                                        val selected = !textDisabled && grp.isTrackSelected(i)
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = {
+                                                try {
+                                                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                                        .setOverrideForType(TrackSelectionOverride(grp.mediaTrackGroup, i))
+                                                        .build()
+                                                    seekToast = "已切换内嵌字幕：$label"
+                                                } catch (_: Throwable) {
+                                                }
+                                                showInfoSheet = false
+                                            },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

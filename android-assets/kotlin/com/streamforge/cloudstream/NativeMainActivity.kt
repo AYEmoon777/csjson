@@ -236,6 +236,15 @@ private fun NativeMainShell(
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
     var playerPrefs by remember { mutableStateOf(NativePlayerPrefs()) }
     var playlistSummaryMap by remember { mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap()) }
+    var favorites by remember { mutableStateOf<List<NativeFavoriteItem>>(emptyList()) }
+    val favoriteKeySet = remember(favorites) {
+        val set = HashSet<String>(favorites.size * 2)
+        for (f in favorites) {
+            set.add(f.key)
+            set.add(NativeStore.resolveFavoriteKey(f.title, f.siteName))
+        }
+        set
+    }
 
     fun applyPlayerPrefs(intent: Intent, prefs: NativePlayerPrefs) {
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, prefs.subtitleEnabled)
@@ -250,6 +259,7 @@ private fun NativeMainShell(
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS, prefs.syncOffsetMs)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_PLAYBACK_SPEED, prefs.playbackSpeed)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_ASPECT_MODE, prefs.aspectMode)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_INTRO_SKIP_SEC, prefs.introSkipSec)
     }
 
     LaunchedEffect(Unit) {
@@ -257,16 +267,19 @@ private fun NativeMainShell(
         var pPrefs = NativePlayerPrefs()
         var loaded = snapshot
         var pMap: Map<String, Pair<Int, Int>> = emptyMap()
+        var favs: List<NativeFavoriteItem> = emptyList()
         withContext(Dispatchers.IO) {
             pref = NativeStore.isPreferNativeStart(context)
             pPrefs = NativeStore.getPlayerPrefs(context)
             loaded = NativeStore.loadSnapshot(context, forceReload = true)
             pMap = NativeStore.getSavedPlaylistSummaryMap(context)
+            favs = NativeStore.getFavorites(context)
         }
         preferNativeStart = pref
         playerPrefs = pPrefs
         snapshot = loaded
         playlistSummaryMap = pMap
+        favorites = favs
     }
 
     val playerLauncher = rememberLauncherForActivityResult(
@@ -309,6 +322,10 @@ private fun NativeMainShell(
                 aspectMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_ASPECT_MODE)?.takeIf {
                     it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
                 } ?: playerPrefs.aspectMode,
+                introSkipSec = data.getIntExtra(
+                    NativeComposePlayerActivity.RESULT_INTRO_SKIP_SEC,
+                    playerPrefs.introSkipSec,
+                ).coerceIn(15, 300),
             )
             if (nextPrefs != playerPrefs) {
                 playerPrefs = nextPrefs
@@ -691,6 +708,8 @@ private fun NativeMainShell(
                 NativeTab.MEMORY -> NativeMemoryAndHistoryScreen(
                     snapshot = snapshot,
                     playlistSummaryMap = playlistSummaryMap,
+                    favorites = favorites,
+                    favoriteKeySet = favoriteKeySet,
                     onResumeHistory = { item ->
                         if (item.streamUrl.isNotBlank()) {
                             scope.launch {
@@ -779,6 +798,58 @@ private fun NativeMainShell(
                                 }
                                 playerLauncher.launch(intent)
                             }
+                        }
+                    },
+                    onToggleHistoryFavorite = { item ->
+                        scope.launch {
+                            val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
+                                val savedPl = NativeStore.getHistoryPlaylist(context, item.key)
+                                NativeStore.toggleFavoriteFromHistory(context, item, savedPl)
+                            }
+                            favorites = updatedFavs
+                            Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onPlayFavorite = { fav ->
+                        if (fav.streamUrl.isNotBlank()) {
+                            launchPlayerWithHistory(
+                                fav.title,
+                                fav.siteName,
+                                fav.baseUrl,
+                                fav.streamUrl,
+                                fav.posterUrl,
+                                fav.episodeLabel,
+                                fav.isHls,
+                                fav.useProxy || snapshot.proxyConfig.enabled,
+                                fav.playlistJson,
+                                if (fav.playlistJson.isNotBlank()) 0 else -1,
+                            )
+                        } else if (fav.baseUrl.isNotBlank()) {
+                            onOpenInAppBrowser(fav.baseUrl)
+                        } else {
+                            Toast.makeText(context, "该收藏暂无直连播放地址", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onOpenFavoriteSite = { fav ->
+                        if (fav.baseUrl.isNotBlank()) {
+                            onOpenInAppBrowser(fav.baseUrl)
+                        }
+                    },
+                    onRemoveFavorite = { favKey ->
+                        scope.launch {
+                            val updatedFavs = withContext(Dispatchers.IO) {
+                                NativeStore.removeFavorite(context, favKey)
+                            }
+                            favorites = updatedFavs
+                        }
+                    },
+                    onClearFavorites = {
+                        scope.launch {
+                            val updatedFavs = withContext(Dispatchers.IO) {
+                                NativeStore.clearFavorites(context)
+                            }
+                            favorites = updatedFavs
+                            Toast.makeText(context, "已清空收藏片单", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onManageHistory = { item ->
@@ -886,6 +957,17 @@ private fun NativeMainShell(
                             }
                         }
                     },
+                    onDedupeWorkspace = { ws ->
+                        scope.launch {
+                            val (removed, updated) = withContext(Dispatchers.IO) {
+                                NativeStore.deduplicateWorkspaceSites(context, ws.id)
+                            }
+                            snapshot = updated
+                            val msg = if (removed > 0) "已从「${ws.label}」清理 $removed 个重复站点" else "「${ws.label}」没有重复域名站点"
+                            statusBanner = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onShareSources = { ws ->
                         scope.launch {
                             val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
@@ -929,6 +1011,7 @@ private fun NativeMainShell(
 
                 NativeTab.GITHUB -> NativeGitHubAndSystemScreen(
                     snapshot = snapshot,
+                    favoritesCount = favorites.size,
                     crashLogsTick = crashLogsTick,
                     posterCacheTick = posterCacheTick,
                     isCheckingRelease = isCheckingRelease,
@@ -1148,8 +1231,10 @@ private fun NativeMainShell(
     val sitePair = editingSitePair
     if (sitePair != null) {
         val (wsId, site) = sitePair
+        val otherWorkspaces = snapshot.workspaces.filter { it.id != wsId }
         NativeSiteManageDialog(
             site = site,
+            otherWorkspaces = otherWorkspaces,
             onDismiss = { editingSitePair = null },
             onOpenBrowser = {
                 editingSitePair = null
@@ -1189,6 +1274,35 @@ private fun NativeMainShell(
                         NativeStore.toggleSiteProxy(context, wsId, site.id)
                     }
                     snapshot = updated
+                }
+            },
+            onDuplicate = {
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.duplicateSite(context, wsId, site.id)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingSitePair = null
+                        Toast.makeText(context, "已复制站点「${site.name}」", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "复制失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onMoveToWorkspace = { targetWs ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.moveSiteToWorkspace(context, wsId, site.id, targetWs.id)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingSitePair = null
+                        statusBanner = "已移动「${site.name}」至「${targetWs.label}」"
+                        Toast.makeText(context, "已移至「${targetWs.label}」", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "移动失败", Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
             onDelete = {
@@ -1442,6 +1556,16 @@ private fun NativeMainShell(
             site = searchTargetSite,
             sites = activeWsForSearch?.sites ?: emptyList(),
             globalProxyEnabled = snapshot.proxyConfig.enabled,
+            favoriteKeySet = favoriteKeySet,
+            onToggleFavorite = { vodItem, lineEpisodes, useProxy ->
+                scope.launch {
+                    val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
+                        NativeStore.toggleFavoriteFromVod(context, vodItem, lineEpisodes, useProxy)
+                    }
+                    favorites = updatedFavs
+                    Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                }
+            },
             onDismiss = {
                 vodSearchSite = null
                 showAggregateSearchDialog = false
@@ -2492,8 +2616,15 @@ private fun NativeExtractorScreen(
 private fun NativeMemoryAndHistoryScreen(
     snapshot: NativeAppSnapshot,
     playlistSummaryMap: Map<String, Pair<Int, Int>>,
+    favorites: List<NativeFavoriteItem>,
+    favoriteKeySet: Set<String>,
     onResumeHistory: (NativeWatchHistoryItem) -> Unit,
     onPlayNextHistoryEpisode: (NativeWatchHistoryItem) -> Unit,
+    onToggleHistoryFavorite: (NativeWatchHistoryItem) -> Unit,
+    onPlayFavorite: (NativeFavoriteItem) -> Unit,
+    onOpenFavoriteSite: (NativeFavoriteItem) -> Unit,
+    onRemoveFavorite: (String) -> Unit,
+    onClearFavorites: () -> Unit,
     onManageHistory: (NativeWatchHistoryItem) -> Unit,
     onDeleteHistory: (String) -> Unit,
     onRequestClearHistory: () -> Unit,
@@ -2525,13 +2656,21 @@ private fun NativeMemoryAndHistoryScreen(
         }
         count
     }
-    var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
+    var mode by remember { mutableStateOf(0) } // 0=history, 1=favorites, 2=memory
     var historyQuery by remember { mutableStateOf("") }
     var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed, 3=hls, 4=playlist
     var historySortMode by remember { mutableStateOf(0) } // 0=recent, 1=progress, 2=title
     var selectedTag by remember { mutableStateOf<String?>(null) }
+    var favQuery by remember { mutableStateOf("") }
     var memoryQuery by remember { mutableStateOf("") }
     var memoryFilter by remember { mutableStateOf(0) } // 0=all, 1=playable, 2=proxy
+
+    val filteredFavorites by remember(favorites, favQuery) {
+        derivedStateOf {
+            val q = favQuery.trim().lowercase(Locale.US)
+            if (q.isEmpty()) favorites else favorites.filter { it.searchBlob.contains(q) }
+        }
+    }
 
     val availableTags by remember(snapshot.watchHistory) {
         derivedStateOf {
@@ -2636,18 +2775,24 @@ private fun NativeMemoryAndHistoryScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             SegmentButton(
-                label = "观看历史 (${snapshot.watchHistory.size})",
+                label = "历史 (${snapshot.watchHistory.size})",
                 selected = mode == 0,
                 onClick = { mode = 0 },
                 modifier = Modifier.weight(1f),
             )
             SegmentButton(
-                label = "站点记忆 (${snapshot.memoryRecords.size})",
+                label = "收藏 (${favorites.size})",
                 selected = mode == 1,
                 onClick = { mode = 1 },
+                modifier = Modifier.weight(1f),
+            )
+            SegmentButton(
+                label = "记忆 (${snapshot.memoryRecords.size})",
+                selected = mode == 2,
+                onClick = { mode = 2 },
                 modifier = Modifier.weight(1f),
             )
         }
@@ -2793,15 +2938,201 @@ private fun NativeMemoryAndHistoryScreen(
                         key = { idx, item -> "${item.key}#$idx" },
                         contentType = { _, _ -> "history-card" },
                     ) { _, item ->
+                        val isFav = favoriteKeySet.contains(NativeStore.resolveFavoriteKey(item.title, item.siteName))
                         WatchHistoryRowCard(
                             item = item,
                             tagColorMap = snapshot.tagColorMap,
                             playlistInfo = playlistSummaryMap[item.key],
+                            isFavorite = isFav,
                             onResume = { onResumeHistory(item) },
                             onPlayNextEpisode = { onPlayNextHistoryEpisode(item) },
+                            onToggleFavorite = { onToggleHistoryFavorite(item) },
                             onManage = { onManageHistory(item) },
                             onDelete = { onDeleteHistory(item.key) },
                         )
+                    }
+                }
+            }
+        } else if (mode == 1) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CompactTextField(
+                        value = favQuery,
+                        onValueChange = { favQuery = it },
+                        placeholder = "搜索已收藏片名、站点或分类...",
+                        leadingIcon = StreamForgeIcons.Search,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (favorites.isNotEmpty()) {
+                        Surface(
+                            color = StreamForgeLightColors.Rose50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { onClearFavorites() },
+                        ) {
+                            Text(
+                                text = "清空",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Rose700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            LazyColumn(
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                if (favorites.isEmpty()) {
+                    item(key = "fav-empty", contentType = "empty") {
+                        EmptyCard("暂无收藏影片", "在「原生片库/搜片」或「观看历史」中点击 ☆ 即可一键收藏并保留全集连播列表。")
+                    }
+                } else if (filteredFavorites.isEmpty()) {
+                    item(key = "fav-no-match", contentType = "empty") {
+                        EmptyCard("没有匹配的收藏", "请调整搜索关键词。")
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredFavorites,
+                        key = { idx, fav -> "${fav.key}#$idx" },
+                        contentType = { _, _ -> "fav-card" },
+                    ) { _, fav ->
+                        val favPoster = rememberRemotePoster(
+                            url = fav.posterUrl,
+                            referer = fav.baseUrl,
+                            useProxy = fav.useProxy,
+                            maxDimPx = 220,
+                        )
+                        Surface(
+                            color = StreamForgeLightColors.White,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onPlayFavorite(fav) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 56.dp, height = 74.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(StreamForgeLightColors.Slate100)
+                                        .border(0.5.dp, StreamForgeLightColors.Slate200, RoundedCornerShape(8.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (favPoster != null) {
+                                        Image(
+                                            bitmap = favPoster,
+                                            contentDescription = fav.title,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = StreamForgeIcons.Play,
+                                            contentDescription = null,
+                                            tint = StreamForgeLightColors.Slate400,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = fav.title,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = StreamForgeLightColors.Slate900,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(
+                                            imageVector = StreamForgeIcons.Trash,
+                                            contentDescription = "取消收藏",
+                                            tint = StreamForgeLightColors.Slate400,
+                                            modifier = Modifier
+                                                .size(15.dp)
+                                                .clickable { onRemoveFavorite(fav.key) },
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (fav.siteName.isNotBlank()) {
+                                            SmallTag(fav.siteName, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                                        }
+                                        if (fav.episodeCount > 1) {
+                                            SmallTag("共 ${fav.episodeCount} 集", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                                        }
+                                        if (fav.typeName.isNotBlank()) {
+                                            SmallTag(fav.typeName, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                                        }
+                                        if (fav.remarks.isNotBlank()) {
+                                            SmallTag(fav.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "收藏于 ${NativeStore.formatRelativeTime(fav.addedAtMs).ifBlank { "近期" }}",
+                                            fontSize = 10.5.sp,
+                                            color = StreamForgeLightColors.Slate500,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            if (fav.baseUrl.isNotBlank()) {
+                                                Text(
+                                                    text = "源站",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = StreamForgeLightColors.Slate600,
+                                                    modifier = Modifier.clickable { onOpenFavoriteSite(fav) },
+                                                )
+                                            }
+                                            Text(
+                                                text = if (fav.streamUrl.isNotBlank()) "立即播放 ›" else "打开 ›",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = StreamForgeLightColors.Blue600,
+                                                modifier = Modifier.clickable { onPlayFavorite(fav) },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2980,8 +3311,10 @@ private fun WatchHistoryRowCard(
     item: NativeWatchHistoryItem,
     tagColorMap: Map<String, Int>,
     playlistInfo: Pair<Int, Int>? = null,
+    isFavorite: Boolean = false,
     onResume: () -> Unit,
     onPlayNextEpisode: () -> Unit = {},
+    onToggleFavorite: () -> Unit = {},
     onManage: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -3096,6 +3429,12 @@ private fun WatchHistoryRowCard(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(9.dp),
                         ) {
+                            Text(
+                                text = if (isFavorite) "★" else "☆",
+                                fontSize = 14.5.sp,
+                                color = if (isFavorite) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Slate400,
+                                modifier = Modifier.clickable { onToggleFavorite() },
+                            )
                             Icon(
                                 imageVector = StreamForgeIcons.Wrench,
                                 contentDescription = "管理标签与进度",
@@ -3264,6 +3603,7 @@ private fun NativeRepoStudioScreen(
     onPreviewPlugins: (NativeWorkspaceItem) -> Unit,
     onCopySources: (NativeWorkspaceItem) -> Unit,
     onCopyRepoUrl: (NativeWorkspaceItem) -> Unit,
+    onDedupeWorkspace: (NativeWorkspaceItem) -> Unit,
     onShareSources: (NativeWorkspaceItem) -> Unit,
     onSaveSourcesFile: (NativeWorkspaceItem) -> Unit,
     onEditWorkspace: (NativeWorkspaceItem) -> Unit,
@@ -3390,6 +3730,16 @@ private fun NativeRepoStudioScreen(
                             ) {
                                 Text("订阅链", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                             }
+                            if (ws.sites.size > 1) {
+                                OutlinedButton(
+                                    onClick = { onDedupeWorkspace(ws) },
+                                    modifier = Modifier.height(34.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                ) {
+                                    Text("去重", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
+                                }
+                            }
                             OutlinedButton(
                                 onClick = { onEditWorkspace(ws) },
                                 modifier = Modifier.height(34.dp),
@@ -3469,6 +3819,7 @@ private fun NativeRepoStudioScreen(
 @Composable
 private fun NativeGitHubAndSystemScreen(
     snapshot: NativeAppSnapshot,
+    favoritesCount: Int,
     crashLogsTick: Int,
     posterCacheTick: Int,
     isCheckingRelease: Boolean,
@@ -3535,11 +3886,12 @@ private fun NativeGitHubAndSystemScreen(
         snapshot.workspaces.size,
         snapshot.watchHistory.size,
         snapshot.memoryRecords.size,
+        favoritesCount,
     ) {
         if (snapshot.lastSyncedAtMs > 0L) {
-            "最近同步：${NativeStore.formatRelativeTime(snapshot.lastSyncedAtMs)} · ${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / ${snapshot.memoryRecords.size} 记忆"
+            "最近同步：${NativeStore.formatRelativeTime(snapshot.lastSyncedAtMs)} · ${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / $favoritesCount 收藏 / ${snapshot.memoryRecords.size} 记忆"
         } else {
-            "尚未从 Web 版自动同步（打开原生外壳时会自动同步）"
+            "${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / $favoritesCount 收藏 / ${snapshot.memoryRecords.size} 记忆"
         }
     }
 
@@ -3561,13 +3913,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 27）",
+                    text = "纯原生无 WebView 架构（Phase 28）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "CMS 站点支持分类浏览与翻页，站点记忆支持一键批量入库可播源，播放器新增媒体技术信息面板（支持外部播放器/悬浮小窗直转），并内置实时运行日志台。",
+                    text = "新增「我的收藏」片单（支持搜片/历史一键收藏与全集连播）、站点复制/跨库移动/一键去重，以及播放器自定义跳过片头时长、A-B 片段复读与内嵌音轨/字幕轨切换。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -4010,12 +4362,15 @@ private fun NativeAddSiteDialog(
 @Composable
 private fun NativeSiteManageDialog(
     site: NativeSiteItem,
+    otherWorkspaces: List<NativeWorkspaceItem> = emptyList(),
     onDismiss: () -> Unit,
     onOpenBrowser: () -> Unit,
     onSearchVod: () -> Unit,
     onSaveDetails: (name: String, baseUrl: String) -> Unit,
     onToggleEnabled: () -> Unit,
     onToggleProxy: () -> Unit,
+    onDuplicate: () -> Unit = {},
+    onMoveToWorkspace: (NativeWorkspaceItem) -> Unit = {},
     onDelete: () -> Unit,
 ) {
     var editName by remember(site.id) { mutableStateOf(site.name) }
@@ -4035,7 +4390,10 @@ private fun NativeSiteManageDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = editName,
                     onValueChange = { editName = it },
@@ -4097,11 +4455,43 @@ private fun NativeSiteManageDialog(
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(5.dp))
-                    Text("原生搜片（免 WebView 直连 CMS 接口）", fontSize = 12.sp, color = StreamForgeLightColors.Blue700)
+                    Text("原生片库（免 WebView 直连 CMS 接口）", fontSize = 12.sp, color = StreamForgeLightColors.Blue700)
+                }
+                if (otherWorkspaces.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "移动到其他仓库：",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate600,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            otherWorkspaces.forEach { targetWs ->
+                                Surface(
+                                    color = StreamForgeLightColors.Slate100,
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier.clickable { onMoveToWorkspace(targetWs) },
+                                ) {
+                                    Text(
+                                        text = "→ ${targetWs.label}",
+                                        fontSize = 11.sp,
+                                        color = StreamForgeLightColors.Slate700,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Button(
                         onClick = onOpenBrowser,
@@ -4110,6 +4500,13 @@ private fun NativeSiteManageDialog(
                         shape = RoundedCornerShape(8.dp),
                     ) {
                         Text("打开浏览", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onDuplicate,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text("复制", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
                     }
                     OutlinedButton(
                         onClick = onDelete,
@@ -5301,6 +5698,8 @@ private fun NativeVodSearchDialog(
     site: NativeSiteItem?,
     sites: List<NativeSiteItem>,
     globalProxyEnabled: Boolean,
+    favoriteKeySet: Set<String> = emptySet(),
+    onToggleFavorite: (NativeVodSearchItem, List<NativeVodEpisode>, Boolean) -> Unit = { _, _, _ -> },
     onDismiss: () -> Unit,
     onOpenBrowser: (String) -> Unit,
     onDiscoveredEndpoints: (Map<String, String>) -> Unit,
@@ -5672,14 +6071,51 @@ private fun NativeVodSearchDialog(
                                             modifier = Modifier.weight(1f),
                                             verticalArrangement = Arrangement.spacedBy(3.dp),
                                         ) {
-                                            Text(
-                                                text = item.title,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = StreamForgeLightColors.Slate900,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.Top,
+                                            ) {
+                                                Text(
+                                                    text = item.title,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = StreamForgeLightColors.Slate900,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                val isItemFav = favoriteKeySet.contains(
+                                                    NativeStore.resolveFavoriteKey(item.title, item.sourceSiteName, item.id)
+                                                ) || favoriteKeySet.contains(
+                                                    NativeStore.resolveFavoriteKey(item.title, item.sourceSiteName)
+                                                )
+                                                val preferredLine = item.playLines.firstOrNull { it.hasDirectStream } ?: item.playLines.firstOrNull()
+                                                Surface(
+                                                    color = if (isItemFav) StreamForgeLightColors.Amber50 else StreamForgeLightColors.White,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isItemFav) StreamForgeLightColors.Amber200 else StreamForgeLightColors.Slate200,
+                                                    ),
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    modifier = Modifier.clickable {
+                                                        onToggleFavorite(
+                                                            item,
+                                                            preferredLine?.episodes ?: emptyList(),
+                                                            itemProxy,
+                                                        )
+                                                    },
+                                                ) {
+                                                    Text(
+                                                        text = if (isItemFav) "★ 已藏" else "☆ 收藏",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = if (isItemFav) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Slate600,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    )
+                                                }
+                                            }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()

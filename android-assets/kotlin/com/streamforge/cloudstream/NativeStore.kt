@@ -220,6 +220,27 @@ data class NativePlayerPrefs(
     val syncOffsetMs: Int = 0,
     val playbackSpeed: Float = 1.0f,
     val aspectMode: String = "fit",
+    val introSkipSec: Int = 85,
+)
+
+data class NativeFavoriteItem(
+    val key: String,
+    val title: String,
+    val posterUrl: String,
+    val siteName: String,
+    val baseUrl: String,
+    val vodId: String,
+    val remarks: String,
+    val typeName: String,
+    val year: String,
+    val streamUrl: String,
+    val episodeLabel: String,
+    val isHls: Boolean,
+    val useProxy: Boolean,
+    val playlistJson: String,
+    val episodeCount: Int,
+    val addedAtMs: Long,
+    val searchBlob: String,
 )
 
 data class NativeSavedPlaylist(
@@ -299,6 +320,7 @@ object NativeStore {
     private const val FILE_TAG_COLORS = "cloudstream_forge_watch_history_tag_colors_v1.json"
     private const val FILE_MEMORY = "cloudstream_forge_site_memory_v1.json"
     private const val FILE_PLAYLISTS = "native_history_playlists_v1.json"
+    private const val FILE_FAVORITES = "native_favorites_v1.json"
     private const val PREFS_META = "streamforge_native_meta_v1"
     private const val KEY_ACTIVE_WS = "active_workspace_id"
     private const val KEY_UPDATE_REPO = "update_repo"
@@ -316,6 +338,7 @@ object NativeStore {
     private const val MAX_TAGS_PER_ITEM = 8
     private const val MAX_HISTORY_ITEMS = 300
     private const val MAX_SAVED_PLAYLISTS = 24
+    private const val MAX_FAVORITES = 120
     private const val MAX_PLAYLIST_JSON_CHARS = 256 * 1024
     private const val MAX_SITES_PER_WORKSPACE = 200
     private const val MAX_BATCH_PROBE_SITES = 20
@@ -350,6 +373,9 @@ object NativeStore {
 
     @Volatile
     private var cachedPlaylists: LinkedHashMap<String, NativeSavedPlaylist>? = null
+
+    @Volatile
+    private var cachedFavorites: List<NativeFavoriteItem>? = null
 
     /** Appends a bounded in-memory operational log entry (zero disk IO; never pass secrets/tokens). */
     fun appendLog(level: String, tag: String, message: String) {
@@ -1187,6 +1213,124 @@ object NativeStore {
             val patched = patchWorkspacesSnapshot(context, nextWorkspaces, chosenId)
             appendLog("INFO", "MEMORY", "批量入库 ${addedItems.size} 个可播站点到仓库 $chosenId")
             return Result.success(addedItems.size to patched)
+        }
+    }
+
+    /** Clones a site within the same workspace with a fresh id and "(副本)" suffix. */
+    fun duplicateSite(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+    ): Result<NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val ws = snap.workspaces.firstOrNull { it.id == workspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到源仓库"))
+            if (ws.sites.size >= MAX_SITES_PER_WORKSPACE) {
+                return Result.failure(IllegalStateException("当前仓库已达站点上限 ($MAX_SITES_PER_WORKSPACE)"))
+            }
+            val srcSite = ws.sites.firstOrNull { it.id == siteId }
+                ?: return Result.failure(IllegalArgumentException("未找到要复制的站点"))
+            val nowMs = System.currentTimeMillis()
+            val copyJson = copyJsonObject(srcSite.rawJson).apply {
+                put("id", "dup-$nowMs-${(srcSite.host.hashCode() and 0xFFFF)}")
+                put("name", "${srcSite.name} (副本)")
+                put("createdAt", formatIsoUtc(nowMs))
+            }
+            val clonedItem = parseSingleSiteItem(copyJson, 0, ws.sites.size)
+            val nextWorkspaces = snap.workspaces.map { item ->
+                if (item.id != workspaceId) item
+                else {
+                    val idx = item.sites.indexOfFirst { it.id == siteId }
+                    val nextList = ArrayList<NativeSiteItem>(item.sites.size + 1)
+                    if (idx >= 0) {
+                        nextList.addAll(item.sites.subList(0, idx + 1))
+                        nextList.add(clonedItem)
+                        nextList.addAll(item.sites.subList(idx + 1, item.sites.size))
+                    } else {
+                        nextList.add(clonedItem)
+                        nextList.addAll(item.sites)
+                    }
+                    item.copy(sites = nextList)
+                }
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "SITE", "复制站点：${srcSite.name}")
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
+        }
+    }
+
+    /** Moves a site atomically from one workspace to another with O(1) host dedupe in target. */
+    fun moveSiteToWorkspace(
+        context: Context,
+        fromWorkspaceId: String,
+        siteId: String,
+        toWorkspaceId: String,
+    ): Result<NativeAppSnapshot> {
+        if (fromWorkspaceId == toWorkspaceId) {
+            return Result.failure(IllegalArgumentException("目标仓库与当前仓库相同"))
+        }
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val srcWs = snap.workspaces.firstOrNull { it.id == fromWorkspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到源仓库"))
+            val dstWs = snap.workspaces.firstOrNull { it.id == toWorkspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到目标仓库"))
+            val moving = srcWs.sites.firstOrNull { it.id == siteId }
+                ?: return Result.failure(IllegalArgumentException("未找到要移动的站点"))
+            if (dstWs.sites.size >= MAX_SITES_PER_WORKSPACE) {
+                return Result.failure(IllegalStateException("目标仓库已达站点上限 ($MAX_SITES_PER_WORKSPACE)"))
+            }
+            val movingHost = moving.host.lowercase(Locale.US)
+            if (movingHost.isNotEmpty() && dstWs.sites.any { it.host.equals(movingHost, ignoreCase = true) }) {
+                return Result.failure(IllegalStateException("目标仓库「${dstWs.label}」已包含相同域名站点"))
+            }
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                when (ws.id) {
+                    fromWorkspaceId -> ws.copy(sites = ws.sites.filterNot { it.id == siteId })
+                    toWorkspaceId -> ws.copy(sites = listOf(moving) + ws.sites)
+                    else -> ws
+                }
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "SITE", "移动站点「${moving.name}」至仓库「${dstWs.label}」")
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
+        }
+    }
+
+    /** Deduplicates sites in a workspace by normalized host, preferring verified & enabled entries. */
+    fun deduplicateWorkspaceSites(
+        context: Context,
+        workspaceId: String,
+    ): Pair<Int, NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val ws = snap.workspaces.firstOrNull { it.id == workspaceId } ?: return 0 to snap
+            if (ws.sites.size <= 1) return 0 to snap
+            val ranked = ws.sites.withIndex().sortedWith(
+                compareByDescending<IndexedValue<NativeSiteItem>> { it.value.playableVerified }
+                    .thenByDescending { it.value.cmsApiUrl.isNotBlank() }
+                    .thenByDescending { it.value.enabled }
+                    .thenBy { it.index }
+            )
+            val keepIds = HashSet<String>(ws.sites.size)
+            val seenKeys = HashSet<String>(ws.sites.size)
+            for (iv in ranked) {
+                val s = iv.value
+                val key = s.host.lowercase(Locale.US).ifBlank { s.baseUrl.trimEnd('/').lowercase(Locale.US) }
+                if (key.isEmpty() || seenKeys.add(key)) {
+                    keepIds.add(s.id)
+                }
+            }
+            val removed = ws.sites.size - keepIds.size
+            if (removed <= 0) return 0 to snap
+            val nextWorkspaces = snap.workspaces.map { item ->
+                if (item.id != workspaceId) item
+                else item.copy(sites = item.sites.filter { keepIds.contains(it.id) })
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "REPO", "仓库「${ws.label}」去重完成，清理 $removed 个重复站点")
+            return removed to patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId)
         }
     }
 
@@ -3304,6 +3448,7 @@ object NativeStore {
             val safeAspect = obj.optString("aspectMode", "fit").let {
                 if (it == "fit" || it == "fill" || it == "16:9" || it == "4:3") it else "fit"
             }
+            val safeIntroSkip = obj.optInt("introSkipSec", 85).coerceIn(15, 300)
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -3315,6 +3460,7 @@ object NativeStore {
                 syncOffsetMs = obj.optInt("syncOffsetMs", 0).coerceIn(-2000, 2000),
                 playbackSpeed = safeSpeed,
                 aspectMode = safeAspect,
+                introSkipSec = safeIntroSkip,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -3343,6 +3489,7 @@ object NativeStore {
         } else {
             "fit"
         }
+        val safeIntroSkip = playerPrefs.introSkipSec.coerceIn(15, 300)
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -3354,6 +3501,7 @@ object NativeStore {
             syncOffsetMs = safeOffset,
             playbackSpeed = safeSpeed,
             aspectMode = safeAspect,
+            introSkipSec = safeIntroSkip,
         )
         try {
             val obj = JSONObject()
@@ -3367,6 +3515,7 @@ object NativeStore {
                 .put("syncOffsetMs", clean.syncOffsetMs)
                 .put("playbackSpeed", clean.playbackSpeed.toDouble())
                 .put("aspectMode", clean.aspectMode)
+                .put("introSkipSec", clean.introSkipSec)
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()
@@ -3375,6 +3524,213 @@ object NativeStore {
         } catch (_: Exception) {
         }
         return clean
+    }
+
+    /** Stable normalized favorite key shared between VOD catalog and watch history entries. */
+    fun resolveFavoriteKey(title: String, siteName: String, vodId: String = ""): String {
+        val cleanTitle = title.trim().substringBefore(" · ").trim().lowercase(Locale.US)
+        val cleanSite = siteName.trim().lowercase(Locale.US)
+        val cleanId = vodId.trim()
+        return if (cleanId.isNotEmpty() && cleanSite.isNotEmpty()) {
+            "vod:$cleanSite:$cleanId"
+        } else {
+            "title:$cleanSite:$cleanTitle"
+        }
+    }
+
+    private fun parseFavoriteItem(obj: JSONObject): NativeFavoriteItem? {
+        val key = obj.optString("key", "").trim()
+        val title = obj.optString("title", "").trim()
+        if (key.isEmpty() || title.isEmpty()) return null
+        val siteName = obj.optString("siteName", "").trim()
+        val typeName = obj.optString("typeName", "").trim()
+        val remarks = obj.optString("remarks", "").trim()
+        val year = obj.optString("year", "").trim()
+        return NativeFavoriteItem(
+            key = key,
+            title = title,
+            posterUrl = obj.optString("posterUrl", "").trim(),
+            siteName = siteName,
+            baseUrl = obj.optString("baseUrl", "").trim(),
+            vodId = obj.optString("vodId", "").trim(),
+            remarks = remarks,
+            typeName = typeName,
+            year = year,
+            streamUrl = obj.optString("streamUrl", "").trim(),
+            episodeLabel = obj.optString("episodeLabel", "").trim(),
+            isHls = obj.optBoolean("isHls", false),
+            useProxy = obj.optBoolean("useProxy", false),
+            playlistJson = obj.optString("playlistJson", ""),
+            episodeCount = obj.optInt("episodeCount", 0).coerceAtLeast(0),
+            addedAtMs = obj.optLong("addedAtMs", 0L).coerceAtLeast(0L),
+            searchBlob = "$title $siteName $typeName $remarks $year".lowercase(Locale.US),
+        )
+    }
+
+    private fun persistFavoritesLocked(context: Context, list: List<NativeFavoriteItem>) {
+        val trimmed = if (list.size > MAX_FAVORITES) list.take(MAX_FAVORITES) else list
+        val arr = JSONArray()
+        for (f in trimmed) {
+            arr.put(
+                JSONObject().apply {
+                    put("key", f.key)
+                    put("title", f.title)
+                    put("posterUrl", f.posterUrl)
+                    put("siteName", f.siteName)
+                    put("baseUrl", f.baseUrl)
+                    put("vodId", f.vodId)
+                    put("remarks", f.remarks)
+                    put("typeName", f.typeName)
+                    put("year", f.year)
+                    put("streamUrl", f.streamUrl)
+                    put("episodeLabel", f.episodeLabel)
+                    put("isHls", f.isHls)
+                    put("useProxy", f.useProxy)
+                    put("playlistJson", f.playlistJson)
+                    put("episodeCount", f.episodeCount)
+                    put("addedAtMs", f.addedAtMs)
+                }
+            )
+        }
+        writeText(File(dir(context), FILE_FAVORITES), arr.toString())
+        cachedFavorites = trimmed
+    }
+
+    fun getFavorites(context: Context): List<NativeFavoriteItem> {
+        cachedFavorites?.let { return it }
+        synchronized(ioLock) {
+            cachedFavorites?.let { return it }
+            val raw = readText(File(dir(context), FILE_FAVORITES))
+            if (raw.isBlank()) {
+                cachedFavorites = emptyList()
+                return emptyList()
+            }
+            val parsed = try {
+                val arr = JSONArray(raw)
+                val out = ArrayList<NativeFavoriteItem>(minOf(arr.length(), MAX_FAVORITES))
+                val seen = HashSet<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    if (out.size >= MAX_FAVORITES) break
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val item = parseFavoriteItem(obj) ?: continue
+                    if (seen.add(item.key)) out.add(item)
+                }
+                out
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            cachedFavorites = parsed
+            return parsed
+        }
+    }
+
+    fun toggleFavoriteFromVod(
+        context: Context,
+        vod: NativeVodSearchItem,
+        episodes: List<NativeVodEpisode>,
+        useProxy: Boolean,
+    ): Pair<Boolean, List<NativeFavoriteItem>> {
+        val key = resolveFavoriteKey(vod.title, vod.sourceSiteName, vod.id)
+        val altTitleKey = resolveFavoriteKey(vod.title, vod.sourceSiteName)
+        synchronized(ioLock) {
+            val cur = getFavorites(context)
+            val exists = cur.any { it.key == key || it.key == altTitleKey }
+            if (exists) {
+                val next = cur.filterNot { it.key == key || it.key == altTitleKey }
+                persistFavoritesLocked(context, next)
+                appendLog("INFO", "FAV", "取消收藏：${vod.title}")
+                return false to next
+            }
+            val firstEp = episodes.firstOrNull()
+            val playlistJson = if (episodes.size > 1) buildPlaylistJson(episodes) else ""
+            val item = NativeFavoriteItem(
+                key = key,
+                title = vod.title.trim(),
+                posterUrl = vod.posterUrl.trim(),
+                siteName = vod.sourceSiteName.trim(),
+                baseUrl = vod.sourceBaseUrl.trim(),
+                vodId = vod.id.trim(),
+                remarks = vod.remarks.trim(),
+                typeName = vod.typeName.trim(),
+                year = vod.year.trim(),
+                streamUrl = firstEp?.url?.trim().orEmpty(),
+                episodeLabel = firstEp?.name?.trim().orEmpty(),
+                isHls = firstEp?.isHls ?: false,
+                useProxy = useProxy,
+                playlistJson = playlistJson,
+                episodeCount = episodes.size,
+                addedAtMs = System.currentTimeMillis(),
+                searchBlob = "${vod.title} ${vod.sourceSiteName} ${vod.typeName} ${vod.remarks} ${vod.year}".lowercase(Locale.US),
+            )
+            val next = (listOf(item) + cur).take(MAX_FAVORITES)
+            persistFavoritesLocked(context, next)
+            appendLog("INFO", "FAV", "已收藏影片：${vod.title}")
+            return true to next
+        }
+    }
+
+    fun toggleFavoriteFromHistory(
+        context: Context,
+        historyItem: NativeWatchHistoryItem,
+        savedPlaylist: NativeSavedPlaylist? = null,
+    ): Pair<Boolean, List<NativeFavoriteItem>> {
+        val baseTitle = savedPlaylist?.baseTitle?.ifBlank { historyItem.title } ?: historyItem.title
+        val key = resolveFavoriteKey(baseTitle, historyItem.siteName)
+        synchronized(ioLock) {
+            val cur = getFavorites(context)
+            val exists = cur.any {
+                it.key == key ||
+                    (it.title.equals(baseTitle, ignoreCase = true) && it.siteName.equals(historyItem.siteName, ignoreCase = true))
+            }
+            if (exists) {
+                val next = cur.filterNot {
+                    it.key == key ||
+                        (it.title.equals(baseTitle, ignoreCase = true) && it.siteName.equals(historyItem.siteName, ignoreCase = true))
+                }
+                persistFavoritesLocked(context, next)
+                appendLog("INFO", "FAV", "取消收藏：$baseTitle")
+                return false to next
+            }
+            val item = NativeFavoriteItem(
+                key = key,
+                title = baseTitle.trim(),
+                posterUrl = historyItem.posterUrl.trim(),
+                siteName = historyItem.siteName.trim(),
+                baseUrl = historyItem.detailUrl.ifBlank { historyItem.pageUrl }.trim(),
+                vodId = "",
+                remarks = historyItem.episodeLabel.trim(),
+                typeName = historyItem.tags.firstOrNull().orEmpty(),
+                year = "",
+                streamUrl = historyItem.streamUrl.trim(),
+                episodeLabel = historyItem.episodeLabel.trim(),
+                isHls = historyItem.isHls,
+                useProxy = historyItem.useProxy,
+                playlistJson = savedPlaylist?.playlistJson.orEmpty(),
+                episodeCount = savedPlaylist?.episodeCount ?: if (historyItem.streamUrl.isNotBlank()) 1 else 0,
+                addedAtMs = System.currentTimeMillis(),
+                searchBlob = "$baseTitle ${historyItem.siteName} ${historyItem.episodeLabel}".lowercase(Locale.US),
+            )
+            val next = (listOf(item) + cur).take(MAX_FAVORITES)
+            persistFavoritesLocked(context, next)
+            appendLog("INFO", "FAV", "已从历史收藏：$baseTitle")
+            return true to next
+        }
+    }
+
+    fun removeFavorite(context: Context, favKey: String): List<NativeFavoriteItem> {
+        synchronized(ioLock) {
+            val next = getFavorites(context).filterNot { it.key == favKey }
+            persistFavoritesLocked(context, next)
+            return next
+        }
+    }
+
+    fun clearFavorites(context: Context): List<NativeFavoriteItem> {
+        synchronized(ioLock) {
+            persistFavoritesLocked(context, emptyList())
+            appendLog("INFO", "FAV", "已清空全部收藏")
+            return emptyList()
+        }
     }
 
     private val WORKSPACE_SLUG_REGEX = Regex("[^A-Za-z0-9._-]+")
