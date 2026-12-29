@@ -203,6 +203,38 @@ data class NativePlayerPrefs(
     val syncOffsetMs: Int = 0,
 )
 
+data class NativeImportSitesResult(
+    val ok: Boolean,
+    val message: String,
+    val addedCount: Int = 0,
+    val skippedCount: Int = 0,
+    val workspaceId: String = "",
+    val snapshot: NativeAppSnapshot? = null,
+)
+
+data class NativeBatchProbeItem(
+    val siteId: String,
+    val siteName: String,
+    val baseUrl: String,
+    val ok: Boolean,
+    val httpCode: Int = 0,
+    val latencyMs: Long = 0L,
+    val hasCmsHint: Boolean = false,
+    val hasHlsHint: Boolean = false,
+    val hasCloudflare: Boolean = false,
+    val sampleM3u8Url: String = "",
+    val message: String = "",
+)
+
+data class NativeBatchProbeResult(
+    val ok: Boolean,
+    val message: String,
+    val probedCount: Int = 0,
+    val reachableCount: Int = 0,
+    val cmsHintCount: Int = 0,
+    val items: List<NativeBatchProbeItem> = emptyList(),
+)
+
 data class NativeAggregateSearchResult(
     val ok: Boolean,
     val message: String,
@@ -255,6 +287,9 @@ object NativeStore {
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
     private const val MAX_TAGS_PER_ITEM = 8
     private const val MAX_HISTORY_ITEMS = 300
+    private const val MAX_SITES_PER_WORKSPACE = 200
+    private const val MAX_BATCH_PROBE_SITES = 20
+    private const val MAX_IMPORT_BYTES = 1024 * 1024
     private val CMS_API_SUFFIXES = listOf(
         "/api.php/provide/vod/",
         "/api.php/provide/vod/at/json/",
@@ -916,6 +951,367 @@ object NativeStore {
             if (site.optString("cmsApiUrl", "") == cleanApi) return@mutateWorkspaceSite site
             site.put("cmsApiUrl", cleanApi)
             site
+        }
+    }
+
+    private fun readUtf8Bounded(stream: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
+        val buf = ByteArray(8192)
+        var total = 0
+        stream.use { input ->
+            while (total < maxBytes) {
+                val n = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+                total += n
+            }
+        }
+        return out.toString("UTF-8")
+    }
+
+    private fun fetchUrlTextBounded(rawUrl: String, useProxy: Boolean, maxBytes: Int): Result<String> {
+        var currentUrl = normalizeHttpUrlInput(rawUrl)
+        if (currentUrl.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请输入有效的 http/https 地址"))
+        }
+        var redirects = 0
+        while (redirects <= 3) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 8000
+                conn.readTimeout = 10000
+                conn.setRequestProperty("Accept", "application/json,text/plain,*/*;q=0.8")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36")
+
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
+                    val resolved = if (loc.isNotEmpty()) normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString()) else ""
+                    if (resolved.isEmpty()) {
+                        return Result.failure(IllegalStateException("重定向地址无效 (HTTP $code)"))
+                    }
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) {
+                    return Result.failure(IllegalStateException("远端返回 HTTP $code"))
+                }
+                val text = readUtf8Bounded(conn.inputStream, maxBytes)
+                return Result.success(text)
+            } catch (t: Throwable) {
+                return Result.failure(t)
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return Result.failure(IllegalStateException("重定向次数过多"))
+    }
+
+    private fun extractSiteJsonObjects(rawJson: String): Result<List<JSONObject>> {
+        val trimmed = rawJson.trim().removePrefix("\uFEFF")
+        if (trimmed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("JSON 内容为空"))
+        }
+        val out = ArrayList<JSONObject>()
+        try {
+            if (trimmed.startsWith("[")) {
+                val arr = JSONArray(trimmed)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    out.add(obj)
+                }
+                return Result.success(out)
+            }
+            if (trimmed.startsWith("{")) {
+                val obj = JSONObject(trimmed)
+                val candidates = listOf("sites", "sources", "list", "data")
+                for (key in candidates) {
+                    val arr = obj.optJSONArray(key)
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            out.add(item)
+                        }
+                        if (out.isNotEmpty()) return Result.success(out)
+                    }
+                }
+                if (obj.has("baseUrl") || obj.has("url") || obj.has("mainUrl")) {
+                    out.add(obj)
+                    return Result.success(out)
+                }
+                if (obj.has("pluginLists")) {
+                    return Result.failure(
+                        IllegalArgumentException("检测到 CloudStream repo.json 索引文件，请改用同仓库的 sources.json 地址或站点 JSON 数组"),
+                    )
+                }
+                return Result.failure(IllegalArgumentException("未在 JSON 中找到 sites / sources 数组或站点 url 字段"))
+            }
+            return Result.failure(IllegalArgumentException("输入既不是有效 http/https 链接也不是 JSON"))
+        } catch (e: Exception) {
+            return Result.failure(IllegalArgumentException("JSON 解析失败：${e.message ?: "格式错误"}"))
+        }
+    }
+
+    /**
+     * Pure-native sources.json / site array importer (supports remote http/https URL or pasted JSON).
+     * Deduplicates by normalized baseUrl with O(1) HashSet lookup and persists atomically in one write.
+     */
+    fun importSitesFromUrlOrJson(
+        context: Context,
+        targetWorkspaceId: String,
+        rawInput: String,
+        useProxy: Boolean,
+    ): NativeImportSitesResult {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return NativeImportSitesResult(ok = false, message = "请输入 sources.json 链接或粘贴 JSON")
+        }
+        val isUrl = trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)
+        val payload = if (isUrl) {
+            val fetched = fetchUrlTextBounded(trimmed, useProxy, MAX_IMPORT_BYTES)
+            if (fetched.isFailure) {
+                val err = fetched.exceptionOrNull()
+                return NativeImportSitesResult(
+                    ok = false,
+                    message = "拉取失败：${err?.message ?: err?.javaClass?.simpleName ?: "网络异常"}",
+                )
+            }
+            fetched.getOrThrow()
+        } else {
+            trimmed
+        }
+        val parsedRes = extractSiteJsonObjects(payload)
+        if (parsedRes.isFailure) {
+            return NativeImportSitesResult(
+                ok = false,
+                message = parsedRes.exceptionOrNull()?.message ?: "解析失败",
+            )
+        }
+        val rawObjects = parsedRes.getOrThrow()
+        if (rawObjects.isEmpty()) {
+            return NativeImportSitesResult(ok = false, message = "未检测到可导入的站点记录")
+        }
+
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nowMs = System.currentTimeMillis()
+            val chosenWsId = if (snap.workspaces.any { it.id == targetWorkspaceId }) {
+                targetWorkspaceId
+            } else {
+                snap.activeWorkspace?.id ?: "ws-default"
+            }
+            val existingWs = snap.workspaces.firstOrNull { it.id == chosenWsId }
+            val existingSites = existingWs?.sites ?: emptyList()
+            val seenUrls = HashSet<String>(existingSites.size + rawObjects.size)
+            for (s in existingSites) {
+                val norm = normalizeHttpUrlInput(s.baseUrl).trimEnd('/').lowercase(Locale.US)
+                if (norm.isNotEmpty()) seenUrls.add(norm)
+            }
+
+            val addedItems = ArrayList<NativeSiteItem>()
+            var skipped = 0
+            val capacityLeft = (MAX_SITES_PER_WORKSPACE - existingSites.size).coerceAtLeast(0)
+            for ((idx, obj) in rawObjects.withIndex()) {
+                if (addedItems.size >= capacityLeft) {
+                    skipped += rawObjects.size - idx
+                    break
+                }
+                val rawUrl = obj.optString("baseUrl", "").ifBlank {
+                    obj.optString("url", "").ifBlank { obj.optString("mainUrl", "") }
+                }
+                val normUrl = normalizeHttpUrlInput(rawUrl)
+                val dedupeKey = normUrl.trimEnd('/').lowercase(Locale.US)
+                val host = extractHost(normUrl)
+                if (normUrl.isEmpty() || host.isEmpty() || !seenUrls.add(dedupeKey)) {
+                    skipped++
+                    continue
+                }
+                val copy = copyJsonObject(obj)
+                val cleanName = copy.optString("name", "").trim().ifBlank { host }
+                if (copy.optString("id", "").isBlank()) {
+                    copy.put("id", "imp-$nowMs-$idx-${(host.hashCode() and 0xFFFF)}")
+                }
+                copy.put("name", cleanName)
+                copy.put("baseUrl", normUrl)
+                copy.put("url", normUrl)
+                if (!copy.has("enabled")) copy.put("enabled", true)
+                if (!copy.has("useProxy")) copy.put("useProxy", useProxy)
+                if (!copy.has("createdAt")) copy.put("createdAt", formatIsoUtc(nowMs))
+                addedItems.add(parseSingleSiteItem(copy, 0, existingSites.size + addedItems.size))
+            }
+
+            if (addedItems.isEmpty()) {
+                return NativeImportSitesResult(
+                    ok = false,
+                    message = "没有新增站点（跳过 $skipped 个重复/无效条目或已达上限 $MAX_SITES_PER_WORKSPACE）",
+                    addedCount = 0,
+                    skippedCount = skipped,
+                    workspaceId = chosenWsId,
+                )
+            }
+
+            val nextWorkspaces = if (existingWs == null) {
+                val wsJson = JSONObject().apply {
+                    put("id", chosenWsId)
+                    put("label", "综合影视")
+                    put("category", "综合影视")
+                    put("githubRepoName", "cloudstream-custom-repo")
+                    put("config", JSONObject())
+                }
+                context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ACTIVE_WS, chosenWsId)
+                    .apply()
+                listOf(
+                    NativeWorkspaceItem(
+                        id = chosenWsId,
+                        label = "综合影视",
+                        category = "综合影视",
+                        githubRepoName = "cloudstream-custom-repo",
+                        config = JSONObject(),
+                        sites = addedItems,
+                        rawJson = wsJson,
+                    ),
+                )
+            } else {
+                snap.workspaces.map { ws ->
+                    if (ws.id != chosenWsId) ws
+                    else ws.copy(sites = addedItems + ws.sites)
+                }
+            }
+
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            val updated = patchWorkspacesSnapshot(context, nextWorkspaces, chosenWsId)
+            return NativeImportSitesResult(
+                ok = true,
+                message = "已导入 ${addedItems.size} 个站点" + if (skipped > 0) "，跳过 $skipped 个" else "",
+                addedCount = addedItems.size,
+                skippedCount = skipped,
+                workspaceId = chosenWsId,
+                snapshot = updated,
+            )
+        }
+    }
+
+    /**
+     * Bounded 4-thread concurrent health check across up to 20 enabled sites in the active workspace.
+     * Reuses probeSiteUrl and sorts reachable + fastest sites first.
+     */
+    fun probeWorkspaceSitesBatch(
+        sites: List<NativeSiteItem>,
+        globalProxyEnabled: Boolean,
+    ): NativeBatchProbeResult {
+        val targets = sites.filter { it.enabled && it.baseUrl.isNotBlank() }.take(MAX_BATCH_PROBE_SITES)
+        if (targets.isEmpty()) {
+            return NativeBatchProbeResult(ok = false, message = "当前仓库没有可体检的启用站点")
+        }
+        val pool = Executors.newFixedThreadPool(minOf(4, targets.size))
+        return try {
+            val futures = targets.map { site ->
+                site to pool.submit(
+                    Callable {
+                        val useProxy = site.useProxy || globalProxyEnabled
+                        val res = probeSiteUrl(site.baseUrl, useProxy)
+                        NativeBatchProbeItem(
+                            siteId = site.id,
+                            siteName = site.name,
+                            baseUrl = site.baseUrl,
+                            ok = res.ok,
+                            httpCode = res.httpCode,
+                            latencyMs = res.latencyMs,
+                            hasCmsHint = res.detectedHints.any { it.contains("CMS", ignoreCase = true) || it.contains("采集", ignoreCase = true) },
+                            hasHlsHint = res.detectedHints.any { it.contains("HLS", ignoreCase = true) || it.contains("m3u8", ignoreCase = true) },
+                            hasCloudflare = res.detectedHints.any { it.contains("Cloudflare", ignoreCase = true) },
+                            sampleM3u8Url = res.sampleM3u8Url,
+                            message = res.message,
+                        )
+                    },
+                )
+            }
+            val items = ArrayList<NativeBatchProbeItem>(targets.size)
+            for ((site, fut) in futures) {
+                try {
+                    items.add(fut.get(10L, TimeUnit.SECONDS))
+                } catch (e: Exception) {
+                    fut.cancel(true)
+                    items.add(
+                        NativeBatchProbeItem(
+                            siteId = site.id,
+                            siteName = site.name,
+                            baseUrl = site.baseUrl,
+                            ok = false,
+                            message = "体检超时或失败",
+                        ),
+                    )
+                }
+            }
+            val sorted = items.sortedWith(
+                compareByDescending<NativeBatchProbeItem> { it.ok }
+                    .thenByDescending { it.hasCmsHint }
+                    .thenBy { if (it.latencyMs > 0L) it.latencyMs else Long.MAX_VALUE },
+            )
+            val reachable = sorted.count { it.ok }
+            val cmsHits = sorted.count { it.hasCmsHint }
+            NativeBatchProbeResult(
+                ok = reachable > 0,
+                message = "体检完成：${sorted.size} 站 · 可达 $reachable 站 · CMS 提示 $cmsHits 站",
+                probedCount = sorted.size,
+                reachableCount = reachable,
+                cmsHintCount = cmsHits,
+                items = sorted,
+            )
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** Atomically marks reachable probed sites as verified in one disk write. */
+    fun applyBatchProbeResults(
+        context: Context,
+        workspaceId: String,
+        items: List<NativeBatchProbeItem>,
+    ): NativeAppSnapshot {
+        val statusById = HashMap<String, Boolean>(items.size)
+        for (item in items) {
+            if (item.ok) statusById[item.siteId] = true
+        }
+        if (statusById.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (ws.id != workspaceId) return@mapIndexed ws
+                var wsChanged = false
+                val nextSites = ws.sites.mapIndexed { siteIdx, site ->
+                    val shouldVerify = statusById[site.id] == true
+                    if (shouldVerify && !site.playableVerified) {
+                        val copy = copyJsonObject(site.rawJson)
+                        copy.put("playableVerified", true)
+                        wsChanged = true
+                        changed = true
+                        parseSingleSiteItem(copy, wsIdx, siteIdx)
+                    } else {
+                        site
+                    }
+                }
+                if (wsChanged) ws.copy(sites = nextSites) else ws
+            }
+            if (!changed) return snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return patchWorkspacesSnapshot(context, nextWorkspaces)
         }
     }
 

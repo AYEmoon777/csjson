@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 18）</span>
+              <span>纯原生无 WebView 界面（Phase 19）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              支持原生播放器快速选集抽屉、多集无缝连播与字幕/语音偏好持久化；全站并发聚合搜片（按站代理、可展开全部剧集）、CMS 接口自动缓存、观看历史 HLS 筛选与冷启动零 WebView 切换。
+              新增远程/粘贴 sources.json 源站导入器与 4 线程批量站点体检（原子写回已验证状态）；配合播放器快速选集抽屉、字幕偏好持久化、全站聚合搜片与冷启动零 WebView 切换。
             </p>
           </div>
           <button

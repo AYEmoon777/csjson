@@ -180,6 +180,8 @@ private fun NativeMainShell(
     var probeResult by remember { mutableStateOf<NativeProbeResult?>(null) }
     var vodSearchSite by remember { mutableStateOf<NativeSiteItem?>(null) }
     var showAggregateSearchDialog by remember { mutableStateOf(false) }
+    var showImportSourcesDialog by remember { mutableStateOf(false) }
+    var showBatchProbeDialog by remember { mutableStateOf(false) }
     var isCloudSyncing by remember { mutableStateOf(false) }
     var publishingWorkspaceId by remember { mutableStateOf<String?>(null) }
     var cloudSyncTick by remember { mutableStateOf(0) }
@@ -500,6 +502,12 @@ private fun NativeMainShell(
                     },
                     onOpenAggregateSearch = {
                         showAggregateSearchDialog = true
+                    },
+                    onOpenImportSources = {
+                        showImportSourcesDialog = true
+                    },
+                    onOpenBatchProbe = {
+                        showBatchProbeDialog = true
                     },
                     onProbeUrl = { rawUrl ->
                         if (!isProbingUrl) {
@@ -1209,6 +1217,77 @@ private fun NativeMainShell(
         )
     }
 
+    if (showImportSourcesDialog) {
+        val activeWsId = snapshot.activeWorkspace?.id ?: ""
+        NativeImportSourcesDialog(
+            workspaceLabel = snapshot.activeWorkspace?.label ?: "综合影视",
+            globalProxyEnabled = snapshot.proxyConfig.enabled,
+            onDismiss = { showImportSourcesDialog = false },
+            onImport = { rawInput, useProxy, onDone ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.importSitesFromUrlOrJson(
+                            context = context,
+                            targetWorkspaceId = activeWsId,
+                            rawInput = rawInput,
+                            useProxy = useProxy,
+                        )
+                    }
+                    if (res.ok && res.snapshot != null) {
+                        snapshot = res.snapshot
+                        statusBanner = res.message
+                    }
+                    onDone(res)
+                }
+            },
+        )
+    }
+
+    if (showBatchProbeDialog && activeWsForSearch != null) {
+        val targetWs = activeWsForSearch
+        NativeBatchProbeDialog(
+            workspaceLabel = targetWs.label,
+            sites = targetWs.sites,
+            globalProxyEnabled = snapshot.proxyConfig.enabled,
+            onDismiss = { showBatchProbeDialog = false },
+            onApplyVerified = { items ->
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.applyBatchProbeResults(
+                            context = context,
+                            workspaceId = targetWs.id,
+                            items = items,
+                        )
+                    }
+                    snapshot = updated
+                    val count = items.count { it.ok }
+                    statusBanner = "已批量标记 $count 个可达站点为已验证"
+                    Toast.makeText(context, "已写回 $count 个可达站点", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onPlaySampleM3u8 = { item ->
+                showBatchProbeDialog = false
+                launchPlayerWithHistory(
+                    item.siteName,
+                    item.siteName,
+                    item.baseUrl,
+                    item.sampleM3u8Url,
+                    "",
+                    "探测样本",
+                    true,
+                    snapshot.proxyConfig.enabled,
+                )
+            },
+            onSearchSite = { siteId ->
+                val found = targetWs.sites.firstOrNull { it.id == siteId }
+                if (found != null) {
+                    showBatchProbeDialog = false
+                    vodSearchSite = found
+                }
+            },
+        )
+    }
+
     if (showCrashLogsDialog) {
         NativeCrashLogsDialog(
             onDismiss = {
@@ -1521,6 +1600,8 @@ private fun NativeExtractorScreen(
     onPlayDirectUrl: (String) -> Unit,
     onSearchVod: (NativeSiteItem) -> Unit,
     onOpenAggregateSearch: () -> Unit,
+    onOpenImportSources: () -> Unit,
+    onOpenBatchProbe: () -> Unit,
     onProbeUrl: (String) -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
@@ -1722,18 +1803,19 @@ private fun NativeExtractorScreen(
                     }
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         OutlinedButton(
                             onClick = onOpenAggregateSearch,
                             enabled = activeWs != null && activeWs.sites.any { it.enabled },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp),
+                            modifier = Modifier.height(36.dp),
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                         ) {
                             Icon(
                                 imageVector = StreamForgeIcons.Search,
@@ -1743,6 +1825,39 @@ private fun NativeExtractorScreen(
                             )
                             Spacer(Modifier.width(3.dp))
                             Text("全站搜片", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenBatchProbe,
+                            enabled = activeWs != null && activeWs.sites.any { it.enabled },
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.CheckCircle,
+                                contentDescription = null,
+                                tint = StreamForgeLightColors.Emerald700,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("体检", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenImportSources,
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Download,
+                                contentDescription = null,
+                                tint = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("导入源", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onOpenAsrPanel,
@@ -1830,19 +1945,39 @@ private fun NativeExtractorScreen(
                             color = StreamForgeLightColors.Slate500,
                         )
                         Spacer(Modifier.height(2.dp))
-                        Button(
-                            onClick = onOpenRestore,
-                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.height(36.dp),
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                imageVector = StreamForgeIcons.Upload,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("导入统一备份 JSON", fontSize = 12.sp)
+                            Button(
+                                onClick = onOpenImportSources,
+                                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text("导入源 JSON / 链接", fontSize = 11.5.sp)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenRestore,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Upload,
+                                    contentDescription = null,
+                                    tint = StreamForgeLightColors.Slate700,
+                                    modifier = Modifier.size(13.5.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("恢复备份", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                            }
                         }
                     }
                 }
@@ -2845,13 +2980,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 18）",
+                    text = "纯原生无 WebView 架构（Phase 19）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "原生播放器新增快速选集抽屉与字幕/语音偏好持久化，播完自动连播同步重置计时；搜片支持按站代理与展开全部剧集，全端保持零 WebView 流畅运行。",
+                    text = "新增远程/粘贴 sources.json 源站导入器与 4 线程批量站点体检（原子写回已验证状态）；配合快速选集抽屉、字幕偏好持久化与按站代理搜片，零 WebView 完整闭环。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -5007,6 +5142,282 @@ private fun NativeVodSearchDialog(
                     shape = RoundedCornerShape(8.dp),
                 ) {
                     Text("浏览器嗅探", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NativeImportSourcesDialog(
+    workspaceLabel: String,
+    globalProxyEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onImport: (String, Boolean, (NativeImportSitesResult) -> Unit) -> Unit,
+) {
+    var inputText by remember { mutableStateOf("") }
+    var useProxy by remember { mutableStateOf(globalProxyEnabled) }
+    var isImporting by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isImporting) onDismiss() },
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "导入站点源（免 WebView）",
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+                Text(
+                    text = "目标仓库：$workspaceLabel · 支持 sources.json 链接或粘贴 JSON 数组",
+                    fontSize = 10.5.sp,
+                    color = StreamForgeLightColors.Slate500,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = inputText,
+                    onValueChange = { inputText = it },
+                    placeholder = {
+                        Text(
+                            text = "粘贴 https://.../sources.json 或 JSON 站点数组...",
+                            fontSize = 11.5.sp,
+                            color = StreamForgeLightColors.Slate400,
+                        )
+                    },
+                    minLines = 3,
+                    maxLines = 6,
+                    textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = StreamForgeLightColors.Slate900),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "走本机代理拉取并标记新站点",
+                        fontSize = 11.5.sp,
+                        color = StreamForgeLightColors.Slate700,
+                    )
+                    Switch(
+                        checked = useProxy,
+                        onCheckedChange = { useProxy = it },
+                    )
+                }
+                feedback?.let { (ok, msg) ->
+                    Text(
+                        text = msg,
+                        fontSize = 11.sp,
+                        color = if (ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isImporting && inputText.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    isImporting = true
+                    feedback = null
+                    onImport(inputText, useProxy) { res ->
+                        isImporting = false
+                        feedback = res.ok to res.message
+                    }
+                },
+            ) {
+                Text(if (isImporting) "导入中..." else "解析并导入", fontSize = 12.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isImporting,
+                onClick = onDismiss,
+            ) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NativeBatchProbeDialog(
+    workspaceLabel: String,
+    sites: List<NativeSiteItem>,
+    globalProxyEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onApplyVerified: (List<NativeBatchProbeItem>) -> Unit,
+    onPlaySampleM3u8: (NativeBatchProbeItem) -> Unit,
+    onSearchSite: (String) -> Unit,
+) {
+    var isRunning by remember { mutableStateOf(true) }
+    var result by remember { mutableStateOf<NativeBatchProbeResult?>(null) }
+    var runTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(runTick) {
+        isRunning = true
+        result = withContext(Dispatchers.IO) {
+            NativeStore.probeWorkspaceSitesBatch(sites, globalProxyEnabled)
+        }
+        isRunning = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "批量站点体检 · $workspaceLabel",
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "4 线程并发检测最多 20 个启用站 · 自动识别 HLS / CMS / Cloudflare",
+                    fontSize = 10.5.sp,
+                    color = StreamForgeLightColors.Slate500,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val res = result
+                if (isRunning) {
+                    Text(
+                        text = "正在并发探测启用站点，请稍候...",
+                        fontSize = 11.5.sp,
+                        color = StreamForgeLightColors.Blue700,
+                    )
+                } else if (res != null) {
+                    Text(
+                        text = res.message,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (res.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
+                    )
+                    if (res.items.isNotEmpty()) {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(290.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            itemsIndexed(
+                                items = res.items,
+                                key = { _, item -> item.siteId },
+                            ) { _, item ->
+                                Surface(
+                                    color = StreamForgeLightColors.Slate50,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (item.ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Slate200,
+                                    ),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = item.siteName,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = StreamForgeLightColors.Slate900,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(
+                                                text = if (item.ok) "${item.httpCode} · ${item.latencyMs}ms" else if (item.httpCode > 0) "HTTP ${item.httpCode}" else "不可达",
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = if (item.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
+                                            )
+                                        }
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            if (item.hasCmsHint) {
+                                                SmallTag("CMS接口", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                                            }
+                                            if (item.hasHlsHint) {
+                                                SmallTag("HLS", StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                                            }
+                                            if (item.hasCloudflare) {
+                                                SmallTag("CF验证", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                            if (item.sampleM3u8Url.isNotBlank()) {
+                                                Text(
+                                                    text = "播放样本",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = StreamForgeLightColors.Blue600,
+                                                    modifier = Modifier
+                                                        .clickable { onPlaySampleM3u8(item) }
+                                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                            if (item.ok) {
+                                                Text(
+                                                    text = "搜片",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = StreamForgeLightColors.Slate700,
+                                                    modifier = Modifier
+                                                        .clickable { onSearchSite(item.siteId) }
+                                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val res = result
+            if (!isRunning && res != null && res.reachableCount > 0) {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Emerald700),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = { onApplyVerified(res.items) },
+                ) {
+                    Text("标记可达为已验证", fontSize = 11.5.sp)
+                }
+            } else {
+                OutlinedButton(
+                    enabled = !isRunning,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                    onClick = { runTick++ },
+                ) {
+                    Text("重测", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                 }
             }
         },
