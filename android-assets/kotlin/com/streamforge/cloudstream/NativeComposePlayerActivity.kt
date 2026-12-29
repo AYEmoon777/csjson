@@ -2,9 +2,11 @@ package com.streamforge.cloudstream
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,7 +30,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -161,6 +165,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_PLAYLIST_JSON = "playlistJson"
         const val EXTRA_EPISODE_INDEX = "episodeIndex"
         const val EXTRA_BASE_TITLE = "baseTitle"
+        const val EXTRA_PLAYBACK_SPEED = "playbackSpeed"
 
         const val RESULT_POSITION_MS = "positionMs"
         const val RESULT_DURATION_MS = "durationMs"
@@ -179,6 +184,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_VAD_MODE = "vadMode"
         const val RESULT_SYNC_STRATEGY = "syncStrategy"
         const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
+        const val RESULT_PLAYBACK_SPEED = "playbackSpeed"
     }
 
     private data class PlaylistEpisode(
@@ -203,6 +209,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val vadModeState = mutableStateOf(LiveSubtitleEngine.VAD_MODE_STANDARD)
     private val syncStrategyState = mutableStateOf(LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
     private val syncOffsetMsState = mutableIntStateOf(0)
+    private val playbackSpeedState = mutableFloatStateOf(1.0f)
+    private var audioManager: AudioManager? = null
 
     private var enginePref = LiveSubtitleEngine.PREF_AUTO
     private var cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE
@@ -322,6 +330,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(
             intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0)
         )
+        val rawSpeedExtra = intent.getFloatExtra(EXTRA_PLAYBACK_SPEED, 1.0f)
+        playbackSpeedState.floatValue = if (rawSpeedExtra.isFinite()) rawSpeedExtra.coerceIn(0.75f, 2.0f) else 1.0f
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
 
         val engineStatusState = mutableStateOf("")
@@ -382,6 +393,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
             .setAudioAttributes(audioAttrs, true)
             .build()
         player.setSeekParameters(if (isHlsHint) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+        player.setPlaybackSpeed(playbackSpeedState.floatValue)
         player.setMediaSource(mediaSource)
         if (startPosMs > 0L) {
             player.seekTo(startPosMs)
@@ -427,6 +439,14 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     syncOffsetMs = syncOffsetMsState.intValue,
                     engineStatus = engineStatusState.value,
                     engineLabel = engineLabelState.value,
+                    initialPlaybackSpeed = playbackSpeedState.floatValue,
+                    onPlaybackSpeedChange = { next ->
+                        playbackSpeedState.floatValue = if (next.isFinite()) next.coerceIn(0.75f, 2.0f) else 1.0f
+                    },
+                    onGetBrightnessLevel = { readBrightnessLevel() },
+                    onSetBrightnessLevel = { level -> applyBrightnessLevel(level) },
+                    onGetVolumeLevel = { readVolumeLevel() },
+                    onSetVolumeLevel = { level -> applyVolumeLevel(level) },
                     onVideoSizeChanged = { w, h ->
                         if (w > 0 && h > 0) {
                             videoWidth = w
@@ -521,6 +541,49 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun readBrightnessLevel(): Float {
+        return try {
+            val current = window?.attributes?.screenBrightness ?: -1f
+            if (current >= 0f && current.isFinite()) current.coerceIn(0.05f, 1.0f) else 0.5f
+        } catch (_: Throwable) {
+            0.5f
+        }
+    }
+
+    private fun applyBrightnessLevel(level: Float) {
+        try {
+            val w = window ?: return
+            val lp = w.attributes
+            lp.screenBrightness = if (level.isFinite()) level.coerceIn(0.05f, 1.0f) else 0.5f
+            w.attributes = lp
+        } catch (_: Throwable) {
+            // Ignore window attribute failures on restricted OEM ROMs
+        }
+    }
+
+    private fun readVolumeLevel(): Float {
+        return try {
+            val am = audioManager ?: return 0.5f
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxVol <= 0) 0f else (am.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+        } catch (_: Throwable) {
+            0.5f
+        }
+    }
+
+    private fun applyVolumeLevel(level: Float) {
+        try {
+            val am = audioManager ?: return
+            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxVol <= 0) return
+            val safe = if (level.isFinite()) level.coerceIn(0f, 1f) else 0.5f
+            val targetVol = (safe * maxVol).roundToInt().coerceIn(0, maxVol)
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+        } catch (_: Throwable) {
+            // Ignore Do-Not-Disturb or OEM volume restriction exceptions
+        }
+    }
+
     private fun enterSystemPip() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
@@ -585,6 +648,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
             putExtra(RESULT_VAD_MODE, vadModeState.value)
             putExtra(RESULT_SYNC_STRATEGY, syncStrategyState.value)
             putExtra(RESULT_SYNC_OFFSET_MS, syncOffsetMsState.intValue)
+            putExtra(RESULT_PLAYBACK_SPEED, playbackSpeedState.floatValue)
         }
         setResult(Activity.RESULT_OK, result)
         finish()
@@ -623,6 +687,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         currentTitleState.value = if (baseTitleText.isNotBlank()) "$baseTitleText · ${ep.name}" else ep.name
         try {
             player.setSeekParameters(if (isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            player.setPlaybackSpeed(playbackSpeedState.floatValue)
             player.setMediaSource(buildMediaSource(ep.url, isHls, httpFactory))
             player.seekTo(0L)
             player.playWhenReady = true
@@ -728,6 +793,12 @@ private fun NativeComposePlayerScreen(
     syncOffsetMs: Int,
     engineStatus: String,
     engineLabel: String,
+    initialPlaybackSpeed: Float = 1.0f,
+    onPlaybackSpeedChange: (Float) -> Unit = {},
+    onGetBrightnessLevel: () -> Float = { 0.5f },
+    onSetBrightnessLevel: (Float) -> Unit = {},
+    onGetVolumeLevel: () -> Float = { 0.5f },
+    onSetVolumeLevel: (Float) -> Unit = {},
     onVideoSizeChanged: (Int, Int) -> Unit,
     onToggleSubtitle: (Boolean) -> Unit,
     onSubtitleModeChange: (String) -> Unit,
@@ -750,7 +821,7 @@ private fun NativeComposePlayerScreen(
     var durationMs by remember { mutableLongStateOf(max(0L, player.duration)) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     var fillScreen by remember { mutableStateOf(false) }
-    var speed by remember { mutableFloatStateOf(1.0f) }
+    var speed by remember { mutableFloatStateOf(initialPlaybackSpeed) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
@@ -759,6 +830,18 @@ private fun NativeComposePlayerScreen(
     var scrubValueMs by remember { mutableLongStateOf(0L) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
+    var isHoldSpeeding by remember { mutableStateOf(false) }
+    var preHoldSpeed by remember { mutableFloatStateOf(initialPlaybackSpeed) }
+    var isDragSeeking by remember { mutableStateOf(false) }
+    var dragSeekTargetMs by remember { mutableLongStateOf(0L) }
+    var dragAccumPx by remember { mutableFloatStateOf(0f) }
+    var dragStartPosMs by remember { mutableLongStateOf(0L) }
+    var lastDragToastSec by remember { mutableLongStateOf(-1L) }
+    var isVerticalDragging by remember { mutableStateOf(false) }
+    var verticalAdjustMode by remember { mutableIntStateOf(0) } // 1=brightness, 2=volume
+    var verticalStartLevel by remember { mutableFloatStateOf(0.5f) }
+    var verticalAccumPx by remember { mutableFloatStateOf(0f) }
+    var lastVerticalPct by remember { mutableIntStateOf(-1) }
 
     // 60fps native KTV bilingual subtitle frame directly from LiveSubtitleEngine
     var activeSubtitle by remember {
@@ -890,6 +973,22 @@ private fun NativeComposePlayerScreen(
                 .fillMaxSize()
                 .pointerInput(controlsLocked, inPipMode) {
                     detectTapGestures(
+                        onPress = {
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                if (isHoldSpeeding) {
+                                    isHoldSpeeding = false
+                                    player.setPlaybackSpeed(preHoldSpeed)
+                                }
+                            }
+                        },
+                        onLongPress = {
+                            if (controlsLocked || inPipMode || !isPlaying) return@detectTapGestures
+                            preHoldSpeed = speed
+                            isHoldSpeeding = true
+                            player.setPlaybackSpeed(2.0f)
+                        },
                         onTap = {
                             if (inPipMode) return@detectTapGestures
                             controlsVisible = !controlsVisible
@@ -920,6 +1019,98 @@ private fun NativeComposePlayerScreen(
                                     hudInteractionTick++
                                 }
                             }
+                        },
+                    )
+                }
+                .pointerInput(controlsLocked, inPipMode, durationMs) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            if (controlsLocked || inPipMode || isHoldSpeeding || isVerticalDragging || durationMs <= 0L) return@detectHorizontalDragGestures
+                            isDragSeeking = true
+                            dragAccumPx = 0f
+                            dragStartPosMs = max(0L, player.currentPosition)
+                            dragSeekTargetMs = dragStartPosMs
+                            lastDragToastSec = dragStartPosMs / 1000L
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            if (!isDragSeeking || durationMs <= 0L) return@detectHorizontalDragGestures
+                            change.consume()
+                            dragAccumPx += dragAmount
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            // Full-width horizontal swipe scales cleanly to +/- 90 seconds (capped to duration)
+                            val deltaMs = ((dragAccumPx / widthPx) * 90_000f).toLong()
+                            val targetMs = (dragStartPosMs + deltaMs).coerceIn(0L, durationMs)
+                            dragSeekTargetMs = targetMs
+                            val sec = targetMs / 1000L
+                            if (sec != lastDragToastSec) {
+                                lastDragToastSec = sec
+                                val deltaSec = ((targetMs - dragStartPosMs) / 1000L)
+                                val sign = if (deltaSec >= 0L) "+" else ""
+                                seekToast = "${formatClockMs(targetMs)}  (${sign}${deltaSec}s)"
+                            }
+                        },
+                        onDragCancel = {
+                            isDragSeeking = false
+                            lastDragToastSec = -1L
+                        },
+                        onDragEnd = {
+                            if (isDragSeeking) {
+                                val target = dragSeekTargetMs
+                                isDragSeeking = false
+                                lastDragToastSec = -1L
+                                player.seekTo(target)
+                                subtitleEngine.onSeek()
+                                positionMs = target
+                                hudInteractionTick++
+                            }
+                        },
+                    )
+                }
+                .pointerInput(controlsLocked, inPipMode) {
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            if (controlsLocked || inPipMode || isHoldSpeeding || isDragSeeking) return@detectVerticalDragGestures
+                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            val isLeftHalf = startOffset.x < widthPx * 0.5f
+                            isVerticalDragging = true
+                            verticalAdjustMode = if (isLeftHalf) 1 else 2
+                            verticalStartLevel = if (isLeftHalf) onGetBrightnessLevel() else onGetVolumeLevel()
+                            verticalAccumPx = 0f
+                            lastVerticalPct = (verticalStartLevel * 100f).roundToInt()
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            if (!isVerticalDragging || verticalAdjustMode == 0) return@detectVerticalDragGestures
+                            change.consume()
+                            verticalAccumPx -= dragAmount // upward swipe increases brightness/volume
+                            val heightPx = (size.height.toFloat() * 0.7f).coerceAtLeast(120f)
+                            val delta = verticalAccumPx / heightPx
+                            if (verticalAdjustMode == 1) {
+                                val nextLevel = (verticalStartLevel + delta).coerceIn(0.05f, 1.0f)
+                                onSetBrightnessLevel(nextLevel)
+                                val pct = (nextLevel * 100f).roundToInt()
+                                if (pct != lastVerticalPct) {
+                                    lastVerticalPct = pct
+                                    seekToast = "亮度 $pct%"
+                                }
+                            } else {
+                                val nextLevel = (verticalStartLevel + delta).coerceIn(0f, 1f)
+                                onSetVolumeLevel(nextLevel)
+                                val pct = (nextLevel * 100f).roundToInt()
+                                if (pct != lastVerticalPct) {
+                                    lastVerticalPct = pct
+                                    seekToast = "音量 $pct%"
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            isVerticalDragging = false
+                            verticalAdjustMode = 0
+                            lastVerticalPct = -1
+                        },
+                        onDragEnd = {
+                            isVerticalDragging = false
+                            verticalAdjustMode = 0
+                            lastVerticalPct = -1
                         },
                     )
                 },
@@ -1010,7 +1201,7 @@ private fun NativeComposePlayerScreen(
             }
         }
 
-        // 3. Double-tap seek feedback toast
+        // 3. Double-tap / swipe seek feedback toast
         AnimatedVisibility(
             visible = seekToast.isNotBlank() && !inPipMode,
             enter = fadeIn(),
@@ -1028,6 +1219,30 @@ private fun NativeComposePlayerScreen(
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        // 3b. Long-press 2.0x speed hold indicator
+        AnimatedVisibility(
+            visible = isHoldSpeeding && !inPipMode,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 18.dp),
+        ) {
+            Surface(
+                color = StreamForgeColors.SubtitleScrim,
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                Text(
+                    text = "2.0× 倍速播放中 · 松手恢复",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
             }
         }
@@ -1279,6 +1494,7 @@ private fun NativeComposePlayerScreen(
                                 val next = speeds[(idx + 1) % speeds.size]
                                 speed = next
                                 player.setPlaybackSpeed(next)
+                                onPlaybackSpeedChange(next)
                                 hudInteractionTick++
                             },
                         ) {

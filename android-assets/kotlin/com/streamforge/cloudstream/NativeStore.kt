@@ -201,6 +201,7 @@ data class NativePlayerPrefs(
     val asrLanguage: String = "ja",
     val vadMode: String = "standard",
     val syncOffsetMs: Int = 0,
+    val playbackSpeed: Float = 1.0f,
 )
 
 data class NativeImportSitesResult(
@@ -915,6 +916,79 @@ object NativeStore {
         }
     }
 
+    /** Promotes a site memory record into the active workspace while preserving proxy and verification flags. */
+    fun addSiteFromMemory(
+        context: Context,
+        workspaceId: String,
+        memory: NativeMemoryItem,
+    ): Result<NativeAppSnapshot> {
+        val rawHost = memory.host.trim()
+        val baseUrl = normalizeHttpUrlInput(if (rawHost.startsWith("http", ignoreCase = true)) rawHost else "https://$rawHost")
+        val host = extractHost(baseUrl)
+        if (baseUrl.isEmpty() || host.isEmpty()) {
+            return Result.failure(IllegalArgumentException("域名无效，无法加入仓库"))
+        }
+        val cleanName = memory.siteName.trim().ifBlank { host }
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val chosenId = if (snap.workspaces.any { it.id == workspaceId }) workspaceId
+            else snap.activeWorkspace?.id ?: "ws-default"
+            val existingWs = snap.workspaces.firstOrNull { it.id == chosenId }
+            if (existingWs != null && existingWs.sites.any { it.host.equals(host, ignoreCase = true) }) {
+                return Result.failure(IllegalStateException("当前仓库已包含该站点"))
+            }
+            if (existingWs != null && existingWs.sites.size >= MAX_SITES_PER_WORKSPACE) {
+                return Result.failure(IllegalStateException("当前仓库已达站点上限 ($MAX_SITES_PER_WORKSPACE)"))
+            }
+            val nowMs = System.currentTimeMillis()
+            val newSiteJson = JSONObject().apply {
+                put("id", "mem-$nowMs-${(host.hashCode() and 0xFFFF)}")
+                put("name", cleanName)
+                put("baseUrl", baseUrl)
+                put("url", baseUrl)
+                put("enabled", true)
+                put("useProxy", memory.useProxy)
+                put("playableVerified", memory.playableVerified)
+                put("searchVerified", memory.searchVerified)
+                put("createdAt", formatIsoUtc(nowMs))
+            }
+            val newSiteItem = parseSingleSiteItem(newSiteJson, 0, 0)
+            val nextWorkspaces = if (existingWs == null) {
+                val wsJson = JSONObject().apply {
+                    put("id", chosenId)
+                    put("label", "综合影视")
+                    put("category", "综合影视")
+                    put("githubRepoName", "cloudstream-custom-repo")
+                    put("config", JSONObject())
+                    put("sites", JSONArray().put(newSiteJson))
+                }
+                context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ACTIVE_WS, chosenId)
+                    .apply()
+                listOf(
+                    NativeWorkspaceItem(
+                        id = chosenId,
+                        label = "综合影视",
+                        category = "综合影视",
+                        githubRepoName = "cloudstream-custom-repo",
+                        config = JSONObject(),
+                        sites = listOf(newSiteItem),
+                        rawJson = wsJson,
+                    ),
+                )
+            } else {
+                snap.workspaces.map { ws ->
+                    if (ws.id != chosenId) ws
+                    else ws.copy(sites = listOf(newSiteItem) + ws.sites)
+                }
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, chosenId))
+        }
+    }
+
     fun updateSiteDetails(
         context: Context,
         workspaceId: String,
@@ -951,6 +1025,103 @@ object NativeStore {
             if (site.optString("cmsApiUrl", "") == cleanApi) return@mutateWorkspaceSite site
             site.put("cmsApiUrl", cleanApi)
             site
+        }
+    }
+
+    /** Atomically persists multiple discovered CMS JSON endpoints in one disk write. */
+    fun saveDiscoveredCmsEndpointsBatch(
+        context: Context,
+        workspaceId: String,
+        endpoints: Map<String, String>,
+    ): NativeAppSnapshot {
+        if (endpoints.isEmpty()) return loadSnapshot(context)
+        val cleaned = HashMap<String, String>(endpoints.size)
+        for ((siteId, rawUrl) in endpoints) {
+            val api = stripCmsQueryParam(rawUrl)
+            if (siteId.isNotBlank() && api.isNotEmpty()) {
+                cleaned[siteId] = api
+            }
+        }
+        if (cleaned.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (ws.id != workspaceId) return@mapIndexed ws
+                var wsChanged = false
+                val nextSites = ws.sites.mapIndexed { siteIdx, site ->
+                    val api = cleaned[site.id]
+                    if (api != null && site.cmsApiUrl != api) {
+                        val copy = copyJsonObject(site.rawJson)
+                        copy.put("cmsApiUrl", api)
+                        wsChanged = true
+                        changed = true
+                        parseSingleSiteItem(copy, wsIdx, siteIdx)
+                    } else {
+                        site
+                    }
+                }
+                if (wsChanged) ws.copy(sites = nextSites) else ws
+            }
+            if (!changed) return snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return patchWorkspacesSnapshot(context, nextWorkspaces)
+        }
+    }
+
+    /** Atomically enables or disables all sites in a workspace with a single disk write. */
+    fun batchSetWorkspaceSitesEnabled(
+        context: Context,
+        workspaceId: String,
+        enabled: Boolean,
+    ): NativeAppSnapshot {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (ws.id != workspaceId) return@mapIndexed ws
+                var wsChanged = false
+                val nextSites = ws.sites.mapIndexed { siteIdx, site ->
+                    if (site.enabled != enabled) {
+                        val copy = copyJsonObject(site.rawJson)
+                        copy.put("enabled", enabled)
+                        wsChanged = true
+                        changed = true
+                        parseSingleSiteItem(copy, wsIdx, siteIdx)
+                    } else {
+                        site
+                    }
+                }
+                if (wsChanged) ws.copy(sites = nextSites) else ws
+            }
+            if (!changed) return snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return patchWorkspacesSnapshot(context, nextWorkspaces)
+        }
+    }
+
+    /** Atomically deletes all disabled sites in a workspace and returns (removedCount, updatedSnapshot). */
+    fun removeDisabledSites(
+        context: Context,
+        workspaceId: String,
+    ): Pair<Int, NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var removed = 0
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                if (ws.id != workspaceId) return@map ws
+                val kept = ws.sites.filter { it.enabled }
+                val diff = ws.sites.size - kept.size
+                if (diff > 0) {
+                    removed += diff
+                    ws.copy(sites = kept)
+                } else {
+                    ws
+                }
+            }
+            if (removed == 0) return 0 to snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return removed to patchWorkspacesSnapshot(context, nextWorkspaces)
         }
     }
 
@@ -1206,76 +1377,84 @@ object NativeStore {
         }
     }
 
+    private fun probeSingleBatchItem(site: NativeSiteItem, globalProxyEnabled: Boolean): NativeBatchProbeItem {
+        val useProxy = site.useProxy || globalProxyEnabled
+        val res = probeSiteUrl(site.baseUrl, useProxy)
+        return NativeBatchProbeItem(
+            siteId = site.id,
+            siteName = site.name,
+            baseUrl = site.baseUrl,
+            ok = res.ok,
+            httpCode = res.httpCode,
+            latencyMs = res.latencyMs,
+            hasCmsHint = res.detectedHints.any { it.contains("CMS", ignoreCase = true) || it.contains("采集", ignoreCase = true) },
+            hasHlsHint = res.detectedHints.any { it.contains("HLS", ignoreCase = true) || it.contains("m3u8", ignoreCase = true) },
+            hasCloudflare = res.detectedHints.any { it.contains("Cloudflare", ignoreCase = true) },
+            sampleM3u8Url = res.sampleM3u8Url,
+            message = res.message,
+        )
+    }
+
     /**
      * Bounded 4-thread concurrent health check across up to 20 enabled sites in the active workspace.
-     * Reuses probeSiteUrl and sorts reachable + fastest sites first.
+     * Supports unverifiedOnly fast-path and skips thread-pool creation when probing a single site.
      */
     fun probeWorkspaceSitesBatch(
         sites: List<NativeSiteItem>,
         globalProxyEnabled: Boolean,
+        unverifiedOnly: Boolean = false,
     ): NativeBatchProbeResult {
-        val targets = sites.filter { it.enabled && it.baseUrl.isNotBlank() }.take(MAX_BATCH_PROBE_SITES)
+        val targets = sites
+            .filter { it.enabled && it.baseUrl.isNotBlank() && (!unverifiedOnly || !it.playableVerified) }
+            .take(MAX_BATCH_PROBE_SITES)
         if (targets.isEmpty()) {
-            return NativeBatchProbeResult(ok = false, message = "当前仓库没有可体检的启用站点")
+            val msg = if (unverifiedOnly) "当前仓库所有启用站点均已验证" else "当前仓库没有可体检的启用站点"
+            return NativeBatchProbeResult(ok = false, message = msg)
         }
-        val pool = Executors.newFixedThreadPool(minOf(4, targets.size))
-        return try {
-            val futures = targets.map { site ->
-                site to pool.submit(
-                    Callable {
-                        val useProxy = site.useProxy || globalProxyEnabled
-                        val res = probeSiteUrl(site.baseUrl, useProxy)
-                        NativeBatchProbeItem(
-                            siteId = site.id,
-                            siteName = site.name,
-                            baseUrl = site.baseUrl,
-                            ok = res.ok,
-                            httpCode = res.httpCode,
-                            latencyMs = res.latencyMs,
-                            hasCmsHint = res.detectedHints.any { it.contains("CMS", ignoreCase = true) || it.contains("采集", ignoreCase = true) },
-                            hasHlsHint = res.detectedHints.any { it.contains("HLS", ignoreCase = true) || it.contains("m3u8", ignoreCase = true) },
-                            hasCloudflare = res.detectedHints.any { it.contains("Cloudflare", ignoreCase = true) },
-                            sampleM3u8Url = res.sampleM3u8Url,
-                            message = res.message,
-                        )
-                    },
-                )
-            }
-            val items = ArrayList<NativeBatchProbeItem>(targets.size)
-            for ((site, fut) in futures) {
-                try {
-                    items.add(fut.get(10L, TimeUnit.SECONDS))
-                } catch (e: Exception) {
-                    fut.cancel(true)
-                    items.add(
-                        NativeBatchProbeItem(
-                            siteId = site.id,
-                            siteName = site.name,
-                            baseUrl = site.baseUrl,
-                            ok = false,
-                            message = "体检超时或失败",
-                        ),
-                    )
+        val items = ArrayList<NativeBatchProbeItem>(targets.size)
+        if (targets.size == 1) {
+            items.add(probeSingleBatchItem(targets[0], globalProxyEnabled))
+        } else {
+            val pool = Executors.newFixedThreadPool(minOf(4, targets.size))
+            try {
+                val futures = targets.map { site ->
+                    site to pool.submit(Callable { probeSingleBatchItem(site, globalProxyEnabled) })
                 }
+                for ((site, fut) in futures) {
+                    try {
+                        items.add(fut.get(10L, TimeUnit.SECONDS))
+                    } catch (e: Exception) {
+                        fut.cancel(true)
+                        items.add(
+                            NativeBatchProbeItem(
+                                siteId = site.id,
+                                siteName = site.name,
+                                baseUrl = site.baseUrl,
+                                ok = false,
+                                message = "体检超时或失败",
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                pool.shutdownNow()
             }
-            val sorted = items.sortedWith(
-                compareByDescending<NativeBatchProbeItem> { it.ok }
-                    .thenByDescending { it.hasCmsHint }
-                    .thenBy { if (it.latencyMs > 0L) it.latencyMs else Long.MAX_VALUE },
-            )
-            val reachable = sorted.count { it.ok }
-            val cmsHits = sorted.count { it.hasCmsHint }
-            NativeBatchProbeResult(
-                ok = reachable > 0,
-                message = "体检完成：${sorted.size} 站 · 可达 $reachable 站 · CMS 提示 $cmsHits 站",
-                probedCount = sorted.size,
-                reachableCount = reachable,
-                cmsHintCount = cmsHits,
-                items = sorted,
-            )
-        } finally {
-            pool.shutdownNow()
         }
+        val sorted = items.sortedWith(
+            compareByDescending<NativeBatchProbeItem> { it.ok }
+                .thenByDescending { it.hasCmsHint }
+                .thenBy { if (it.latencyMs > 0L) it.latencyMs else Long.MAX_VALUE },
+        )
+        val reachable = sorted.count { it.ok }
+        val cmsHits = sorted.count { it.hasCmsHint }
+        return NativeBatchProbeResult(
+            ok = reachable > 0,
+            message = "体检完成：${sorted.size} 站 · 可达 $reachable 站 · CMS 提示 $cmsHits 站",
+            probedCount = sorted.size,
+            reachableCount = reachable,
+            cmsHintCount = cmsHits,
+            items = sorted,
+        )
     }
 
     /** Atomically marks reachable probed sites as verified in one disk write. */
@@ -2447,51 +2626,68 @@ object NativeStore {
             )
         }
         val t0 = System.currentTimeMillis()
-        val poolSize = minOf(4, targets.size)
-        val executor = Executors.newFixedThreadPool(poolSize)
         val directItems = ArrayList<NativeVodSearchItem>()
         val otherItems = ArrayList<NativeVodSearchItem>()
         val discovered = LinkedHashMap<String, String>()
         var hitSites = 0
 
-        try {
-            val futures = targets.map { site ->
-                site to executor.submit(Callable {
-                    searchVodCatalog(
-                        siteName = site.name,
-                        rawBaseUrl = site.baseUrl,
-                        keyword = keyword,
-                        useProxy = site.useProxy || globalProxyEnabled,
-                        cachedCmsApiUrl = site.cmsApiUrl,
-                    )
-                })
+        fun collectResult(site: NativeSiteItem, res: NativeVodSearchResult) {
+            if (!res.ok) return
+            if (res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
+                discovered[site.id] = res.endpointUrl
             }
-            for ((site, future) in futures) {
-                try {
-                    val res = future.get(12L, TimeUnit.SECONDS)
-                    if (res.ok) {
-                        if (res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
-                            discovered[site.id] = res.endpointUrl
-                        }
-                        if (res.items.isNotEmpty()) {
-                            hitSites++
-                            val capPerSite = minOf(res.items.size, 8)
-                            for (i in 0 until capPerSite) {
-                                val vod = res.items[i]
-                                if (vod.playLines.any { it.hasDirectStream }) {
-                                    directItems.add(vod)
-                                } else {
-                                    otherItems.add(vod)
-                                }
-                            }
-                        }
+            if (res.items.isNotEmpty()) {
+                hitSites++
+                val capPerSite = minOf(res.items.size, 8)
+                for (i in 0 until capPerSite) {
+                    val vod = res.items[i]
+                    if (vod.playLines.any { it.hasDirectStream }) {
+                        directItems.add(vod)
+                    } else {
+                        otherItems.add(vod)
                     }
-                } catch (_: Throwable) {
-                    // Skip timed-out or failing site cleanly without failing the whole batch.
                 }
             }
-        } finally {
-            executor.shutdownNow()
+        }
+
+        if (targets.size == 1) {
+            val site = targets[0]
+            try {
+                val res = searchVodCatalog(
+                    siteName = site.name,
+                    rawBaseUrl = site.baseUrl,
+                    keyword = keyword,
+                    useProxy = site.useProxy || globalProxyEnabled,
+                    cachedCmsApiUrl = site.cmsApiUrl,
+                )
+                collectResult(site, res)
+            } catch (_: Throwable) {
+            }
+        } else {
+            val poolSize = minOf(4, targets.size)
+            val executor = Executors.newFixedThreadPool(poolSize)
+            try {
+                val futures = targets.map { site ->
+                    site to executor.submit(Callable {
+                        searchVodCatalog(
+                            siteName = site.name,
+                            rawBaseUrl = site.baseUrl,
+                            keyword = keyword,
+                            useProxy = site.useProxy || globalProxyEnabled,
+                            cachedCmsApiUrl = site.cmsApiUrl,
+                        )
+                    })
+                }
+                for ((site, future) in futures) {
+                    try {
+                        collectResult(site, future.get(12L, TimeUnit.SECONDS))
+                    } catch (_: Throwable) {
+                        // Skip timed-out or failing site cleanly without failing the whole batch.
+                    }
+                }
+            } finally {
+                executor.shutdownNow()
+            }
         }
 
         val merged = ArrayList<NativeVodSearchItem>(directItems.size + otherItems.size)
@@ -2605,6 +2801,8 @@ object NativeStore {
             val size = obj.optString("subtitleFontSize", "md").let {
                 if (it == "sm" || it == "md" || it == "lg") it else "md"
             }
+            val rawSpeed = obj.optDouble("playbackSpeed", 1.0).toFloat()
+            val safeSpeed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.75f, 2.0f) else 1.0f
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -2614,6 +2812,7 @@ object NativeStore {
                 asrLanguage = obj.optString("asrLanguage", "ja").trim().ifBlank { "ja" },
                 vadMode = obj.optString("vadMode", "standard").trim().ifBlank { "standard" },
                 syncOffsetMs = obj.optInt("syncOffsetMs", 0).coerceIn(-2000, 2000),
+                playbackSpeed = safeSpeed,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -2632,6 +2831,11 @@ object NativeStore {
             "md"
         }
         val safeOffset = playerPrefs.syncOffsetMs.coerceIn(-2000, 2000)
+        val safeSpeed = if (playerPrefs.playbackSpeed.isFinite()) {
+            playerPrefs.playbackSpeed.coerceIn(0.75f, 2.0f)
+        } else {
+            1.0f
+        }
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -2641,6 +2845,7 @@ object NativeStore {
             asrLanguage = playerPrefs.asrLanguage.trim().ifBlank { "ja" },
             vadMode = playerPrefs.vadMode.trim().ifBlank { "standard" },
             syncOffsetMs = safeOffset,
+            playbackSpeed = safeSpeed,
         )
         try {
             val obj = JSONObject()
@@ -2652,6 +2857,7 @@ object NativeStore {
                 .put("asrLanguage", clean.asrLanguage)
                 .put("vadMode", clean.vadMode)
                 .put("syncOffsetMs", clean.syncOffsetMs)
+                .put("playbackSpeed", clean.playbackSpeed.toDouble())
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()

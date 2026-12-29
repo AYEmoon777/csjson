@@ -114,15 +114,41 @@ private fun emptySnapshot(): NativeAppSnapshot {
  */
 class NativeMainActivity : ComponentActivity() {
 
+    private val incomingExternalUrlState = mutableStateOf<Pair<Long, String>?>(null)
+
+    private fun extractIncomingHttpUrl(intent: Intent?): String? {
+        if (intent == null) return null
+        val action = intent.action ?: return null
+        val candidate = when (action) {
+            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            else -> null
+        }?.trim() ?: return null
+        val idx = candidate.indexOf("http://", ignoreCase = true)
+            .takeIf { it >= 0 }
+            ?: candidate.indexOf("https://", ignoreCase = true)
+        if (idx < 0) return null
+        val slice = candidate.substring(idx)
+        val end = slice.indexOfFirst { it.isWhitespace() || it == '"' || it == '\'' || it == '>' }
+        val url = (if (end >= 0) slice.substring(0, end) else slice).trim()
+        return url.takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyLightSystemBars(this)
         CrashLogManager.install(this)
         ProxyRouter.init(this)
 
+        extractIncomingHttpUrl(intent)?.let { url ->
+            incomingExternalUrlState.value = System.nanoTime() to url
+        }
+
         setContent {
             StreamForgeLightTheme {
                 NativeMainShell(
+                    incomingExternalUrl = incomingExternalUrlState.value,
+                    onConsumeIncomingUrl = { incomingExternalUrlState.value = null },
                     onOpenInAppBrowser = { url ->
                         val target = url.trim().ifBlank { "https://example.com" }
                         val intent = Intent(this, InAppBrowserActivity::class.java).apply {
@@ -147,6 +173,14 @@ class NativeMainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractIncomingHttpUrl(intent)?.let { url ->
+            incomingExternalUrlState.value = System.nanoTime() to url
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         NativePosterLoader.trimMemory(level)
@@ -155,6 +189,8 @@ class NativeMainActivity : ComponentActivity() {
 
 @Composable
 private fun NativeMainShell(
+    incomingExternalUrl: Pair<Long, String>?,
+    onConsumeIncomingUrl: () -> Unit,
     onOpenInAppBrowser: (url: String) -> Unit,
     onOpenNativeAsrPanel: () -> Unit,
     onBackToWebShell: () -> Unit,
@@ -163,6 +199,7 @@ private fun NativeMainShell(
     val scope = rememberCoroutineScope()
 
     var snapshot by remember { mutableStateOf(NativeStore.getCachedSnapshot() ?: emptySnapshot()) }
+    var prefilledQuickUrl by remember { mutableStateOf<Pair<Long, String>?>(null) }
     var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
@@ -182,6 +219,7 @@ private fun NativeMainShell(
     var showAggregateSearchDialog by remember { mutableStateOf(false) }
     var showImportSourcesDialog by remember { mutableStateOf(false) }
     var showBatchProbeDialog by remember { mutableStateOf(false) }
+    var showPruneDisabledConfirm by remember { mutableStateOf(false) }
     var isCloudSyncing by remember { mutableStateOf(false) }
     var publishingWorkspaceId by remember { mutableStateOf<String?>(null) }
     var cloudSyncTick by remember { mutableStateOf(0) }
@@ -207,6 +245,7 @@ private fun NativeMainShell(
         intent.putExtra(NativeComposePlayerActivity.EXTRA_ASR_LANGUAGE, prefs.asrLanguage)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_VAD_MODE, prefs.vadMode)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS, prefs.syncOffsetMs)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_PLAYBACK_SPEED, prefs.playbackSpeed)
     }
 
     LaunchedEffect(Unit) {
@@ -255,6 +294,10 @@ private fun NativeMainShell(
                     NativeComposePlayerActivity.RESULT_SYNC_OFFSET_MS,
                     playerPrefs.syncOffsetMs,
                 ),
+                playbackSpeed = data.getFloatExtra(
+                    NativeComposePlayerActivity.RESULT_PLAYBACK_SPEED,
+                    playerPrefs.playbackSpeed,
+                ).let { if (it.isFinite()) it.coerceIn(0.75f, 2.0f) else playerPrefs.playbackSpeed },
             )
             if (nextPrefs != playerPrefs) {
                 playerPrefs = nextPrefs
@@ -349,6 +392,31 @@ private fun NativeMainShell(
                     applyPlayerPrefs(this, playerPrefs)
                 }
                 playerLauncher.launch(intent)
+            }
+        }
+    }
+
+    LaunchedEffect(incomingExternalUrl?.first) {
+        val entry = incomingExternalUrl ?: return@LaunchedEffect
+        val url = entry.second.trim()
+        onConsumeIncomingUrl()
+        if (url.isNotEmpty()) {
+            if (NativeStore.isDirectMediaUrl(url)) {
+                val isHls = NativeStore.isHlsStreamUrl(url)
+                launchPlayerWithHistory(
+                    url.substringAfterLast('/').substringBefore('?').ifBlank { "外部直链" },
+                    "外部链接",
+                    url,
+                    url,
+                    "",
+                    "",
+                    isHls,
+                    snapshot.proxyConfig.enabled,
+                )
+            } else {
+                activeTab = NativeTab.EXTRACTOR
+                prefilledQuickUrl = entry
+                statusBanner = "已接收外部链接，可点击「探测」或「嗅探」"
             }
         }
     }
@@ -473,6 +541,8 @@ private fun NativeMainShell(
             when (activeTab) {
                 NativeTab.EXTRACTOR -> NativeExtractorScreen(
                     snapshot = snapshot,
+                    prefilledQuickUrl = prefilledQuickUrl,
+                    onConsumePrefilledUrl = { prefilledQuickUrl = null },
                     isProbingUrl = isProbingUrl,
                     onSelectWorkspace = { wsId ->
                         scope.launch {
@@ -508,6 +578,19 @@ private fun NativeMainShell(
                     },
                     onOpenBatchProbe = {
                         showBatchProbeDialog = true
+                    },
+                    onEnableAllSites = { wsId ->
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.batchSetWorkspaceSitesEnabled(context, wsId, true)
+                            }
+                            snapshot = updated
+                            statusBanner = "已启用当前仓库全部站点"
+                            Toast.makeText(context, "已启用全部站点", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onRequestPruneDisabled = {
+                        showPruneDisabledConfirm = true
                     },
                     onProbeUrl = { rawUrl ->
                         if (!isProbingUrl) {
@@ -586,6 +669,21 @@ private fun NativeMainShell(
                                 NativeStore.toggleMemoryProxy(context, host)
                             }
                             snapshot = updated
+                        }
+                    },
+                    onPromoteMemorySite = { memory ->
+                        val activeWsId = snapshot.activeWorkspace?.id ?: ""
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                NativeStore.addSiteFromMemory(context, activeWsId, memory)
+                            }
+                            res.onSuccess { updated ->
+                                snapshot = updated
+                                statusBanner = "已将「${memory.siteName.ifBlank { memory.host }}」加入当前仓库"
+                                Toast.makeText(context, "已加入当前仓库", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "加入失败", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     onDeleteMemory = { host ->
@@ -1182,11 +1280,8 @@ private fun NativeMainShell(
             onDiscoveredEndpoints = { endpoints ->
                 if (targetWsId.isNotBlank() && endpoints.isNotEmpty()) {
                     scope.launch {
-                        var latest = snapshot
-                        withContext(Dispatchers.IO) {
-                            for ((siteId, apiUrl) in endpoints) {
-                                latest = NativeStore.saveSiteCmsApi(context, targetWsId, siteId, apiUrl)
-                            }
+                        val latest = withContext(Dispatchers.IO) {
+                            NativeStore.saveDiscoveredCmsEndpointsBatch(context, targetWsId, endpoints)
                         }
                         snapshot = latest
                     }
@@ -1283,6 +1378,54 @@ private fun NativeMainShell(
                 if (found != null) {
                     showBatchProbeDialog = false
                     vodSearchSite = found
+                }
+            },
+        )
+    }
+
+    if (showPruneDisabledConfirm && activeWsForSearch != null) {
+        val targetWs = activeWsForSearch
+        val disabledCount = targetWs.sites.count { !it.enabled }
+        AlertDialog(
+            onDismissRequest = { showPruneDisabledConfirm = false },
+            containerColor = StreamForgeLightColors.White,
+            title = {
+                Text(
+                    text = "清理已禁用站点",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+            },
+            text = {
+                Text(
+                    text = "确定从「${targetWs.label}」中移除全部 $disabledCount 个已禁用站点吗？此操作不可撤销。",
+                    fontSize = 12.sp,
+                    color = StreamForgeLightColors.Slate600,
+                )
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Rose600),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = {
+                        showPruneDisabledConfirm = false
+                        scope.launch {
+                            val (removed, updated) = withContext(Dispatchers.IO) {
+                                NativeStore.removeDisabledSites(context, targetWs.id)
+                            }
+                            snapshot = updated
+                            statusBanner = "已清理 $removed 个已禁用站点"
+                            Toast.makeText(context, "已清理 $removed 个站点", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                ) {
+                    Text("确认清理", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPruneDisabledConfirm = false }) {
+                    Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
                 }
             },
         )
@@ -1594,6 +1737,8 @@ private fun NativeTopBar(
 @Composable
 private fun NativeExtractorScreen(
     snapshot: NativeAppSnapshot,
+    prefilledQuickUrl: Pair<Long, String>?,
+    onConsumePrefilledUrl: () -> Unit,
     isProbingUrl: Boolean,
     onSelectWorkspace: (String) -> Unit,
     onOpenBrowser: (String) -> Unit,
@@ -1602,6 +1747,8 @@ private fun NativeExtractorScreen(
     onOpenAggregateSearch: () -> Unit,
     onOpenImportSources: () -> Unit,
     onOpenBatchProbe: () -> Unit,
+    onEnableAllSites: (String) -> Unit,
+    onRequestPruneDisabled: () -> Unit,
     onProbeUrl: (String) -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
@@ -1611,9 +1758,14 @@ private fun NativeExtractorScreen(
     onManageSite: (String, NativeSiteItem) -> Unit,
 ) {
     var quickUrl by remember { mutableStateOf("") }
+    LaunchedEffect(prefilledQuickUrl?.first) {
+        val incoming = prefilledQuickUrl ?: return@LaunchedEffect
+        quickUrl = incoming.second
+        onConsumePrefilledUrl()
+    }
     val isQuickUrlDirectMedia = remember(quickUrl) { NativeStore.isDirectMediaUrl(quickUrl) }
     var siteQuery by remember { mutableStateOf("") }
-    var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy, 3=disabled
+    var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy, 3=disabled, 4=cms
 
     val activeWs = snapshot.activeWorkspace
     val filteredSites by remember(activeWs, siteQuery, siteFilter) {
@@ -1626,6 +1778,7 @@ private fun NativeExtractorScreen(
                     1 -> site.playableVerified
                     2 -> site.useProxy
                     3 -> !site.enabled
+                    4 -> site.cmsApiUrl.isNotBlank()
                     else -> true
                 }
                 if (!filterOk) return@filter false
@@ -1992,15 +2145,41 @@ private fun NativeExtractorScreen(
                         leadingIcon = StreamForgeIcons.Search,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    val siteCounts = remember(activeWs) {
+                        var disabled = 0
+                        var cms = 0
+                        for (s in activeWs.sites) {
+                            if (!s.enabled) disabled++
+                            if (s.cmsApiUrl.isNotBlank()) cms++
+                        }
+                        disabled to cms
+                    }
+                    val disabledCount = siteCounts.first
+                    val cmsCount = siteCounts.second
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         FilterChipPill("全部", active = siteFilter == 0, onClick = { siteFilter = 0 })
+                        if (cmsCount > 0 || siteFilter == 4) {
+                            FilterChipPill("CMS($cmsCount)", active = siteFilter == 4, onClick = { siteFilter = 4 })
+                        }
                         FilterChipPill("已验证", active = siteFilter == 1, onClick = { siteFilter = 1 })
                         FilterChipPill("需代理", active = siteFilter == 2, onClick = { siteFilter = 2 })
                         FilterChipPill("已禁用", active = siteFilter == 3, onClick = { siteFilter = 3 })
+                        if (disabledCount > 0) {
+                            FilterChipPill(
+                                label = "全启用($disabledCount)",
+                                active = false,
+                                onClick = { onEnableAllSites(activeWs.id) },
+                            )
+                            FilterChipPill(
+                                label = "清禁用($disabledCount)",
+                                active = false,
+                                onClick = onRequestPruneDisabled,
+                            )
+                        }
                     }
                 }
             }
@@ -2055,6 +2234,9 @@ private fun NativeExtractorScreen(
                                     if (site.playableVerified) {
                                         SmallTag("已验证", StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
                                     }
+                                    if (site.cmsApiUrl.isNotBlank()) {
+                                        SmallTag("CMS", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                                    }
                                 }
                                 Text(
                                     text = site.summaryLine,
@@ -2108,9 +2290,19 @@ private fun NativeMemoryAndHistoryScreen(
     onRequestClearHistory: () -> Unit,
     onOpenMemorySite: (String) -> Unit,
     onToggleMemoryProxy: (String) -> Unit,
+    onPromoteMemorySite: (NativeMemoryItem) -> Unit,
     onDeleteMemory: (String) -> Unit,
     onRequestClearMemory: () -> Unit,
 ) {
+    val activeWsHostSet = remember(snapshot.activeWorkspace) {
+        val sites = snapshot.activeWorkspace?.sites ?: emptyList()
+        val set = HashSet<String>(sites.size)
+        for (s in sites) {
+            val h = s.host.lowercase(Locale.US)
+            if (h.isNotEmpty()) set.add(h)
+        }
+        set
+    }
     var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
     var historyQuery by remember { mutableStateOf("") }
     var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed
@@ -2149,7 +2341,9 @@ private fun NativeMemoryAndHistoryScreen(
                 if (historyStatusFilter == 2 && !item.completed) return@filter false
                 if (historyStatusFilter == 3 && !item.isHls) return@filter false
                 if (tagKey.isNotEmpty()) {
-                    val hasTag = item.tags.any { it.trim().equals(tagKey, ignoreCase = true) }
+                    val hasTag = item.tags.any {
+                        it.equals(tagKey, ignoreCase = true) || it.trim().equals(tagKey, ignoreCase = true)
+                    }
                     if (!hasTag) return@filter false
                 }
                 q.isEmpty() || item.searchBlob.contains(q)
@@ -2461,6 +2655,24 @@ private fun NativeMemoryAndHistoryScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
+                                    val alreadyInWs = activeWsHostSet.contains(rec.host.lowercase(Locale.US))
+                                    if (!alreadyInWs) {
+                                        Icon(
+                                            imageVector = StreamForgeIcons.Plus,
+                                            contentDescription = "加入当前仓库",
+                                            tint = StreamForgeLightColors.Blue600,
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clickable { onPromoteMemorySite(rec) },
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = StreamForgeIcons.Check,
+                                            contentDescription = "已在当前仓库",
+                                            tint = StreamForgeLightColors.Emerald600,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                    }
                                     Icon(
                                         imageVector = StreamForgeIcons.Network,
                                         contentDescription = if (rec.useProxy) "切换为直连" else "开启代理",
@@ -2980,13 +3192,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 19）",
+                    text = "纯原生无 WebView 架构（Phase 23）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "新增远程/粘贴 sources.json 源站导入器与 4 线程批量站点体检（原子写回已验证状态）；配合快速选集抽屉、字幕偏好持久化与按站代理搜片，零 WebView 完整闭环。",
+                    text = "原生播放器新增左屏上下滑调节亮度、右屏上下滑调节音量（按百分比节流提示、防误触冲突），并持久化保存倍速偏好且跨集/跨会话自动记忆，全程零 WebView。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -4730,7 +4942,13 @@ private fun NativeVodSearchDialog(
     var expandedKey by remember(sessionKey) { mutableStateOf<String?>(null) }
     var selectedLineIndex by remember(sessionKey) { mutableStateOf(0) }
     var showAllEpisodesForKey by remember(sessionKey) { mutableStateOf<String?>(null) }
+    var directStreamOnly by remember(sessionKey) { mutableStateOf(false) }
     var recentKeywords by remember(sessionKey) { mutableStateOf<List<String>>(emptyList()) }
+    val directResultItems = remember(resultItems) {
+        resultItems.filter { vod -> vod.playLines.any { it.hasDirectStream } }
+    }
+    val directCount = directResultItems.size
+    val visibleResultItems = if (!directStreamOnly || directCount == 0) resultItems else directResultItems
 
     LaunchedEffect(sessionKey) {
         recentKeywords = withContext(Dispatchers.IO) {
@@ -4928,7 +5146,17 @@ private fun NativeVodSearchDialog(
                     )
                 }
 
-                if (resultItems.isNotEmpty()) {
+                if (resultItems.isNotEmpty() && directCount > 0 && directCount < resultItems.size) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChipPill("全部(${resultItems.size})", active = !directStreamOnly, onClick = { directStreamOnly = false })
+                        FilterChipPill("仅直链($directCount)", active = directStreamOnly, onClick = { directStreamOnly = true })
+                    }
+                }
+
+                if (visibleResultItems.isNotEmpty()) {
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4936,7 +5164,7 @@ private fun NativeVodSearchDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(
-                            items = resultItems,
+                            items = visibleResultItems,
                             key = { idx, item -> "${item.sourceSiteName}_${item.id}_$idx" },
                         ) { _, item ->
                             val itemKey = "${item.sourceSiteName}_${item.id}"
@@ -5265,11 +5493,16 @@ private fun NativeBatchProbeDialog(
     var isRunning by remember { mutableStateOf(true) }
     var result by remember { mutableStateOf<NativeBatchProbeResult?>(null) }
     var runTick by remember { mutableStateOf(0) }
+    var unverifiedOnly by remember { mutableStateOf(false) }
+    val hasMixedVerification = remember(sites) {
+        val enabled = sites.filter { it.enabled && it.baseUrl.isNotBlank() }
+        enabled.any { it.playableVerified } && enabled.any { !it.playableVerified }
+    }
 
-    LaunchedEffect(runTick) {
+    LaunchedEffect(runTick, unverifiedOnly) {
         isRunning = true
         result = withContext(Dispatchers.IO) {
-            NativeStore.probeWorkspaceSitesBatch(sites, globalProxyEnabled)
+            NativeStore.probeWorkspaceSitesBatch(sites, globalProxyEnabled, unverifiedOnly = unverifiedOnly)
         }
         isRunning = false
     }
@@ -5296,6 +5529,15 @@ private fun NativeBatchProbeDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasMixedVerification) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChipPill("全部启用", active = !unverifiedOnly, onClick = { unverifiedOnly = false })
+                        FilterChipPill("仅测未验", active = unverifiedOnly, onClick = { unverifiedOnly = true })
+                    }
+                }
                 val res = result
                 if (isRunning) {
                     Text(
