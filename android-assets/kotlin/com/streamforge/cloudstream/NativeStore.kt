@@ -1159,7 +1159,19 @@ object NativeStore {
                     message = "检查更新失败（HTTP $code）",
                 )
             }
-            val bodyStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val bodyStr = conn.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                val maxChars = 256 * 1024
+                val buf = CharArray(8192)
+                val sb = StringBuilder(4096)
+                var total = 0
+                while (total < maxChars) {
+                    val n = reader.read(buf, 0, minOf(buf.size, maxChars - total))
+                    if (n == -1) break
+                    sb.append(buf, 0, n)
+                    total += n
+                }
+                sb.toString()
+            }
             val json = JSONObject(bodyStr)
             val tag = json.optString("tag_name", "").trim()
             val name = json.optString("name", tag).ifBlank { tag }

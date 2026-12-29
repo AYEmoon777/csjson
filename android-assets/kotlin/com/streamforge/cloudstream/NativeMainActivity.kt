@@ -2170,13 +2170,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 6）",
+                    text = "纯原生无 WebView 架构（Phase 7）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "全端零 String.format + 大 JSON 预览自动截断保流畅；支持纯原生新建仓库与 14 色标签自定义配色，原版布局与图标保持不变。",
+                    text = "海报查找零重复分配 + 256KB 更新响应防护 + 分享/复制防超限崩溃 + 全端标签色板记忆化；原版布局与图标保持不变。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -2689,7 +2689,9 @@ private fun NativeHistoryManageDialog(
                 ) {
                     NativeStore.PRESET_TAGS.forEach { preset ->
                         val active = item.tags.any { it.equals(preset, ignoreCase = true) }
-                        val palette = NativeStore.resolveTagColorPalette(preset, tagColorMap)
+                        val palette = remember(preset, tagColorMap) {
+                            NativeStore.resolveTagColorPalette(preset, tagColorMap)
+                        }
                         Surface(
                             color = if (active) palette.pillActiveBg else palette.pillBg,
                             border = BorderStroke(
@@ -2726,7 +2728,9 @@ private fun NativeHistoryManageDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         customExisting.forEach { tag ->
-                            val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                            val palette = remember(tag, tagColorMap) {
+                                NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                            }
                             Surface(
                                 color = palette.pillBg,
                                 border = BorderStroke(1.dp, palette.pillBorder),
@@ -3370,18 +3374,30 @@ private fun EmptyCard(title: String, desc: String) {
 }
 
 private fun copyPlainText(context: Context, label: String, body: String) {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, body))
-    Toast.makeText(context, "已复制 $label", Toast.LENGTH_SHORT).show()
+    try {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText(label, body))
+        Toast.makeText(context, "已复制 $label", Toast.LENGTH_SHORT).show()
+    } catch (_: Throwable) {
+        Toast.makeText(context, "复制失败（内容过长或受限）", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun sharePlainText(context: Context, title: String, body: String) {
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_SUBJECT, title)
-        putExtra(Intent.EXTRA_TEXT, body)
+    if (body.length > 250_000) {
+        copyPlainText(context, "$title（内容过大已改为复制）", body)
+        return
     }
-    context.startActivity(Intent.createChooser(intent, title))
+    try {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TEXT, body)
+        }
+        context.startActivity(Intent.createChooser(intent, title))
+    } catch (_: Throwable) {
+        Toast.makeText(context, "分享失败，请改用复制", Toast.LENGTH_SHORT).show()
+    }
 }
 
 private fun openExternalUrl(context: Context, rawUrl: String) {

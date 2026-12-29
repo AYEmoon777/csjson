@@ -7,6 +7,7 @@ import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +57,8 @@ object NativePosterLoader {
     private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
     private val writeCounter = AtomicInteger(0)
     private val prefetchSemaphore = Semaphore(2)
+    @Volatile
+    private var diskDirReady = false
 
     data class CacheStats(
         val ramEntries: Int,
@@ -104,6 +107,7 @@ object NativePosterLoader {
     fun clearAllCaches(context: Context): Int {
         memoryCache.evictAll()
         failedCache.evictAll()
+        diskDirReady = false
         var deleted = 0
         try {
             val diskDir = File(context.applicationContext.cacheDir, DISK_DIR_NAME)
@@ -234,8 +238,11 @@ object NativePosterLoader {
         maxDimPx: Int,
     ): ImageBitmap? {
         val diskDir = File(appCtx.cacheDir, DISK_DIR_NAME)
-        if (!diskDir.exists()) {
-            diskDir.mkdirs()
+        if (!diskDirReady) {
+            if (!diskDir.exists()) {
+                diskDir.mkdirs()
+            }
+            diskDirReady = true
         }
         val fileName = sha256Hex(url) + ".img"
         val diskFile = File(diskDir, fileName)
@@ -282,6 +289,7 @@ object NativePosterLoader {
                 trimDiskCacheIfNeeded(diskDir)
             }
         } catch (_: Throwable) {
+            diskDirReady = false
             // Disk cache failure should never block rendering
         }
 
@@ -429,8 +437,8 @@ fun rememberRemotePoster(
     maxDimPx: Int = 280,
 ): ImageBitmap? {
     val context = LocalContext.current
-    val cleanUrl = url.trim()
-    val cached = NativePosterLoader.getMemoryCached(cleanUrl, maxDimPx)
+    val cleanUrl = remember(url) { url.trim() }
+    val cached = remember(cleanUrl, maxDimPx) { NativePosterLoader.getMemoryCached(cleanUrl, maxDimPx) }
     val state by produceState<ImageBitmap?>(
         initialValue = cached,
         key1 = cleanUrl,
