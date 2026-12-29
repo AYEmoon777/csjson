@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -318,7 +319,7 @@ private fun NativeMainShell(
                 playbackSpeed = data.getFloatExtra(
                     NativeComposePlayerActivity.RESULT_PLAYBACK_SPEED,
                     playerPrefs.playbackSpeed,
-                ).let { if (it.isFinite()) it.coerceIn(0.75f, 2.0f) else playerPrefs.playbackSpeed },
+                ).let { if (it.isFinite()) it.coerceIn(0.5f, 2.0f) else playerPrefs.playbackSpeed },
                 aspectMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_ASPECT_MODE)?.takeIf {
                     it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
                 } ?: playerPrefs.aspectMode,
@@ -441,6 +442,98 @@ private fun NativeMainShell(
         }
     }
 
+    fun resumeHistoryItem(item: NativeWatchHistoryItem) {
+        if (item.streamUrl.isNotBlank()) {
+            scope.launch {
+                val savedPlaylist = withContext(Dispatchers.IO) {
+                    NativeStore.getHistoryPlaylist(context, item.key)
+                }
+                activePlaybackHistoryKey = item.key
+                activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                val headersJson = NativeStore.buildHeadersJson(item)
+                val baseTitle = savedPlaylist?.baseTitle?.ifBlank { item.title } ?: item.title
+                val displayTitle = if (item.episodeLabel.isNotBlank() && !item.title.contains(item.episodeLabel)) {
+                    "${baseTitle} · ${item.episodeLabel}"
+                } else {
+                    item.title
+                }
+                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                    putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
+                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
+                    if (savedPlaylist != null && savedPlaylist.playlistJson.isNotBlank()) {
+                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
+                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, savedPlaylist.episodeIndex)
+                    }
+                    putExtra(
+                        NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
+                        (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L),
+                    )
+                    if (headersJson.isNotEmpty()) {
+                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                    }
+                    applyPlayerPrefs(this, playerPrefs)
+                }
+                playerLauncher.launch(intent)
+            }
+        } else if (item.pageUrl.isNotBlank()) {
+            onOpenInAppBrowser(item.pageUrl)
+        } else if (item.detailUrl.isNotBlank()) {
+            onOpenInAppBrowser(item.detailUrl)
+        } else {
+            Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun playNextHistoryEpisode(item: NativeWatchHistoryItem) {
+        scope.launch {
+            val savedPlaylist = withContext(Dispatchers.IO) {
+                NativeStore.getHistoryPlaylist(context, item.key)
+            }
+            val nextEp = savedPlaylist?.let { NativeStore.resolveNextEpisodeFromPlaylist(it) }
+            if (savedPlaylist == null || nextEp == null) {
+                Toast.makeText(context, "暂无下一集信息", Toast.LENGTH_SHORT).show()
+            } else {
+                val (nextIdx, nextName, nextUrl) = nextEp
+                val nextIsHls = NativeStore.isHlsStreamUrl(nextUrl)
+                val (updated, pMap) = withContext(Dispatchers.IO) {
+                    NativeStore.updateHistoryPlaylistIndex(context, item.key, nextIdx)
+                    val snap = NativeStore.updateWatchProgress(
+                        context = context,
+                        itemKey = item.key,
+                        positionMs = 0L,
+                        durationMs = 0L,
+                        episodeLabel = nextName,
+                        streamUrl = nextUrl,
+                        isHls = nextIsHls,
+                    )
+                    snap to NativeStore.getSavedPlaylistSummaryMap(context)
+                }
+                snapshot = updated
+                playlistSummaryMap = pMap
+                activePlaybackHistoryKey = item.key
+                activePlaybackDurationMs = 0L
+                val headersJson = NativeStore.buildHeadersJson(item)
+                val baseTitle = savedPlaylist.baseTitle.ifBlank { item.title }
+                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                    putExtra(NativeComposePlayerActivity.EXTRA_URL, nextUrl)
+                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, "$baseTitle · $nextName")
+                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, nextIsHls)
+                    putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
+                    putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, nextIdx)
+                    putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, 0L)
+                    if (headersJson.isNotEmpty()) {
+                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                    }
+                    applyPlayerPrefs(this, playerPrefs)
+                }
+                playerLauncher.launch(intent)
+            }
+        }
+    }
+
     LaunchedEffect(incomingExternalUrl?.first) {
         val entry = incomingExternalUrl ?: return@LaunchedEffect
         val url = entry.second.trim()
@@ -486,10 +579,17 @@ private fun NativeMainShell(
                     }
                 }
                 result.onSuccess { msg ->
-                    val reloaded = withContext(Dispatchers.IO) {
-                        NativeStore.loadSnapshot(context, forceReload = true)
+                    val (reloaded, reloadedFavs, reloadedPrefs) = withContext(Dispatchers.IO) {
+                        val snap = NativeStore.loadSnapshot(context, forceReload = true)
+                        Triple(snap, NativeStore.getFavorites(context), NativeStore.getPlayerPrefs(context))
+                    }
+                    val reloadedPMap = withContext(Dispatchers.IO) {
+                        NativeStore.getSavedPlaylistSummaryMap(context)
                     }
                     snapshot = reloaded
+                    favorites = reloadedFavs
+                    playerPrefs = reloadedPrefs
+                    playlistSummaryMap = reloadedPMap
                     statusBanner = msg
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
@@ -611,9 +711,12 @@ private fun NativeMainShell(
             when (activeTab) {
                 NativeTab.EXTRACTOR -> NativeExtractorScreen(
                     snapshot = snapshot,
+                    playlistSummaryMap = playlistSummaryMap,
                     prefilledQuickUrl = prefilledQuickUrl,
                     onConsumePrefilledUrl = { prefilledQuickUrl = null },
                     isProbingUrl = isProbingUrl,
+                    onResumeHistory = { item -> resumeHistoryItem(item) },
+                    onPlayNextHistoryEpisode = { item -> playNextHistoryEpisode(item) },
                     onSelectWorkspace = { wsId ->
                         scope.launch {
                             val updated = withContext(Dispatchers.IO) {
@@ -710,96 +813,8 @@ private fun NativeMainShell(
                     playlistSummaryMap = playlistSummaryMap,
                     favorites = favorites,
                     favoriteKeySet = favoriteKeySet,
-                    onResumeHistory = { item ->
-                        if (item.streamUrl.isNotBlank()) {
-                            scope.launch {
-                                val savedPlaylist = withContext(Dispatchers.IO) {
-                                    NativeStore.getHistoryPlaylist(context, item.key)
-                                }
-                                activePlaybackHistoryKey = item.key
-                                activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
-                                val headersJson = NativeStore.buildHeadersJson(item)
-                                val baseTitle = savedPlaylist?.baseTitle?.ifBlank { item.title } ?: item.title
-                                val displayTitle = if (item.episodeLabel.isNotBlank() && !item.title.contains(item.episodeLabel)) {
-                                    "${baseTitle} · ${item.episodeLabel}"
-                                } else {
-                                    item.title
-                                }
-                                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                                    putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
-                                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
-                                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
-                                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
-                                    if (savedPlaylist != null && savedPlaylist.playlistJson.isNotBlank()) {
-                                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
-                                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, savedPlaylist.episodeIndex)
-                                    }
-                                    putExtra(
-                                        NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
-                                        (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L),
-                                    )
-                                    if (headersJson.isNotEmpty()) {
-                                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
-                                    }
-                                    applyPlayerPrefs(this, playerPrefs)
-                                }
-                                playerLauncher.launch(intent)
-                            }
-                        } else if (item.pageUrl.isNotBlank()) {
-                            onOpenInAppBrowser(item.pageUrl)
-                        } else if (item.detailUrl.isNotBlank()) {
-                            onOpenInAppBrowser(item.detailUrl)
-                        } else {
-                            Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    onPlayNextHistoryEpisode = { item ->
-                        scope.launch {
-                            val savedPlaylist = withContext(Dispatchers.IO) {
-                                NativeStore.getHistoryPlaylist(context, item.key)
-                            }
-                            val nextEp = savedPlaylist?.let { NativeStore.resolveNextEpisodeFromPlaylist(it) }
-                            if (savedPlaylist == null || nextEp == null) {
-                                Toast.makeText(context, "暂无下一集信息", Toast.LENGTH_SHORT).show()
-                            } else {
-                                val (nextIdx, nextName, nextUrl) = nextEp
-                                val nextIsHls = NativeStore.isHlsStreamUrl(nextUrl)
-                                val (updated, pMap) = withContext(Dispatchers.IO) {
-                                    NativeStore.updateHistoryPlaylistIndex(context, item.key, nextIdx)
-                                    val snap = NativeStore.updateWatchProgress(
-                                        context = context,
-                                        itemKey = item.key,
-                                        positionMs = 0L,
-                                        durationMs = 0L,
-                                        episodeLabel = nextName,
-                                        streamUrl = nextUrl,
-                                        isHls = nextIsHls,
-                                    )
-                                    snap to NativeStore.getSavedPlaylistSummaryMap(context)
-                                }
-                                snapshot = updated
-                                playlistSummaryMap = pMap
-                                activePlaybackHistoryKey = item.key
-                                activePlaybackDurationMs = 0L
-                                val headersJson = NativeStore.buildHeadersJson(item)
-                                val baseTitle = savedPlaylist.baseTitle.ifBlank { item.title }
-                                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                                    putExtra(NativeComposePlayerActivity.EXTRA_URL, nextUrl)
-                                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, "$baseTitle · $nextName")
-                                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
-                                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, nextIsHls)
-                                    putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
-                                    putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, nextIdx)
-                                    putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, 0L)
-                                    if (headersJson.isNotEmpty()) {
-                                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
-                                    }
-                                    applyPlayerPrefs(this, playerPrefs)
-                                }
-                                playerLauncher.launch(intent)
-                            }
-                        }
-                    },
+                    onResumeHistory = { item -> resumeHistoryItem(item) },
+                    onPlayNextHistoryEpisode = { item -> playNextHistoryEpisode(item) },
                     onToggleHistoryFavorite = { item ->
                         scope.launch {
                             val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
@@ -1138,10 +1153,17 @@ private fun NativeMainShell(
                                     }
                                     cloudSyncStatus = res.ok to res.message
                                     if (res.ok) {
-                                        val reloaded = withContext(Dispatchers.IO) {
-                                            NativeStore.loadSnapshot(context, forceReload = true)
+                                        val (reloaded, reloadedFavs, reloadedPrefs) = withContext(Dispatchers.IO) {
+                                            val snap = NativeStore.loadSnapshot(context, forceReload = true)
+                                            Triple(snap, NativeStore.getFavorites(context), NativeStore.getPlayerPrefs(context))
+                                        }
+                                        val reloadedPMap = withContext(Dispatchers.IO) {
+                                            NativeStore.getSavedPlaylistSummaryMap(context)
                                         }
                                         snapshot = reloaded
+                                        favorites = reloadedFavs
+                                        playerPrefs = reloadedPrefs
+                                        playlistSummaryMap = reloadedPMap
                                         cloudSyncTick++
                                     }
                                     Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
@@ -1274,6 +1296,20 @@ private fun NativeMainShell(
                         NativeStore.toggleSiteProxy(context, wsId, site.id)
                     }
                     snapshot = updated
+                }
+            },
+            onPinToTop = {
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.pinSiteToTop(context, wsId, site.id)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingSitePair = null
+                        Toast.makeText(context, "已置顶站点「${site.name}」", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "置顶失败", Toast.LENGTH_SHORT).show()
+                    }
                 }
             },
             onDuplicate = {
@@ -2059,9 +2095,12 @@ private fun NativeTopBar(
 @Composable
 private fun NativeExtractorScreen(
     snapshot: NativeAppSnapshot,
+    playlistSummaryMap: Map<String, Pair<Int, Int>>,
     prefilledQuickUrl: Pair<Long, String>?,
     onConsumePrefilledUrl: () -> Unit,
     isProbingUrl: Boolean,
+    onResumeHistory: (NativeWatchHistoryItem) -> Unit,
+    onPlayNextHistoryEpisode: (NativeWatchHistoryItem) -> Unit,
     onSelectWorkspace: (String) -> Unit,
     onOpenBrowser: (String) -> Unit,
     onPlayDirectUrl: (String) -> Unit,
@@ -2089,23 +2128,41 @@ private fun NativeExtractorScreen(
     val isQuickUrlDirectMedia = remember(quickUrl) { NativeStore.isDirectMediaUrl(quickUrl) }
     var siteQuery by remember { mutableStateOf("") }
     var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy, 3=disabled, 4=cms
+    var siteSortMode by remember { mutableStateOf(0) } // 0=default, 1=verified/cms first, 2=name A-Z
+
+    val quickResumeItem = remember(snapshot.watchHistory) {
+        snapshot.watchHistory.firstOrNull { !it.completed && it.streamUrl.isNotBlank() }
+            ?: snapshot.watchHistory.firstOrNull { it.streamUrl.isNotBlank() }
+    }
 
     val activeWs = snapshot.activeWorkspace
-    val filteredSites by remember(activeWs, siteQuery, siteFilter) {
+    val filteredSites by remember(activeWs, siteQuery, siteFilter, siteSortMode) {
         derivedStateOf {
             val all = activeWs?.sites ?: emptyList()
             val q = siteQuery.trim().lowercase(Locale.US)
-            if (q.isEmpty() && siteFilter == 0) return@derivedStateOf all
-            all.filter { site ->
-                val filterOk = when (siteFilter) {
-                    1 -> site.playableVerified
-                    2 -> site.useProxy
-                    3 -> !site.enabled
-                    4 -> site.cmsApiUrl.isNotBlank()
-                    else -> true
+            val baseList = if (q.isEmpty() && siteFilter == 0) {
+                all
+            } else {
+                all.filter { site ->
+                    val filterOk = when (siteFilter) {
+                        1 -> site.playableVerified
+                        2 -> site.useProxy
+                        3 -> !site.enabled
+                        4 -> site.cmsApiUrl.isNotBlank()
+                        else -> true
+                    }
+                    if (!filterOk) return@filter false
+                    q.isEmpty() || site.searchBlob.contains(q)
                 }
-                if (!filterOk) return@filter false
-                q.isEmpty() || site.searchBlob.contains(q)
+            }
+            when (siteSortMode) {
+                1 -> baseList.sortedWith(
+                    compareByDescending<NativeSiteItem> { it.enabled }
+                        .thenByDescending { it.playableVerified }
+                        .thenByDescending { it.cmsApiUrl.isNotBlank() }
+                )
+                2 -> baseList.sortedBy { it.name.lowercase(Locale.US) }
+                else -> baseList
             }
         }
     }
@@ -2170,6 +2227,145 @@ private fun NativeExtractorScreen(
                                 tint = StreamForgeLightColors.Slate600,
                                 modifier = Modifier.size(14.dp),
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (quickResumeItem != null) {
+            item(key = "quick-resume-card", contentType = "quick-resume") {
+                val resumePoster = rememberRemotePoster(
+                    url = quickResumeItem.posterUrl,
+                    referer = quickResumeItem.referer.ifBlank { quickResumeItem.detailUrl.ifBlank { quickResumeItem.pageUrl } },
+                    useProxy = quickResumeItem.useProxy,
+                    maxDimPx = 180,
+                )
+                val pInfo = playlistSummaryMap[quickResumeItem.key]
+                val hasNextEp = pInfo != null && pInfo.second > 1 && pInfo.first >= 0 && pInfo.first + 1 < pInfo.second
+                val pct = (quickResumeItem.progressRatio * 100.0).toInt().coerceIn(0, 100)
+                Surface(
+                    color = StreamForgeLightColors.White,
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onResumeHistory(quickResumeItem) },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(width = 44.dp, height = 58.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(StreamForgeLightColors.Slate100),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (resumePoster != null) {
+                                Image(
+                                    bitmap = resumePoster,
+                                    contentDescription = quickResumeItem.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Play,
+                                    contentDescription = null,
+                                    tint = StreamForgeLightColors.Blue600,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Surface(
+                                    color = StreamForgeLightColors.Blue50,
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(
+                                        text = "继续观看",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = StreamForgeLightColors.Blue700,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                                if (quickResumeItem.episodeLabel.isNotBlank()) {
+                                    Text(
+                                        text = quickResumeItem.episodeLabel,
+                                        fontSize = 10.sp,
+                                        color = StreamForgeLightColors.Slate500,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = quickResumeItem.title,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Slate900,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${quickResumeItem.siteName.ifBlank { "直连" }} · ${NativeStore.formatDurationClock(quickResumeItem.currentTimeSeconds)} (${pct}%)",
+                                fontSize = 10.5.sp,
+                                color = StreamForgeLightColors.Slate500,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(StreamForgeLightColors.Slate200),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction = quickResumeItem.progressRatio.toFloat().coerceIn(0.02f, 1f))
+                                        .fillMaxHeight()
+                                        .background(StreamForgeLightColors.Blue600),
+                                )
+                            }
+                        }
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            Button(
+                                onClick = { onResumeHistory(quickResumeItem) },
+                                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text("续播", fontSize = 11.sp)
+                            }
+                            if (hasNextEp) {
+                                OutlinedButton(
+                                    onClick = { onPlayNextHistoryEpisode(quickResumeItem) },
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(28.dp),
+                                ) {
+                                    Text("下集", fontSize = 10.5.sp, color = StreamForgeLightColors.Blue700)
+                                }
+                            }
                         }
                     }
                 }
@@ -2491,6 +2687,29 @@ private fun NativeExtractorScreen(
                         FilterChipPill("已验证", active = siteFilter == 1, onClick = { siteFilter = 1 })
                         FilterChipPill("需代理", active = siteFilter == 2, onClick = { siteFilter = 2 })
                         FilterChipPill("已禁用", active = siteFilter == 3, onClick = { siteFilter = 3 })
+                        val siteSortLabel = when (siteSortMode) {
+                            1 -> "排序:可播优先"
+                            2 -> "排序:名称"
+                            else -> "排序:默认"
+                        }
+                        Surface(
+                            color = if (siteSortMode != 0) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate100,
+                            border = BorderStroke(
+                                1.dp,
+                                if (siteSortMode != 0) StreamForgeLightColors.Blue200 else StreamForgeLightColors.Slate200,
+                            ),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { siteSortMode = (siteSortMode + 1) % 3 },
+                        ) {
+                            Text(
+                                text = siteSortLabel,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (siteSortMode != 0) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate700,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                maxLines = 1,
+                            )
+                        }
                         if (disabledCount > 0) {
                             FilterChipPill(
                                 label = "全启用($disabledCount)",
@@ -2662,13 +2881,19 @@ private fun NativeMemoryAndHistoryScreen(
     var historySortMode by remember { mutableStateOf(0) } // 0=recent, 1=progress, 2=title
     var selectedTag by remember { mutableStateOf<String?>(null) }
     var favQuery by remember { mutableStateOf("") }
+    var favSortMode by remember { mutableStateOf(0) } // 0=recent, 1=title, 2=episodes
     var memoryQuery by remember { mutableStateOf("") }
     var memoryFilter by remember { mutableStateOf(0) } // 0=all, 1=playable, 2=proxy
 
-    val filteredFavorites by remember(favorites, favQuery) {
+    val filteredFavorites by remember(favorites, favQuery, favSortMode) {
         derivedStateOf {
             val q = favQuery.trim().lowercase(Locale.US)
-            if (q.isEmpty()) favorites else favorites.filter { it.searchBlob.contains(q) }
+            val baseList = if (q.isEmpty()) favorites else favorites.filter { it.searchBlob.contains(q) }
+            when (favSortMode) {
+                1 -> baseList.sortedBy { it.title.lowercase(Locale.US) }
+                2 -> baseList.sortedByDescending { it.episodeCount }
+                else -> baseList
+            }
         }
     }
 
@@ -2713,7 +2938,7 @@ private fun NativeMemoryAndHistoryScreen(
                 }
             }
             when (historySortMode) {
-                1 -> baseList.sortedByDescending { it.progressPercent }
+                1 -> baseList.sortedByDescending { it.progressRatio }
                 2 -> baseList.sortedBy { it.title.lowercase(Locale.US) }
                 else -> baseList
             }
@@ -2985,6 +3210,85 @@ private fun NativeMemoryAndHistoryScreen(
                                 fontWeight = FontWeight.Medium,
                                 color = StreamForgeLightColors.Rose700,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+                if (favorites.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val favSortLabel = when (favSortMode) {
+                            1 -> "排序:片名"
+                            2 -> "排序:集数"
+                            else -> "排序:最近"
+                        }
+                        Surface(
+                            color = if (favSortMode != 0) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate100,
+                            border = BorderStroke(
+                                1.dp,
+                                if (favSortMode != 0) StreamForgeLightColors.Blue200 else StreamForgeLightColors.Slate200,
+                            ),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { favSortMode = (favSortMode + 1) % 3 },
+                        ) {
+                            Text(
+                                text = favSortLabel,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (favSortMode != 0) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(
+                            color = StreamForgeLightColors.Blue50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable {
+                                val text = NativeStore.buildFavoritesShareText(filteredFavorites)
+                                if (text.isNotEmpty()) {
+                                    copyPlainText(context, "我的收藏片单", text)
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = "复制片单",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                        Surface(
+                            color = StreamForgeLightColors.Emerald50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable {
+                                val text = NativeStore.buildFavoritesShareText(filteredFavorites)
+                                if (text.isNotEmpty()) {
+                                    try {
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_SUBJECT, "我的收藏片单")
+                                            putExtra(Intent.EXTRA_TEXT, text)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "分享收藏片单"))
+                                    } catch (_: Throwable) {
+                                        copyPlainText(context, "我的收藏片单", text)
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = "分享片单",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Emerald700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
                     }
@@ -3913,13 +4217,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 28）",
+                    text = "纯原生无 WebView 架构（Phase 29）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "新增「我的收藏」片单（支持搜片/历史一键收藏与全集连播）、站点复制/跨库移动/一键去重，以及播放器自定义跳过片头时长、A-B 片段复读与内嵌音轨/字幕轨切换。",
+                    text = "新增首页「继续观看」极速续播卡、站点排序与置顶、收藏片单排序与复制/分享、统一备份含收藏与播放偏好，以及播放器 0.5× 慢放/倍速直选/快捷跳转与流重连刷新。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -4369,6 +4673,7 @@ private fun NativeSiteManageDialog(
     onSaveDetails: (name: String, baseUrl: String) -> Unit,
     onToggleEnabled: () -> Unit,
     onToggleProxy: () -> Unit,
+    onPinToTop: () -> Unit = {},
     onDuplicate: () -> Unit = {},
     onMoveToWorkspace: (NativeWorkspaceItem) -> Unit = {},
     onDelete: () -> Unit,
@@ -4498,22 +4803,33 @@ private fun NativeSiteManageDialog(
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text("打开浏览", fontSize = 12.sp)
+                        Text("打开浏览", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onPinToTop,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text("置顶", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700)
                     }
                     OutlinedButton(
                         onClick = onDuplicate,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text("复制", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                        Text("复制", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                     }
                     OutlinedButton(
                         onClick = onDelete,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
                         shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text("删除", fontSize = 12.sp, color = StreamForgeLightColors.Rose600)
+                        Text("删除", fontSize = 11.5.sp, color = StreamForgeLightColors.Rose600)
                     }
                 }
             }

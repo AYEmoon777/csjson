@@ -347,7 +347,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
             intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0)
         )
         val rawSpeedExtra = intent.getFloatExtra(EXTRA_PLAYBACK_SPEED, 1.0f)
-        playbackSpeedState.floatValue = if (rawSpeedExtra.isFinite()) rawSpeedExtra.coerceIn(0.75f, 2.0f) else 1.0f
+        playbackSpeedState.floatValue = if (rawSpeedExtra.isFinite()) rawSpeedExtra.coerceIn(0.5f, 2.0f) else 1.0f
         aspectModeState.value = intent.getStringExtra(EXTRA_ASPECT_MODE)?.takeIf {
             it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
         } ?: "fit"
@@ -462,7 +462,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     engineLabel = engineLabelState.value,
                     initialPlaybackSpeed = playbackSpeedState.floatValue,
                     onPlaybackSpeedChange = { next ->
-                        playbackSpeedState.floatValue = if (next.isFinite()) next.coerceIn(0.75f, 2.0f) else 1.0f
+                        playbackSpeedState.floatValue = if (next.isFinite()) next.coerceIn(0.5f, 2.0f) else 1.0f
                     },
                     initialAspectMode = aspectModeState.value,
                     onAspectModeChange = { next ->
@@ -477,6 +477,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     onGetVolumeLevel = { readVolumeLevel() },
                     onSetVolumeLevel = { level -> applyVolumeLevel(level) },
                     onCopyStreamUrl = { copyCurrentStreamUrl() },
+                    onReloadStream = { reloadCurrentStream() },
                     streamUrl = currentStreamUrl,
                     isHlsStream = currentIsHls,
                     onOpenExternalPlayer = { openInExternalPlayer() },
@@ -797,6 +798,28 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
+    /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls. */
+    private fun reloadCurrentStream() {
+        val player = exoPlayer ?: return
+        val httpFactory = cachedHttpFactory ?: return
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return
+        val resumePos = max(0L, player.currentPosition)
+        try {
+            player.setSeekParameters(if (currentIsHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            player.setPlaybackSpeed(playbackSpeedState.floatValue)
+            player.setMediaSource(buildMediaSource(url, currentIsHls, httpFactory))
+            if (resumePos > 0L) {
+                player.seekTo(resumePos)
+            }
+            player.playWhenReady = true
+            player.prepare()
+            subtitleEngine?.onSeek()
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "reloadCurrentStream", t, Thread.currentThread().name)
+        }
+    }
+
     private fun parsePlaylistJson(raw: String?): List<PlaylistEpisode> {
         if (raw.isNullOrBlank()) return emptyList()
         return try {
@@ -903,6 +926,7 @@ private fun NativeComposePlayerScreen(
     onGetVolumeLevel: () -> Float = { 0.5f },
     onSetVolumeLevel: (Float) -> Unit = {},
     onCopyStreamUrl: () -> Boolean = { false },
+    onReloadStream: () -> Unit = {},
     streamUrl: String = "",
     isHlsStream: Boolean = false,
     onOpenExternalPlayer: () -> Boolean = { false },
@@ -1670,7 +1694,7 @@ private fun NativeComposePlayerScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+                                val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f)
                                 val idx = speeds.indexOfFirst { kotlin.math.abs(it - speed) < 0.05f }
                                 val next = speeds[(idx + 1) % speeds.size]
                                 speed = next
@@ -2295,6 +2319,68 @@ private fun NativeComposePlayerScreen(
                         )
                     }
                     HorizontalDivider()
+                    // Playback speed direct preset chips (including 0.5x slow-mo & 1.75x)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "播放倍速：${speed}×",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f).forEach { rate ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(speed - rate) < 0.05f,
+                                    onClick = {
+                                        speed = rate
+                                        player.setPlaybackSpeed(rate)
+                                        onPlaybackSpeedChange(rate)
+                                        seekToast = "播放倍速：${rate}×"
+                                    },
+                                    label = { Text("${rate}×") },
+                                )
+                            }
+                        }
+                    }
+                    // Quick seek jump chips
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "快捷进度跳转",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(
+                                -30 to "-30s",
+                                -10 to "-10s",
+                                10 to "+10s",
+                                30 to "+30s",
+                                introSkipSec to "+${introSkipSec}s",
+                            ).forEach { (deltaSec, chipLabel) ->
+                                FilterChip(
+                                    selected = false,
+                                    onClick = {
+                                        val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                        val target = (player.currentPosition + deltaSec * 1000L).coerceIn(0L, maxDur)
+                                        player.seekTo(target)
+                                        subtitleEngine.onSeek()
+                                        positionMs = target
+                                        seekToast = "已跳转 $chipLabel"
+                                    },
+                                    label = { Text(chipLabel) },
+                                )
+                            }
+                        }
+                    }
                     // Intro skip duration selector
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
@@ -2508,6 +2594,17 @@ private fun NativeComposePlayerScreen(
                             },
                         ) {
                             Text("复制流地址")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                playbackError = ""
+                                isBuffering = true
+                                seekToast = "正在重连刷新流..."
+                                showInfoSheet = false
+                                onReloadStream()
+                            },
+                        ) {
+                            Text("重连刷新")
                         }
                         OutlinedButton(
                             onClick = {

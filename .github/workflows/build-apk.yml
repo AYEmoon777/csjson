@@ -777,14 +777,23 @@ jobs:
           set -euo pipefail
           export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
           build_ok=0
+          compile_err=0
           for attempt in 1 2 3; do
             echo "Running ./gradlew assembleDebug (attempt ${attempt}/3)..."
             extra_flags=""
             if [ "$attempt" -eq 3 ]; then
               extra_flags="--refresh-dependencies"
             fi
-            if ./gradlew assembleDebug --no-daemon --stacktrace $extra_flags; then
+            if ./gradlew assembleDebug --no-daemon --stacktrace $extra_flags 2>&1 | tee /tmp/gradle-debug.log; then
               build_ok=1
+              break
+            fi
+            if grep -Eq "^e: file://|Compilation error|error: cannot find symbol" /tmp/gradle-debug.log; then
+              compile_err=1
+              grep -E "^e: file://|error: " /tmp/gradle-debug.log | head -n 20 | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              echo "Detected Kotlin/Java compilation error; aborting retries immediately."
               break
             fi
             if [ "$attempt" -lt 3 ]; then
@@ -793,7 +802,11 @@ jobs:
             fi
           done
           if [ "$build_ok" -ne 1 ]; then
-            echo "::error::Gradle assembleDebug failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            if [ "$compile_err" -eq 1 ]; then
+              echo "::error::Gradle assembleDebug failed due to Kotlin/Java compilation error (see compiler errors above)."
+            else
+              echo "::error::Gradle assembleDebug failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            fi
             exit 1
           fi
           BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
@@ -864,14 +877,23 @@ jobs:
           export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
 
           build_ok=0
+          compile_err=0
           for attempt in 1 2 3; do
             echo "Running ./gradlew assembleRelease (attempt ${attempt}/3)..."
             extra_flags=""
             if [ "$attempt" -eq 3 ]; then
               extra_flags="--refresh-dependencies"
             fi
-            if ./gradlew assembleRelease --no-daemon --stacktrace $extra_flags; then
+            if ./gradlew assembleRelease --no-daemon --stacktrace $extra_flags 2>&1 | tee /tmp/gradle-release.log; then
               build_ok=1
+              break
+            fi
+            if grep -Eq "^e: file://|Compilation error|error: cannot find symbol" /tmp/gradle-release.log; then
+              compile_err=1
+              grep -E "^e: file://|error: " /tmp/gradle-release.log | head -n 20 | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              echo "Detected Kotlin/Java compilation error; aborting retries immediately."
               break
             fi
             if [ "$attempt" -lt 3 ]; then
@@ -880,7 +902,11 @@ jobs:
             fi
           done
           if [ "$build_ok" -ne 1 ]; then
-            echo "::error::Gradle assembleRelease failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            if [ "$compile_err" -eq 1 ]; then
+              echo "::error::Gradle assembleRelease failed due to Kotlin/Java compilation error (see compiler errors above)."
+            else
+              echo "::error::Gradle assembleRelease failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            fi
             exit 1
           fi
 

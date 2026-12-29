@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 28）</span>
+              <span>纯原生无 WebView 界面（Phase 29）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              新增纯原生「我的收藏」片单（支持搜片/历史一键收藏与全集续播）、站点复制/跨库移动/一键去重，以及播放器自定义跳过片头时长、A-B 片段复读与内嵌音轨/字幕轨切换。
+              新增首页「继续观看」极速续播卡、站点排序与置顶、收藏片单排序与复制/分享、统一备份含收藏与播放偏好，以及播放器 0.5× 慢放/倍速直选/快捷跳转与流重连刷新。
             </p>
           </div>
           <button

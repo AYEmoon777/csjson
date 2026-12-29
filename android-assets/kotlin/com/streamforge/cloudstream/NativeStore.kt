@@ -1334,6 +1334,34 @@ object NativeStore {
         }
     }
 
+    /** Pins a site to index 0 of its workspace so favorite sources stay at the top. */
+    fun pinSiteToTop(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+    ): Result<NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val ws = snap.workspaces.firstOrNull { it.id == workspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到目标仓库"))
+            val idx = ws.sites.indexOfFirst { it.id == siteId }
+            if (idx < 0) return Result.failure(IllegalArgumentException("未找到目标站点"))
+            if (idx == 0) return Result.success(snap)
+            val target = ws.sites[idx]
+            val reordered = ArrayList<NativeSiteItem>(ws.sites.size)
+            reordered.add(target)
+            for (i in ws.sites.indices) {
+                if (i != idx) reordered.add(ws.sites[i])
+            }
+            val nextWorkspaces = snap.workspaces.map { item ->
+                if (item.id == workspaceId) item.copy(sites = reordered) else item
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "SITE", "置顶站点：${target.name}")
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
+        }
+    }
+
     fun updateSiteDetails(
         context: Context,
         workspaceId: String,
@@ -2395,6 +2423,45 @@ object NativeStore {
         val memArr = JSONArray()
         for (m in snap.memoryRecords) memArr.put(m.rawJson)
 
+        val favs = getFavorites(context)
+        val favArr = JSONArray()
+        for (f in favs) {
+            favArr.put(
+                JSONObject().apply {
+                    put("key", f.key)
+                    put("title", f.title)
+                    put("posterUrl", f.posterUrl)
+                    put("siteName", f.siteName)
+                    put("baseUrl", f.baseUrl)
+                    put("vodId", f.vodId)
+                    put("remarks", f.remarks)
+                    put("typeName", f.typeName)
+                    put("year", f.year)
+                    put("streamUrl", f.streamUrl)
+                    put("episodeLabel", f.episodeLabel)
+                    put("isHls", f.isHls)
+                    put("useProxy", f.useProxy)
+                    put("playlistJson", f.playlistJson)
+                    put("episodeCount", f.episodeCount)
+                    put("addedAtMs", f.addedAtMs)
+                }
+            )
+        }
+        val pPrefs = getPlayerPrefs(context)
+        val prefsObj = JSONObject().apply {
+            put("subtitleEnabled", pPrefs.subtitleEnabled)
+            put("subtitleMode", pPrefs.subtitleMode)
+            put("subtitleFontSize", pPrefs.subtitleFontSize)
+            put("karaokeEnabled", pPrefs.karaokeEnabled)
+            put("localModel", pPrefs.localModel)
+            put("asrLanguage", pPrefs.asrLanguage)
+            put("vadMode", pPrefs.vadMode)
+            put("syncOffsetMs", pPrefs.syncOffsetMs)
+            put("playbackSpeed", pPrefs.playbackSpeed.toDouble())
+            put("aspectMode", pPrefs.aspectMode)
+            put("introSkipSec", pPrefs.introSkipSec)
+        }
+
         val iso = formatIsoUtc(System.currentTimeMillis())
 
         return JSONObject().apply {
@@ -2411,10 +2478,13 @@ object NativeStore {
                     put("repoCount", wsArr.length())
                     put("siteCount", siteCount)
                     put("memoryCount", memArr.length())
+                    put("favoritesCount", favArr.length())
                 }
             )
             put("workspaces", wsArr)
             put("memoryRecords", memArr)
+            put("nativeFavorites", favArr)
+            put("nativePlayerPrefs", prefsObj)
         }.toString(2)
     }
 
@@ -2427,6 +2497,8 @@ object NativeStore {
                 var importedSites = 0
                 var importedMemories = 0
                 var importedHistory = 0
+                var importedFavorites = 0
+                var importedPrefs = false
 
                 val wsInput = root.optJSONArray("workspaces")
                 if (wsInput != null && wsInput.length() > 0) {
@@ -2477,14 +2549,61 @@ object NativeStore {
                     }
                 }
 
+                val favInput = root.optJSONArray("nativeFavorites")
+                if (favInput != null && favInput.length() > 0) {
+                    val incoming = ArrayList<NativeFavoriteItem>(minOf(favInput.length(), MAX_FAVORITES))
+                    val seen = HashSet<String>(favInput.length())
+                    for (i in 0 until favInput.length()) {
+                        if (incoming.size >= MAX_FAVORITES) break
+                        val obj = favInput.optJSONObject(i) ?: continue
+                        val parsed = parseFavoriteItem(obj) ?: continue
+                        if (seen.add(parsed.key)) incoming.add(parsed)
+                    }
+                    if (incoming.isNotEmpty()) {
+                        val existing = getFavorites(context)
+                        val merged = ArrayList<NativeFavoriteItem>(minOf(incoming.size + existing.size, MAX_FAVORITES))
+                        merged.addAll(incoming)
+                        for (old in existing) {
+                            if (merged.size >= MAX_FAVORITES) break
+                            if (seen.add(old.key)) merged.add(old)
+                        }
+                        persistFavoritesLocked(context, merged)
+                        importedFavorites = incoming.size
+                    }
+                }
+
+                val prefInput = root.optJSONObject("nativePlayerPrefs")
+                if (prefInput != null) {
+                    val curPrefs = getPlayerPrefs(context)
+                    savePlayerPrefs(
+                        context,
+                        NativePlayerPrefs(
+                            subtitleEnabled = prefInput.optBoolean("subtitleEnabled", curPrefs.subtitleEnabled),
+                            subtitleMode = prefInput.optString("subtitleMode", curPrefs.subtitleMode),
+                            subtitleFontSize = prefInput.optString("subtitleFontSize", curPrefs.subtitleFontSize),
+                            karaokeEnabled = prefInput.optBoolean("karaokeEnabled", curPrefs.karaokeEnabled),
+                            localModel = prefInput.optString("localModel", curPrefs.localModel),
+                            asrLanguage = prefInput.optString("asrLanguage", curPrefs.asrLanguage),
+                            vadMode = prefInput.optString("vadMode", curPrefs.vadMode),
+                            syncOffsetMs = prefInput.optInt("syncOffsetMs", curPrefs.syncOffsetMs),
+                            playbackSpeed = prefInput.optDouble("playbackSpeed", curPrefs.playbackSpeed.toDouble()).toFloat(),
+                            aspectMode = prefInput.optString("aspectMode", curPrefs.aspectMode),
+                            introSkipSec = prefInput.optInt("introSkipSec", curPrefs.introSkipSec),
+                        ),
+                    )
+                    importedPrefs = true
+                }
+
                 cachedSnapshot = null
-                if (importedRepos == 0 && importedMemories == 0 && importedHistory == 0) {
-                    return Result.failure(IllegalArgumentException("未在文件中识别到有效的仓库、记忆库或观看历史数据"))
+                if (importedRepos == 0 && importedMemories == 0 && importedHistory == 0 && importedFavorites == 0 && !importedPrefs) {
+                    return Result.failure(IllegalArgumentException("未在文件中识别到有效的仓库、记忆库、收藏或观看历史数据"))
                 }
                 val parts = mutableListOf<String>()
                 if (importedRepos > 0) parts.add("$importedRepos 个仓库（$importedSites 站）")
                 if (importedMemories > 0) parts.add("$importedMemories 条记忆")
                 if (importedHistory > 0) parts.add("$importedHistory 条历史")
+                if (importedFavorites > 0) parts.add("$importedFavorites 部收藏")
+                if (importedPrefs) parts.add("播放偏好")
                 Result.success("已导入 " + parts.joinToString("、"))
             } catch (t: Throwable) {
                 Result.failure(t)
@@ -3444,7 +3563,7 @@ object NativeStore {
                 if (it == "sm" || it == "md" || it == "lg") it else "md"
             }
             val rawSpeed = obj.optDouble("playbackSpeed", 1.0).toFloat()
-            val safeSpeed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.75f, 2.0f) else 1.0f
+            val safeSpeed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.5f, 2.0f) else 1.0f
             val safeAspect = obj.optString("aspectMode", "fit").let {
                 if (it == "fit" || it == "fill" || it == "16:9" || it == "4:3") it else "fit"
             }
@@ -3480,7 +3599,7 @@ object NativeStore {
         }
         val safeOffset = playerPrefs.syncOffsetMs.coerceIn(-2000, 2000)
         val safeSpeed = if (playerPrefs.playbackSpeed.isFinite()) {
-            playerPrefs.playbackSpeed.coerceIn(0.75f, 2.0f)
+            playerPrefs.playbackSpeed.coerceIn(0.5f, 2.0f)
         } else {
             1.0f
         }
@@ -3731,6 +3850,38 @@ object NativeStore {
             appendLog("INFO", "FAV", "已清空全部收藏")
             return emptyList()
         }
+    }
+
+    /** Formats favorites into a clean shareable plain-text list. */
+    fun buildFavoritesShareText(favorites: List<NativeFavoriteItem>): String {
+        if (favorites.isEmpty()) return ""
+        return buildString {
+            append("【云流源工坊 · 我的收藏片单（共 ")
+            append(favorites.size)
+            append(" 部）】\n")
+            favorites.forEachIndexed { idx, fav ->
+                append(idx + 1)
+                append(". ")
+                append(fav.title)
+                val meta = listOfNotNull(
+                    fav.siteName.takeIf { it.isNotBlank() },
+                    fav.typeName.takeIf { it.isNotBlank() },
+                    fav.year.takeIf { it.isNotBlank() },
+                    if (fav.episodeCount > 1) "${fav.episodeCount}集" else null,
+                ).joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    append(" [")
+                    append(meta)
+                    append("]")
+                }
+                val link = fav.streamUrl.ifBlank { fav.baseUrl }
+                if (link.isNotBlank()) {
+                    append("\n   ")
+                    append(link)
+                }
+                append('\n')
+            }
+        }.trimEnd()
     }
 
     private val WORKSPACE_SLUG_REGEX = Regex("[^A-Za-z0-9._-]+")
