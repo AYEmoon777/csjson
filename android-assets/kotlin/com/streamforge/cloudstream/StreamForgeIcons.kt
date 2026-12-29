@@ -6,7 +6,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.unit.dp
 
 /**
@@ -29,8 +29,8 @@ object StreamForgeIcons {
     }
 
     private fun ImageVector.Builder.strokePath(pathData: String, strokeWidth: Float = 2f) {
-        val nodes = androidx.compose.ui.graphics.vector.PathParser().parsePathString(pathData).toNodes()
-        path(
+        val nodes = PathParser().parsePathString(pathData).toNodes()
+        addPath(
             pathData = nodes,
             fill = null,
             stroke = SolidColor(Color.Black),

@@ -90,22 +90,22 @@ class NativeMainActivity : ComponentActivity() {
         setContent {
             StreamForgeLightTheme {
                 NativeMainShell(
-                    onOpenNativePlayer = { title, url, isHls, startSec, useProxy ->
+                    onOpenNativePlayer = { title, url, isHls, startSec, _ ->
                         if (url.isBlank()) {
                             Toast.makeText(this, "当前记录暂无可直连视频流地址", Toast.LENGTH_SHORT).show()
-                            return@NativeMainShell
+                        } else {
+                            val intent = Intent(this, NativeComposePlayerActivity::class.java).apply {
+                                putExtra(NativeComposePlayerActivity.EXTRA_URL, url)
+                                putExtra(NativeComposePlayerActivity.EXTRA_TITLE, title)
+                                putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
+                                putExtra(
+                                    NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
+                                    (startSec * 1000.0).toLong().coerceAtLeast(0L),
+                                )
+                                putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
+                            }
+                            startActivity(intent)
                         }
-                        val intent = Intent(this, NativeComposePlayerActivity::class.java).apply {
-                            putExtra(NativeComposePlayerActivity.EXTRA_URL, url)
-                            putExtra(NativeComposePlayerActivity.EXTRA_TITLE, title)
-                            putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
-                            putExtra(
-                                NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
-                                (startSec * 1000.0).toLong().coerceAtLeast(0L),
-                            )
-                            putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
-                        }
-                        startActivity(intent)
                     },
                     onOpenInAppBrowser = { url ->
                         val target = url.trim().ifBlank { "https://example.com" }
@@ -147,24 +147,29 @@ private fun NativeMainShell(
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                try {
-                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-                        it.readText()
-                    } ?: return@withContext Result.failure(IllegalStateException("无法读取所选文件"))
-                    NativeStore.importBackupJson(context, text)
-                } catch (t: Throwable) {
-                    Result.failure(t)
+        if (uri != null) {
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    try {
+                        val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+                            it.readText()
+                        }
+                        if (text == null) {
+                            Result.failure(IllegalStateException("无法读取所选文件"))
+                        } else {
+                            NativeStore.importBackupJson(context, text)
+                        }
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
                 }
-            }
-            result.onSuccess { msg ->
-                snapshot = NativeStore.loadSnapshot(context)
-                statusBanner = msg
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(context, "恢复失败：${err.message ?: "格式无效"}", Toast.LENGTH_LONG).show()
+                result.onSuccess { msg ->
+                    snapshot = NativeStore.loadSnapshot(context)
+                    statusBanner = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(context, "恢复失败：${err.message ?: "格式无效"}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -172,24 +177,25 @@ private fun NativeMainShell(
     val backupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                try {
-                    val json = NativeStore.exportFullBackupJson(context)
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        out.write(json.toByteArray(Charsets.UTF_8))
+        if (uri != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        val json = NativeStore.exportFullBackupJson(context)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        false
                     }
-                    true
-                } catch (_: Throwable) {
-                    false
                 }
+                Toast.makeText(
+                    context,
+                    if (ok) "已导出统一备份 JSON" else "备份导出失败",
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
-            Toast.makeText(
-                context,
-                if (ok) "已导出统一备份 JSON" else "备份导出失败",
-                Toast.LENGTH_SHORT,
-            ).show()
         }
     }
 
@@ -547,7 +553,7 @@ private fun NativeTopBar(
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                NativeTab.entries.forEach { tab ->
+                NativeTab.values().forEach { tab ->
                     val active = activeTab == tab
                     Box(
                         modifier = Modifier
@@ -1003,7 +1009,7 @@ private fun NativeMemoryAndHistoryScreen(
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .fillMaxWidth(pct / 100f)
+                                            .fillMaxWidth((pct / 100f).coerceIn(0f, 1f))
                                             .height(4.dp)
                                             .clip(CircleShape)
                                             .background(StreamForgeLightColors.Blue600)
