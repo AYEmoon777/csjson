@@ -458,6 +458,47 @@ jobs:
               const nativeMainTag = "        <activity android:name=\".NativeMainActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
               xml = xml.replace("</application>", `${nativeMainTag}    </application>`);
             }
+            if (!xml.includes(".LaunchRouterActivity")) {
+              const mainActRe = /<activity\b[^>]*android:name="(?:\.MainActivity|com\.streamforge\.cloudstream\.MainActivity)"[^>]*>[\s\S]*?<\/activity>/;
+              const mainActMatch = xml.match(mainActRe);
+              if (!mainActMatch) {
+                console.error("Failed to locate .MainActivity block in AndroidManifest.xml");
+                process.exit(1);
+              }
+              const mainActBlock = mainActMatch[0];
+              const filterRe = /\s*<intent-filter>[\s\S]*?<\/intent-filter>/g;
+              let launcherFilter = null;
+              const updatedMainActBlock = mainActBlock.replace(filterRe, (block) => {
+                if (block.includes("android.intent.action.MAIN") && block.includes("android.intent.category.LAUNCHER")) {
+                  launcherFilter = block;
+                  return "";
+                }
+                return block;
+              });
+              if (!launcherFilter) {
+                console.error("Failed to locate MAIN/LAUNCHER intent-filter inside .MainActivity");
+                process.exit(1);
+              }
+              xml = xml.replace(mainActBlock, updatedMainActBlock);
+              const routerTag = [
+                "        <activity",
+                "            android:name=\".LaunchRouterActivity\"",
+                "            android:label=\"@string/title_activity_main\"",
+                "            android:theme=\"@style/AppTheme.NoActionBar\"",
+                "            android:noHistory=\"true\"",
+                "            android:exported=\"true\">",
+                launcherFilter.trim().replace(/^/gm, "            "),
+                "        </activity>\n"
+              ].join("\n");
+              xml = xml.replace("</application>", `${routerTag}    </application>`);
+              const mainCount = (xml.match(/android\.intent\.action\.MAIN/g) || []).length;
+              const launcherCount = (xml.match(/android\.intent\.category\.LAUNCHER/g) || []).length;
+              if (mainCount !== 1 || launcherCount !== 1) {
+                console.error(`Invalid launcher intent-filter count after patching: MAIN=${mainCount}, LAUNCHER=${launcherCount}`);
+                process.exit(1);
+              }
+              console.log("Injected .LaunchRouterActivity and moved MAIN/LAUNCHER intent-filter cleanly");
+            }
             if (!xml.includes(".FloatingPipService")) {
               const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
               xml = xml.replace("</application>", `${serviceTag}    </application>`);

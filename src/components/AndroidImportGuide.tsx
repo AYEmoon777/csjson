@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 12）</span>
+              <span>纯原生无 WebView 界面（Phase 15）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              打开时自动同步全部数据；新增纯原生 GitHub PAT 云端直推/拉取恢复（自动跟随代理、掩码输入安全存储）、HTTP 站点探测、仓库编辑/删除与记忆清空，保持原版布局与图标。
+              支持纯原生 CMS 搜片选集直播与自动观看历史续播、直链秒播、冷启动零 WebView 切换、一键发布 repo/plugins/sources 到 GitHub、云端备份直推/拉取与站点探测，保持原版布局与图标。
             </p>
           </div>
           <button

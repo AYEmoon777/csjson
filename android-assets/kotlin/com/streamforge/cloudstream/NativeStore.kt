@@ -155,6 +155,39 @@ data class NativeGitHubSyncResult(
     val updatedAtMs: Long = 0L,
 )
 
+data class NativeVodEpisode(
+    val name: String,
+    val url: String,
+    val isHls: Boolean,
+)
+
+data class NativeVodPlayLine(
+    val lineName: String,
+    val episodes: List<NativeVodEpisode>,
+    val hasDirectStream: Boolean,
+)
+
+data class NativeVodSearchItem(
+    val id: String,
+    val title: String,
+    val posterUrl: String,
+    val remarks: String,
+    val typeName: String,
+    val year: String,
+    val area: String,
+    val playLines: List<NativeVodPlayLine>,
+    val sourceSiteName: String,
+    val sourceBaseUrl: String,
+)
+
+data class NativeVodSearchResult(
+    val ok: Boolean,
+    val message: String,
+    val endpointUrl: String = "",
+    val latencyMs: Long = 0L,
+    val items: List<NativeVodSearchItem> = emptyList(),
+)
+
 data class NativeAppSnapshot(
     val workspaces: List<NativeWorkspaceItem>,
     val activeWorkspaceId: String,
@@ -189,9 +222,16 @@ object NativeStore {
     private const val KEY_GH_SYNC_REPO = "github_cloud_sync_repo"
     private const val KEY_GH_SYNC_BRANCH = "github_cloud_sync_branch"
     private const val KEY_GH_LAST_CLOUD_SYNC = "github_last_cloud_sync_ms"
+    private const val KEY_PREFER_NATIVE_START = "prefer_native_start"
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
     private const val MAX_TAGS_PER_ITEM = 8
+    private const val MAX_HISTORY_ITEMS = 300
+    private val CMS_API_SUFFIXES = listOf(
+        "/api.php/provide/vod/",
+        "/api.php/provide/vod/at/json/",
+        "/inc/apijson.php",
+    )
 
     val PRESET_TAGS: List<String> = listOf("电影", "剧集", "动漫", "综艺", "纪录", "收藏", "精彩", "待看")
 
@@ -1010,6 +1050,105 @@ object NativeStore {
         }
     }
 
+    /**
+     * Upserts a pure-native playback entry into watch history (zero WebView).
+     * Promotes existing matching entry (by exact streamUrl, or pageUrl+episodeLabel)
+     * while preserving saved progress and tags, or inserts a new head entry.
+     * Returns (historyKey, updatedSnapshot) so playerLauncher writes back resume position.
+     */
+    fun recordNativeWatchHistory(
+        context: Context,
+        title: String,
+        siteName: String,
+        pageUrl: String,
+        streamUrl: String,
+        posterUrl: String = "",
+        episodeLabel: String = "",
+        isHls: Boolean = isHlsStreamUrl(streamUrl),
+        useProxy: Boolean = false,
+    ): Pair<String, NativeAppSnapshot> {
+        val cleanStream = streamUrl.trim()
+        val cleanPage = pageUrl.trim()
+        val cleanEpisode = episodeLabel.trim()
+        val cleanTitle = title.trim().ifBlank { "未命名视频" }
+        val cleanSite = siteName.trim().ifBlank { extractHost(cleanPage.ifBlank { cleanStream }) }
+        val cleanPoster = posterUrl.trim()
+        val nowMs = System.currentTimeMillis()
+        val nowIso = formatIsoUtc(nowMs)
+
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context, forceReload = false)
+            val prev = snap.watchHistory
+            var matchIdx = -1
+            for (i in prev.indices) {
+                val item = prev[i]
+                val streamMatch = cleanStream.isNotEmpty() && item.streamUrl == cleanStream
+                val epMatch = cleanPage.isNotEmpty() && item.pageUrl == cleanPage && item.episodeLabel == cleanEpisode
+                if (streamMatch || epMatch) {
+                    matchIdx = i
+                    break
+                }
+            }
+
+            val nextObj: JSONObject
+            val resultKey: String
+            if (matchIdx >= 0) {
+                val existing = prev[matchIdx]
+                nextObj = copyJsonObject(existing.rawJson)
+                resultKey = existing.key
+                nextObj.put("id", existing.key)
+                nextObj.put("title", cleanTitle)
+                nextObj.put("siteName", cleanSite)
+                if (cleanPage.isNotEmpty()) nextObj.put("pageUrl", cleanPage)
+                if (cleanStream.isNotEmpty()) nextObj.put("streamUrl", cleanStream)
+                if (cleanPoster.isNotEmpty()) nextObj.put("posterUrl", cleanPoster)
+                if (cleanEpisode.isNotEmpty()) nextObj.put("episodeLabel", cleanEpisode)
+                nextObj.put("isHls", isHls)
+                nextObj.put("useProxy", useProxy || existing.useProxy)
+                nextObj.put("watchCount", existing.watchCount + 1)
+                nextObj.put("lastWatchedAt", nowIso)
+                nextObj.put("updatedAtMs", nowMs)
+            } else {
+                resultKey = "native_${nowMs}_${UUID.randomUUID().toString().take(8)}"
+                nextObj = JSONObject().apply {
+                    put("id", resultKey)
+                    put("key", resultKey)
+                    put("title", cleanTitle)
+                    put("siteName", cleanSite)
+                    put("pageUrl", cleanPage)
+                    put("detailUrl", cleanPage)
+                    put("posterUrl", cleanPoster)
+                    put("streamUrl", cleanStream)
+                    put("episodeLabel", cleanEpisode)
+                    put("isHls", isHls)
+                    put("useProxy", useProxy)
+                    put("currentTimeSeconds", 0.0)
+                    put("durationSeconds", 0.0)
+                    put("progressRatio", 0.0)
+                    put("completed", false)
+                    put("watchCount", 1)
+                    put("lastWatchedAt", nowIso)
+                    put("updatedAtMs", nowMs)
+                    put("tags", JSONArray())
+                }
+            }
+
+            val updatedItem = parseSingleWatchHistoryItem(nextObj, 0)
+            val cap = minOf(prev.size + (if (matchIdx >= 0) 0 else 1), MAX_HISTORY_ITEMS)
+            val nextList = ArrayList<NativeWatchHistoryItem>(cap)
+            nextList.add(updatedItem)
+            for (i in prev.indices) {
+                if (i == matchIdx) continue
+                if (nextList.size >= MAX_HISTORY_ITEMS) break
+                nextList.add(prev[i])
+            }
+            persistHistoryFromSnapshot(context, nextList)
+            val updatedSnap = snap.copy(watchHistory = nextList)
+            cachedSnapshot = updatedSnap
+            return resultKey to updatedSnap
+        }
+    }
+
     fun removeWatchHistory(context: Context, key: String): NativeAppSnapshot {
         return mutateWatchHistoryItem(context, key) { null }
     }
@@ -1502,6 +1641,225 @@ object NativeStore {
         )
     }
 
+    private fun urlPathEndIndex(raw: String): Int {
+        val qIdx = raw.indexOf('?')
+        val hIdx = raw.indexOf('#')
+        return when {
+            qIdx >= 0 && hIdx >= 0 -> minOf(qIdx, hIdx)
+            qIdx >= 0 -> qIdx
+            hIdx >= 0 -> hIdx
+            else -> raw.length
+        }
+    }
+
+    private fun hasUrlExtensionIgnoreCase(url: String, endIdx: Int, ext: String): Boolean {
+        val start = endIdx - ext.length
+        return start >= 0 && url.regionMatches(start, ext, 0, ext.length, ignoreCase = true)
+    }
+
+    /** Zero-alloc direct media stream extension check (.m3u8, .mp4, .mkv, .webm, .flv, .ts, .m3u). */
+    fun isDirectMediaUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        val end = urlPathEndIndex(trimmed)
+        return hasUrlExtensionIgnoreCase(trimmed, end, ".m3u8") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".mp4") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".mkv") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".webm") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".flv") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".m3u")
+    }
+
+    /** Zero-alloc HLS playlist extension check (.m3u8, .m3u). */
+    fun isHlsStreamUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        val end = urlPathEndIndex(trimmed)
+        return hasUrlExtensionIgnoreCase(trimmed, end, ".m3u8") ||
+            hasUrlExtensionIgnoreCase(trimmed, end, ".m3u") ||
+            trimmed.contains(".m3u8", ignoreCase = true)
+    }
+
+    /**
+     * Parses AppleCMS / MacCMS vod_play_from & vod_play_url fields without regex allocations.
+     * Prioritizes lines containing direct .m3u8 / .mp4 playable links first.
+     */
+    fun parseVodPlayLines(vodPlayFrom: String, vodPlayUrl: String): List<NativeVodPlayLine> {
+        val rawUrl = vodPlayUrl.trim()
+        if (rawUrl.isEmpty()) return emptyList()
+        val fromParts = if (vodPlayFrom.isBlank()) emptyList() else vodPlayFrom.split("$$$")
+        val urlGroups = rawUrl.split("$$$")
+        val directLines = ArrayList<NativeVodPlayLine>(urlGroups.size)
+        val otherLines = ArrayList<NativeVodPlayLine>(urlGroups.size)
+
+        for (gIdx in urlGroups.indices) {
+            val groupRaw = urlGroups[gIdx].trim()
+            if (groupRaw.isEmpty()) continue
+            val lineName = fromParts.getOrNull(gIdx)?.trim().takeUnless { it.isNullOrEmpty() } ?: "线路${gIdx + 1}"
+            val episodes = ArrayList<NativeVodEpisode>()
+            var hasDirect = false
+            var pos = 0
+            val len = groupRaw.length
+            var epCounter = 1
+            while (pos < len) {
+                val nextHash = groupRaw.indexOf('#', pos)
+                val segEnd = if (nextHash >= 0) nextHash else len
+                if (segEnd > pos) {
+                    val seg = groupRaw.substring(pos, segEnd).trim()
+                    if (seg.isNotEmpty()) {
+                        val dollar = seg.indexOf('$')
+                        val epLabel: String
+                        val epUrl: String
+                        if (dollar >= 0) {
+                            epLabel = seg.substring(0, dollar).trim().ifEmpty { "第${epCounter}集" }
+                            epUrl = seg.substring(dollar + 1).trim()
+                        } else {
+                            epLabel = "第${epCounter}集"
+                            epUrl = seg
+                        }
+                        if (epUrl.startsWith("http://", ignoreCase = true) || epUrl.startsWith("https://", ignoreCase = true)) {
+                            val isDirect = isDirectMediaUrl(epUrl)
+                            if (isDirect) hasDirect = true
+                            episodes.add(
+                                NativeVodEpisode(
+                                    name = epLabel,
+                                    url = epUrl,
+                                    isHls = isHlsStreamUrl(epUrl),
+                                )
+                            )
+                            epCounter++
+                        }
+                    }
+                }
+                pos = if (nextHash >= 0) nextHash + 1 else len
+            }
+            if (episodes.isNotEmpty()) {
+                val line = NativeVodPlayLine(lineName = lineName, episodes = episodes, hasDirectStream = hasDirect)
+                if (hasDirect) directLines.add(line) else otherLines.add(line)
+            }
+        }
+        if (otherLines.isEmpty()) return directLines
+        directLines.addAll(otherLines)
+        return directLines
+    }
+
+    private fun buildVodSearchCandidates(rawBaseUrl: String, keyword: String): List<String> {
+        val base = normalizeHttpUrlInput(rawBaseUrl)
+        if (base.isEmpty()) return emptyList()
+        val encodedWd = android.net.Uri.encode(keyword.trim())
+        val lower = base.lowercase(Locale.US)
+        if (lower.contains("/api.php/provide/vod") || lower.contains("apijson.php") || lower.contains("ac=videolist") || lower.contains("ac=detail")) {
+            val sep = if (base.contains('?')) "&" else "?"
+            val query = when {
+                lower.contains("ac=detail") || lower.contains("ac=videolist") ->
+                    if (encodedWd.isEmpty()) base else "${base}${sep}wd=$encodedWd"
+                encodedWd.isEmpty() -> "${base}${sep}ac=detail&pg=1"
+                else -> "${base}${sep}ac=detail&wd=$encodedWd"
+            }
+            return listOf(query)
+        }
+        val origin = try {
+            val u = URL(base)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            base.trimEnd('/')
+        }
+        val suffixParams = if (encodedWd.isEmpty()) "?ac=detail&pg=1" else "?ac=detail&wd=$encodedWd"
+        return CMS_API_SUFFIXES.map { "$origin$it$suffixParams" }
+    }
+
+    /**
+     * Pure-native AppleCMS / MacCMS JSON VOD search routed via ProxyRouter (zero WebView).
+     * Caps response read at 1.5 MB and result count at 40 items for instant rendering.
+     */
+    fun searchVodCatalog(
+        siteName: String,
+        rawBaseUrl: String,
+        keyword: String,
+        useProxy: Boolean,
+    ): NativeVodSearchResult {
+        val candidates = buildVodSearchCandidates(rawBaseUrl, keyword)
+        if (candidates.isEmpty()) {
+            return NativeVodSearchResult(ok = false, message = "无效的站点地址")
+        }
+        val t0 = System.currentTimeMillis()
+        var lastErr = "未检测到兼容的 CMS JSON 接口"
+
+        for (endpoint in candidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(endpoint, useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 6000
+                conn.readTimeout = 9000
+                conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
+                conn.setRequestProperty("User-Agent", "CloudStreamForge-Native/1.0")
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    lastErr = "接口返回 HTTP $code"
+                    continue
+                }
+                val stream = conn.inputStream ?: continue
+                val body = readBoundedUtf8(stream, 1_500_000).trim()
+                if (!body.startsWith("{")) {
+                    lastErr = "接口未返回 JSON 数据"
+                    continue
+                }
+                val root = JSONObject(body)
+                val listArr = root.optJSONArray("list") ?: JSONArray()
+                val limit = minOf(listArr.length(), 40)
+                val items = ArrayList<NativeVodSearchItem>(limit)
+                for (i in 0 until limit) {
+                    val obj = listArr.optJSONObject(i) ?: continue
+                    val vodName = obj.optString("vod_name", "").trim()
+                    if (vodName.isEmpty()) continue
+                    val playLines = parseVodPlayLines(
+                        obj.optString("vod_play_from", ""),
+                        obj.optString("vod_play_url", ""),
+                    )
+                    items.add(
+                        NativeVodSearchItem(
+                            id = obj.optString("vod_id", "$i"),
+                            title = vodName,
+                            posterUrl = obj.optString("vod_pic", "").trim(),
+                            remarks = obj.optString("vod_remarks", "").trim(),
+                            typeName = obj.optString("type_name", "").trim(),
+                            year = obj.optString("vod_year", "").trim(),
+                            area = obj.optString("vod_area", "").trim(),
+                            playLines = playLines,
+                            sourceSiteName = siteName.ifBlank { extractHost(rawBaseUrl) },
+                            sourceBaseUrl = rawBaseUrl,
+                        )
+                    )
+                }
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                val msg = if (items.isEmpty()) "未搜到匹配影片" else "找到 ${items.size} 部 · ${latency}ms"
+                return NativeVodSearchResult(
+                    ok = true,
+                    message = msg,
+                    endpointUrl = endpoint,
+                    latencyMs = latency,
+                    items = items,
+                )
+            } catch (t: Throwable) {
+                lastErr = t.message?.take(80) ?: t.javaClass.simpleName
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return NativeVodSearchResult(
+            ok = false,
+            message = "搜片失败：$lastErr（站点若非 CMS 接口可点「打开浏览」嗅探）",
+            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+        )
+    }
+
     private fun readBoundedUtf8(stream: java.io.InputStream, maxChars: Int): String {
         return stream.bufferedReader(Charsets.UTF_8).use { reader ->
             val buf = CharArray(8192)
@@ -1567,6 +1925,109 @@ object NativeStore {
         return getGitHubSyncConfig(context)
     }
 
+    @JvmStatic
+    fun isPreferNativeStart(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_PREFER_NATIVE_START, false)
+    }
+
+    @JvmStatic
+    fun setPreferNativeStart(context: Context, enabled: Boolean): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_PREFER_NATIVE_START, enabled).apply()
+        return enabled
+    }
+
+    private val WORKSPACE_SLUG_REGEX = Regex("[^A-Za-z0-9._-]+")
+
+    private fun putGitHubFile(
+        token: String,
+        slug: String,
+        branch: String,
+        repoPath: String,
+        utf8Content: String,
+        commitMessage: String,
+        useProxy: Boolean,
+    ): NativeGitHubSyncResult {
+        val cleanPath = repoPath.trim('/').replace("..", "")
+        if (cleanPath.isEmpty()) {
+            return NativeGitHubSyncResult(ok = false, message = "目标文件路径无效")
+        }
+        val apiUrl = "https://api.github.com/repos/$slug/contents/$cleanPath"
+        var existingSha = ""
+        var getConn: HttpURLConnection? = null
+        try {
+            val encodedBranch = android.net.Uri.encode(branch)
+            getConn = ProxyRouter.openConnection(URL("$apiUrl?ref=$encodedBranch"), useProxy)
+            getConn.requestMethod = "GET"
+            getConn.connectTimeout = 8000
+            getConn.readTimeout = 10000
+            getConn.setRequestProperty("Accept", "application/vnd.github+json")
+            getConn.setRequestProperty("Authorization", "Bearer $token")
+            getConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+            val code = getConn.responseCode
+            if (code in 200..299) {
+                val body = readBoundedUtf8(getConn.inputStream, 2 * 1024 * 1024)
+                existingSha = JSONObject(body).optString("sha", "")
+            } else if (code == 401 || code == 403) {
+                return NativeGitHubSyncResult(ok = false, message = "Token 无权限或已失效 (HTTP $code)")
+            } else if (code != 404) {
+                return NativeGitHubSyncResult(ok = false, message = "读取远端文件失败 (HTTP $code)")
+            }
+        } catch (t: Throwable) {
+            return NativeGitHubSyncResult(ok = false, message = "连接 GitHub 失败：${t.javaClass.simpleName}")
+        } finally {
+            try { getConn?.disconnect() } catch (_: Throwable) {}
+        }
+
+        val b64 = android.util.Base64.encodeToString(
+            utf8Content.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP,
+        )
+        val payload = JSONObject().apply {
+            put("message", commitMessage)
+            put("content", b64)
+            put("branch", branch)
+            if (existingSha.isNotEmpty()) put("sha", existingSha)
+        }.toString()
+
+        var putConn: HttpURLConnection? = null
+        return try {
+            putConn = ProxyRouter.openConnection(URL(apiUrl), useProxy)
+            putConn.requestMethod = "PUT"
+            putConn.doOutput = true
+            putConn.connectTimeout = 10000
+            putConn.readTimeout = 15000
+            putConn.setRequestProperty("Accept", "application/vnd.github+json")
+            putConn.setRequestProperty("Authorization", "Bearer $token")
+            putConn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            putConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+            putConn.outputStream.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            val code = putConn.responseCode
+            if (code in 200..299) {
+                NativeGitHubSyncResult(
+                    ok = true,
+                    message = "已推送 $cleanPath",
+                    repoSlug = slug,
+                    updatedAtMs = System.currentTimeMillis(),
+                )
+            } else {
+                val errBody = (putConn.errorStream)?.let { readBoundedUtf8(it, 16 * 1024) } ?: ""
+                val hint = try { JSONObject(errBody).optString("message", "") } catch (_: Throwable) { "" }
+                NativeGitHubSyncResult(
+                    ok = false,
+                    message = if (hint.isNotBlank()) "推送 $cleanPath 失败 (HTTP $code): ${hint.take(80)}" else "推送 $cleanPath 失败 (HTTP $code)",
+                )
+            }
+        } catch (t: Throwable) {
+            NativeGitHubSyncResult(ok = false, message = "推送 $cleanPath 失败：${t.javaClass.simpleName}")
+        } finally {
+            try { putConn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
     /**
      * Pure-native GitHub cloud backup push via REST Contents API routed through ProxyRouter.
      * Token is never logged or echoed in error messages.
@@ -1590,90 +2051,87 @@ object NativeStore {
         if (!BRANCH_NAME_REGEX.matches(branch)) {
             return NativeGitHubSyncResult(ok = false, message = "分支名称格式无效")
         }
-
-        val apiUrl = "https://api.github.com/repos/$slug/contents/$CLOUD_BACKUP_PATH"
-        var existingSha = ""
-        var getConn: HttpURLConnection? = null
-        try {
-            val encodedBranch = android.net.Uri.encode(branch)
-            getConn = ProxyRouter.openConnection(URL("$apiUrl?ref=$encodedBranch"), useProxy)
-            getConn.requestMethod = "GET"
-            getConn.connectTimeout = 8000
-            getConn.readTimeout = 10000
-            getConn.setRequestProperty("Accept", "application/vnd.github+json")
-            getConn.setRequestProperty("Authorization", "Bearer $token")
-            getConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
-            val code = getConn.responseCode
-            if (code in 200..299) {
-                val body = readBoundedUtf8(getConn.inputStream, 2 * 1024 * 1024)
-                existingSha = JSONObject(body).optString("sha", "")
-            } else if (code == 401 || code == 403) {
-                return NativeGitHubSyncResult(ok = false, message = "Token 无权限或已失效 (HTTP $code)")
-            } else if (code != 404) {
-                return NativeGitHubSyncResult(ok = false, message = "读取远端文件状态失败 (HTTP $code)")
-            }
-        } catch (t: Throwable) {
-            return NativeGitHubSyncResult(ok = false, message = "连接 GitHub 失败：${t.javaClass.simpleName}")
-        } finally {
-            try { getConn?.disconnect() } catch (_: Throwable) {}
-        }
-
         val backupJson = exportFullBackupJson(context)
-        val b64 = android.util.Base64.encodeToString(
-            backupJson.toByteArray(Charsets.UTF_8),
-            android.util.Base64.NO_WRAP,
+        val res = putGitHubFile(
+            token = token,
+            slug = slug,
+            branch = branch,
+            repoPath = CLOUD_BACKUP_PATH,
+            utf8Content = backupJson,
+            commitMessage = "chore(native): sync cloudstream-forge backup",
+            useProxy = useProxy,
         )
-        val payload = JSONObject().apply {
-            put("message", "chore(native): sync cloudstream-forge backup")
-            put("content", b64)
-            put("branch", branch)
-            if (existingSha.isNotEmpty()) put("sha", existingSha)
-        }.toString()
-
-        var putConn: HttpURLConnection? = null
-        return try {
-            putConn = ProxyRouter.openConnection(URL(apiUrl), useProxy)
-            putConn.requestMethod = "PUT"
-            putConn.doOutput = true
-            putConn.connectTimeout = 10000
-            putConn.readTimeout = 15000
-            putConn.setRequestProperty("Accept", "application/vnd.github+json")
-            putConn.setRequestProperty("Authorization", "Bearer $token")
-            putConn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            putConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
-            putConn.outputStream.use { out ->
-                out.write(payload.toByteArray(Charsets.UTF_8))
-            }
-            val code = putConn.responseCode
-            if (code in 200..299) {
-                val nowMs = System.currentTimeMillis()
-                context.applicationContext
-                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
-                    .edit()
-                    .putString(KEY_GH_TOKEN, token)
-                    .putString(KEY_GH_SYNC_REPO, slug)
-                    .putString(KEY_GH_SYNC_BRANCH, branch)
-                    .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
-                    .apply()
-                NativeGitHubSyncResult(
-                    ok = true,
-                    message = "已推送至 $slug ($branch)",
-                    repoSlug = slug,
-                    updatedAtMs = nowMs,
-                )
-            } else {
-                val errBody = (putConn.errorStream)?.let { readBoundedUtf8(it, 16 * 1024) } ?: ""
-                val hint = try { JSONObject(errBody).optString("message", "") } catch (_: Throwable) { "" }
-                NativeGitHubSyncResult(
-                    ok = false,
-                    message = if (hint.isNotBlank()) "推送失败 (HTTP $code): ${hint.take(80)}" else "推送失败 (HTTP $code)",
-                )
-            }
-        } catch (t: Throwable) {
-            NativeGitHubSyncResult(ok = false, message = "推送失败：${t.javaClass.simpleName}")
-        } finally {
-            try { putConn?.disconnect() } catch (_: Throwable) {}
+        if (res.ok) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_GH_TOKEN, token)
+                .putString(KEY_GH_SYNC_REPO, slug)
+                .putString(KEY_GH_SYNC_BRANCH, branch)
+                .putLong(KEY_GH_LAST_CLOUD_SYNC, res.updatedAtMs)
+                .apply()
+            return res.copy(message = "已推送至 $slug ($branch)")
         }
+        return res
+    }
+
+    /**
+     * Pure-native one-tap publish of a workspace's repo.json, plugins.json, and sources.json
+     * to GitHub under workspaces/<slug>/ using saved PAT & repo config.
+     */
+    fun publishWorkspaceToGitHub(
+        context: Context,
+        workspace: NativeWorkspaceItem,
+        useProxy: Boolean,
+    ): NativeGitHubSyncResult {
+        val cfg = getGitHubSyncConfig(context)
+        val token = cfg.token.trim()
+        val slug = normalizeRepoSlug(cfg.repoSlug)
+        val branch = cfg.branch.trim().ifBlank { "main" }
+        if (token.isEmpty() || slug.isEmpty()) {
+            return NativeGitHubSyncResult(
+                ok = false,
+                message = "请先在「GitHub」页配置云同步仓库与 PAT Token",
+            )
+        }
+        if (!BRANCH_NAME_REGEX.matches(branch)) {
+            return NativeGitHubSyncResult(ok = false, message = "分支名称格式无效")
+        }
+        val wsSlug = workspace.githubRepoName
+            .lowercase(Locale.US)
+            .replace(WORKSPACE_SLUG_REGEX, "-")
+            .trim('-')
+            .ifBlank { "default" }
+        val baseDir = "workspaces/$wsSlug"
+        val files = arrayOf(
+            "$baseDir/repo.json" to buildRepoJson(workspace),
+            "$baseDir/plugins.json" to buildPluginsJson(workspace),
+            "$baseDir/sources.json" to buildSourcesJson(workspace),
+        )
+        for ((path, content) in files) {
+            val res = putGitHubFile(
+                token = token,
+                slug = slug,
+                branch = branch,
+                repoPath = path,
+                utf8Content = content,
+                commitMessage = "chore(native): publish $path",
+                useProxy = useProxy,
+            )
+            if (!res.ok) return res
+        }
+        val nowMs = System.currentTimeMillis()
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
+            .apply()
+        return NativeGitHubSyncResult(
+            ok = true,
+            message = "已发布 3 个文件至 $slug/$baseDir ($branch)",
+            repoSlug = slug,
+            updatedAtMs = nowMs,
+        )
     }
 
     /**
