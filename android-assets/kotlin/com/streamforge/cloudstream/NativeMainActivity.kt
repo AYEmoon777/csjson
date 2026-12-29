@@ -228,6 +228,7 @@ private fun NativeMainShell(
     var releaseResult by remember { mutableStateOf<NativeReleaseCheckResult?>(null) }
     var jsonPreviewTitle by remember { mutableStateOf<String?>(null) }
     var jsonPreviewBody by remember { mutableStateOf("") }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
@@ -246,6 +247,7 @@ private fun NativeMainShell(
         intent.putExtra(NativeComposePlayerActivity.EXTRA_VAD_MODE, prefs.vadMode)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS, prefs.syncOffsetMs)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_PLAYBACK_SPEED, prefs.playbackSpeed)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_ASPECT_MODE, prefs.aspectMode)
     }
 
     LaunchedEffect(Unit) {
@@ -298,6 +300,9 @@ private fun NativeMainShell(
                     NativeComposePlayerActivity.RESULT_PLAYBACK_SPEED,
                     playerPrefs.playbackSpeed,
                 ).let { if (it.isFinite()) it.coerceIn(0.75f, 2.0f) else playerPrefs.playbackSpeed },
+                aspectMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_ASPECT_MODE)?.takeIf {
+                    it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
+                } ?: playerPrefs.aspectMode,
             )
             if (nextPrefs != playerPrefs) {
                 playerPrefs = nextPrefs
@@ -310,6 +315,7 @@ private fun NativeMainShell(
                 val posMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
                 val returnedDurMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_DURATION_MS, 0L)
                 val effectiveDurMs = if (returnedDurMs > 0L) returnedDurMs else histDurMs
+                val returnedEpIdx = data.getIntExtra(NativeComposePlayerActivity.RESULT_EPISODE_INDEX, -1)
                 val returnedEp = data.getStringExtra(NativeComposePlayerActivity.RESULT_EPISODE_LABEL)?.trim().orEmpty()
                 val returnedUrl = data.getStringExtra(NativeComposePlayerActivity.RESULT_STREAM_URL)?.trim().orEmpty()
                 val returnedIsHls = if (data.hasExtra(NativeComposePlayerActivity.RESULT_IS_HLS)) {
@@ -320,6 +326,9 @@ private fun NativeMainShell(
                 if (posMs >= 0L) {
                     scope.launch {
                         val updated = withContext(Dispatchers.IO) {
+                            if (returnedEpIdx >= 0) {
+                                NativeStore.updateHistoryPlaylistIndex(context, histKey, returnedEpIdx)
+                            }
                             NativeStore.updateWatchProgress(
                                 context = context,
                                 itemKey = histKey,
@@ -355,7 +364,7 @@ private fun NativeMainShell(
         } else {
             scope.launch {
                 val (histKey, updatedSnap) = withContext(Dispatchers.IO) {
-                    NativeStore.recordNativeWatchHistory(
+                    val rec = NativeStore.recordNativeWatchHistory(
                         context = context,
                         title = title,
                         siteName = siteName,
@@ -366,6 +375,16 @@ private fun NativeMainShell(
                         isHls = isHls,
                         useProxy = useProxy,
                     )
+                    if (playlistJson.isNotBlank()) {
+                        NativeStore.saveHistoryPlaylist(
+                            context = context,
+                            historyKey = rec.first,
+                            playlistJson = playlistJson,
+                            episodeIndex = episodeIndex,
+                            baseTitle = title,
+                        )
+                    }
+                    rec
                 }
                 snapshot = updatedSnap
                 val savedItem = updatedSnap.watchHistory.firstOrNull { it.key == histKey }
@@ -473,6 +492,31 @@ private fun NativeMainShell(
                 Toast.makeText(
                     context,
                     if (ok) "已导出统一备份 JSON" else "备份导出失败",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val body = pendingExportJson
+        pendingExportJson = null
+        if (uri != null && !body.isNullOrBlank()) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(body.toByteArray(Charsets.UTF_8))
+                        } != null
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                Toast.makeText(
+                    context,
+                    if (ok) "已保存 JSON 文件" else "保存 JSON 文件失败",
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -615,29 +659,63 @@ private fun NativeMainShell(
                     onManageSite = { wsId, site ->
                         editingSitePair = wsId to site
                     },
+                    onToggleSiteProxy = { wsId, siteId ->
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.toggleSiteProxy(context, wsId, siteId)
+                            }
+                            snapshot = updated
+                            val nowProxy = updated.workspaces
+                                .firstOrNull { it.id == wsId }
+                                ?.sites
+                                ?.firstOrNull { it.id == siteId }
+                                ?.useProxy == true
+                            Toast.makeText(
+                                context,
+                                if (nowProxy) "已切换为代理模式" else "已切换为直连模式",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    },
                 )
 
                 NativeTab.MEMORY -> NativeMemoryAndHistoryScreen(
                     snapshot = snapshot,
                     onResumeHistory = { item ->
                         if (item.streamUrl.isNotBlank()) {
-                            activePlaybackHistoryKey = item.key
-                            activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
-                            val headersJson = NativeStore.buildHeadersJson(item)
-                            val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                                putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
-                                putExtra(NativeComposePlayerActivity.EXTRA_TITLE, item.title)
-                                putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
-                                putExtra(
-                                    NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
-                                    (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L),
-                                )
-                                if (headersJson.isNotEmpty()) {
-                                    putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                            scope.launch {
+                                val savedPlaylist = withContext(Dispatchers.IO) {
+                                    NativeStore.getHistoryPlaylist(context, item.key)
                                 }
-                                applyPlayerPrefs(this, playerPrefs)
+                                activePlaybackHistoryKey = item.key
+                                activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                                val headersJson = NativeStore.buildHeadersJson(item)
+                                val baseTitle = savedPlaylist?.baseTitle?.ifBlank { item.title } ?: item.title
+                                val displayTitle = if (item.episodeLabel.isNotBlank() && !item.title.contains(item.episodeLabel)) {
+                                    "${baseTitle} · ${item.episodeLabel}"
+                                } else {
+                                    item.title
+                                }
+                                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                                    putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
+                                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
+                                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
+                                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
+                                    if (savedPlaylist != null && savedPlaylist.playlistJson.isNotBlank()) {
+                                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
+                                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, savedPlaylist.episodeIndex)
+                                    }
+                                    putExtra(
+                                        NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
+                                        (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L),
+                                    )
+                                    if (headersJson.isNotEmpty()) {
+                                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                                    }
+                                    applyPlayerPrefs(this, playerPrefs)
+                                }
+                                playerLauncher.launch(intent)
                             }
-                            playerLauncher.launch(intent)
                         } else if (item.pageUrl.isNotBlank()) {
                             onOpenInAppBrowser(item.pageUrl)
                         } else if (item.detailUrl.isNotBlank()) {
@@ -726,6 +804,14 @@ private fun NativeMainShell(
                         scope.launch {
                             val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
                             sharePlainText(context, "${ws.label} sources.json", json)
+                        }
+                    },
+                    onSaveSourcesFile = { ws ->
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
+                            pendingExportJson = json
+                            val safeSlug = ws.id.replace(Regex("[^A-Za-z0-9._-]+"), "-").trim('-').ifBlank { "workspace" }
+                            exportJsonLauncher.launch("sources-$safeSlug.json")
                         }
                     },
                     onEditWorkspace = { ws ->
@@ -1498,14 +1584,32 @@ private fun NativeMainShell(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        copyPlainText(context, jsonPreviewTitle ?: "JSON", jsonPreviewBody)
-                        jsonPreviewTitle = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                ) {
-                    Text("复制", fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val rawTitle = jsonPreviewTitle ?: "export.json"
+                            val safeName = rawTitle
+                                .replace(" - ", "-")
+                                .replace(Regex("[^A-Za-z0-9._-]+"), "-")
+                                .trim('-')
+                                .ifBlank { "export.json" }
+                                .let { if (it.endsWith(".json", ignoreCase = true)) it else "$it.json" }
+                            pendingExportJson = jsonPreviewBody
+                            exportJsonLauncher.launch(safeName)
+                        },
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                    ) {
+                        Text("存文件", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    Button(
+                        onClick = {
+                            copyPlainText(context, jsonPreviewTitle ?: "JSON", jsonPreviewBody)
+                            jsonPreviewTitle = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                    ) {
+                        Text("复制", fontSize = 12.sp)
+                    }
                 }
             },
             dismissButton = {
@@ -1756,6 +1860,7 @@ private fun NativeExtractorScreen(
     onAddWorkspace: () -> Unit,
     onAddSite: () -> Unit,
     onManageSite: (String, NativeSiteItem) -> Unit,
+    onToggleSiteProxy: (String, String) -> Unit,
 ) {
     var quickUrl by remember { mutableStateOf("") }
     LaunchedEffect(prefilledQuickUrl?.first) {
@@ -2250,6 +2355,14 @@ private fun NativeExtractorScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Globe,
+                                    contentDescription = if (site.useProxy) "切换为直连" else "开启代理",
+                                    tint = if (site.useProxy) StreamForgeLightColors.Violet600 else StreamForgeLightColors.Slate400,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable { onToggleSiteProxy(activeWs.id, site.id) },
+                                )
                                 Icon(
                                     imageVector = StreamForgeIcons.Search,
                                     contentDescription = "原生搜片",
@@ -2952,6 +3065,7 @@ private fun NativeRepoStudioScreen(
     onPreviewPlugins: (NativeWorkspaceItem) -> Unit,
     onCopySources: (NativeWorkspaceItem) -> Unit,
     onShareSources: (NativeWorkspaceItem) -> Unit,
+    onSaveSourcesFile: (NativeWorkspaceItem) -> Unit,
     onEditWorkspace: (NativeWorkspaceItem) -> Unit,
     onPublishWorkspace: (NativeWorkspaceItem) -> Unit,
 ) {
@@ -3001,44 +3115,41 @@ private fun NativeRepoStudioScreen(
                             SmallTag(ws.category, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
                         }
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             OutlinedButton(
                                 onClick = { onPreviewRepo(ws) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
-                                Text("repo.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                                Text("repo.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { onPreviewPlugins(ws) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
-                                Text("plugins.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                                Text("plugins.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
                             }
                             Button(
                                 onClick = { onCopySources(ws) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             ) {
-                                Text("复制源", fontSize = 11.sp)
+                                Text("复制源", fontSize = 11.sp, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { onEditWorkspace(ws) },
                                 modifier = Modifier.height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
                                 Icon(
@@ -3049,9 +3160,22 @@ private fun NativeRepoStudioScreen(
                                 )
                             }
                             OutlinedButton(
+                                onClick = { onSaveSourcesFile(ws) },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Download,
+                                    contentDescription = "保存 sources.json",
+                                    tint = StreamForgeLightColors.Slate700,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                            OutlinedButton(
                                 onClick = { onShareSources(ws) },
                                 modifier = Modifier.height(34.dp),
-                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
                             ) {
                                 Icon(
@@ -3192,13 +3316,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 23）",
+                    text = "纯原生无 WebView 架构（Phase 25）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "原生播放器新增左屏上下滑调节亮度、右屏上下滑调节音量（按百分比节流提示、防误触冲突），并持久化保存倍速偏好且跨集/跨会话自动记忆，全程零 WebView。",
+                    text = "观看历史续播自动恢复完整多集队列（LRU 本地缓存，续播也能无缝选集与连播）；原生播放器新增 4 档画幅比例持久化（适配/撑满/16:9/4:3）及耳机断开自动暂停保护。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,

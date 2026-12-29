@@ -166,6 +166,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_EPISODE_INDEX = "episodeIndex"
         const val EXTRA_BASE_TITLE = "baseTitle"
         const val EXTRA_PLAYBACK_SPEED = "playbackSpeed"
+        const val EXTRA_ASPECT_MODE = "aspectMode"
 
         const val RESULT_POSITION_MS = "positionMs"
         const val RESULT_DURATION_MS = "durationMs"
@@ -185,6 +186,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_SYNC_STRATEGY = "syncStrategy"
         const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
         const val RESULT_PLAYBACK_SPEED = "playbackSpeed"
+        const val RESULT_ASPECT_MODE = "aspectMode"
     }
 
     private data class PlaylistEpisode(
@@ -210,6 +212,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val syncStrategyState = mutableStateOf(LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
     private val syncOffsetMsState = mutableIntStateOf(0)
     private val playbackSpeedState = mutableFloatStateOf(1.0f)
+    private val aspectModeState = mutableStateOf("fit")
     private var audioManager: AudioManager? = null
 
     private var enginePref = LiveSubtitleEngine.PREF_AUTO
@@ -332,6 +335,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         )
         val rawSpeedExtra = intent.getFloatExtra(EXTRA_PLAYBACK_SPEED, 1.0f)
         playbackSpeedState.floatValue = if (rawSpeedExtra.isFinite()) rawSpeedExtra.coerceIn(0.75f, 2.0f) else 1.0f
+        aspectModeState.value = intent.getStringExtra(EXTRA_ASPECT_MODE)?.takeIf {
+            it == "fit" || it == "fill" || it == "16:9" || it == "4:3"
+        } ?: "fit"
         audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
 
@@ -391,6 +397,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
         player.setSeekParameters(if (isHlsHint) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
         player.setPlaybackSpeed(playbackSpeedState.floatValue)
@@ -442,6 +449,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     initialPlaybackSpeed = playbackSpeedState.floatValue,
                     onPlaybackSpeedChange = { next ->
                         playbackSpeedState.floatValue = if (next.isFinite()) next.coerceIn(0.75f, 2.0f) else 1.0f
+                    },
+                    initialAspectMode = aspectModeState.value,
+                    onAspectModeChange = { next ->
+                        aspectModeState.value = if (next == "fit" || next == "fill" || next == "16:9" || next == "4:3") next else "fit"
                     },
                     onGetBrightnessLevel = { readBrightnessLevel() },
                     onSetBrightnessLevel = { level -> applyBrightnessLevel(level) },
@@ -649,6 +660,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
             putExtra(RESULT_SYNC_STRATEGY, syncStrategyState.value)
             putExtra(RESULT_SYNC_OFFSET_MS, syncOffsetMsState.intValue)
             putExtra(RESULT_PLAYBACK_SPEED, playbackSpeedState.floatValue)
+            putExtra(RESULT_ASPECT_MODE, aspectModeState.value)
         }
         setResult(Activity.RESULT_OK, result)
         finish()
@@ -795,6 +807,8 @@ private fun NativeComposePlayerScreen(
     engineLabel: String,
     initialPlaybackSpeed: Float = 1.0f,
     onPlaybackSpeedChange: (Float) -> Unit = {},
+    initialAspectMode: String = "fit",
+    onAspectModeChange: (String) -> Unit = {},
     onGetBrightnessLevel: () -> Float = { 0.5f },
     onSetBrightnessLevel: (Float) -> Unit = {},
     onGetVolumeLevel: () -> Float = { 0.5f },
@@ -820,7 +834,7 @@ private fun NativeComposePlayerScreen(
     var positionMs by remember { mutableLongStateOf(max(0L, player.currentPosition)) }
     var durationMs by remember { mutableLongStateOf(max(0L, player.duration)) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
-    var fillScreen by remember { mutableStateOf(false) }
+    var aspectMode by remember { mutableStateOf(initialAspectMode) }
     var speed by remember { mutableFloatStateOf(initialPlaybackSpeed) }
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
@@ -830,6 +844,10 @@ private fun NativeComposePlayerScreen(
     var scrubValueMs by remember { mutableLongStateOf(0L) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
+    var showSleepSheet by remember { mutableStateOf(false) }
+    var sleepTimerActive by remember { mutableStateOf(false) }
+    var sleepRemainingSec by remember { mutableIntStateOf(0) }
+    var sleepAfterEpisode by remember { mutableStateOf(false) }
     var isHoldSpeeding by remember { mutableStateOf(false) }
     var preHoldSpeed by remember { mutableFloatStateOf(initialPlaybackSpeed) }
     var isDragSeeking by remember { mutableStateOf(false) }
@@ -850,6 +868,7 @@ private fun NativeComposePlayerScreen(
 
     val currentHasNext by rememberUpdatedState(hasNextEpisode)
     val currentOnNext by rememberUpdatedState(onNextEpisode)
+    val currentSleepAfterEpisode by rememberUpdatedState(sleepAfterEpisode)
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
@@ -869,13 +888,21 @@ private fun NativeComposePlayerScreen(
                     if (player.duration > 0L) {
                         durationMs = player.duration
                     }
-                } else if (playbackState == Player.STATE_ENDED && currentHasNext) {
-                    seekToast = "即将自动播放下一集"
-                    positionMs = 0L
-                    durationMs = 0L
-                    playbackError = ""
-                    isBuffering = true
-                    currentOnNext()
+                } else if (playbackState == Player.STATE_ENDED) {
+                    if (currentSleepAfterEpisode) {
+                        sleepAfterEpisode = false
+                        sleepTimerActive = false
+                        sleepRemainingSec = 0
+                        player.pause()
+                        seekToast = "本集播完已定时暂停"
+                    } else if (currentHasNext) {
+                        seekToast = "即将自动播放下一集"
+                        positionMs = 0L
+                        durationMs = 0L
+                        playbackError = ""
+                        isBuffering = true
+                        currentOnNext()
+                    }
                 }
             }
 
@@ -902,10 +929,28 @@ private fun NativeComposePlayerScreen(
     }
 
     // Auto-hide transport HUD after 3.5s while playing
-    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet) {
-        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet) {
+    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet, showSleepSheet) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet && !showSleepSheet) {
             delay(3500L)
             controlsVisible = false
+        }
+    }
+
+    // Sleep timer 1Hz countdown loop (runs only while active)
+    LaunchedEffect(sleepTimerActive) {
+        if (!sleepTimerActive) return@LaunchedEffect
+        while (sleepRemainingSec > 0) {
+            delay(1000L)
+            sleepRemainingSec = max(0, sleepRemainingSec - 1)
+        }
+        if (sleepTimerActive) {
+            sleepTimerActive = false
+            sleepAfterEpisode = false
+            try {
+                player.pause()
+            } catch (_: Throwable) {
+            }
+            seekToast = "定时暂停已生效"
         }
     }
 
@@ -1119,17 +1164,22 @@ private fun NativeComposePlayerScreen(
             val containerW = maxWidth
             val containerH = maxHeight
             val containerRatio = if (containerH.value > 0f) containerW.value / containerH.value else 16f / 9f
-            val (surfaceW, surfaceH) = if (fillScreen) {
-                if (containerRatio > videoAspectRatio) {
-                    containerW to (containerW / videoAspectRatio)
+            val targetRatio = when (aspectMode) {
+                "16:9" -> 16f / 9f
+                "4:3" -> 4f / 3f
+                else -> videoAspectRatio.coerceIn(0.3f, 4.0f)
+            }
+            val (surfaceW, surfaceH) = if (aspectMode == "fill") {
+                if (containerRatio > targetRatio) {
+                    containerW to (containerW / targetRatio)
                 } else {
-                    (containerH * videoAspectRatio) to containerH
+                    (containerH * targetRatio) to containerH
                 }
             } else {
-                if (containerRatio > videoAspectRatio) {
-                    (containerH * videoAspectRatio) to containerH
+                if (containerRatio > targetRatio) {
+                    (containerH * targetRatio) to containerH
                 } else {
-                    containerW to (containerW / videoAspectRatio)
+                    containerW to (containerW / targetRatio)
                 }
             }
 
@@ -1502,11 +1552,31 @@ private fun NativeComposePlayerScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                fillScreen = !fillScreen
+                                val next = when (aspectMode) {
+                                    "fit" -> "fill"
+                                    "fill" -> "16:9"
+                                    "16:9" -> "4:3"
+                                    else -> "fit"
+                                }
+                                aspectMode = next
+                                onAspectModeChange(next)
+                                val label = when (next) {
+                                    "fill" -> "撑满"
+                                    "16:9" -> "16:9"
+                                    "4:3" -> "4:3"
+                                    else -> "适配"
+                                }
+                                seekToast = "画面：$label"
                                 hudInteractionTick++
                             },
                         ) {
-                            Text(if (fillScreen) "撑满" else "适配", color = Color.White)
+                            val aspectLabel = when (aspectMode) {
+                                "fill" -> "撑满"
+                                "16:9" -> "16:9"
+                                "4:3" -> "4:3"
+                                else -> "适配"
+                            }
+                            Text(aspectLabel, color = Color.White)
                         }
                         FilledTonalButton(
                             onClick = {
@@ -1540,6 +1610,26 @@ private fun NativeComposePlayerScreen(
                             },
                         ) {
                             Text("字幕与语音", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showSleepSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            val sleepLabel = when {
+                                sleepTimerActive && sleepRemainingSec > 0 -> {
+                                    val mins = sleepRemainingSec / 60
+                                    val secs = sleepRemainingSec % 60
+                                    "定时 ${mins}:${secs.toString().padStart(2, '0')}"
+                                }
+                                sleepAfterEpisode -> "播完停"
+                                else -> "定时"
+                            }
+                            Text(
+                                text = sleepLabel,
+                                color = if (sleepTimerActive || sleepAfterEpisode) StreamForgeColors.ReadyGreen else Color.White,
+                            )
                         }
                     }
                 }
@@ -1877,6 +1967,100 @@ private fun NativeComposePlayerScreen(
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+            }
+        }
+
+        // 9. In-Player Material 3 Sleep Timer ModalBottomSheet
+        if (showSleepSheet && !inPipMode) {
+            val sleepSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showSleepSheet = false },
+                sheetState = sleepSheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "定时暂停",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = when {
+                                    sleepTimerActive && sleepRemainingSec > 0 -> {
+                                        val mins = sleepRemainingSec / 60
+                                        val secs = sleepRemainingSec % 60
+                                        "倒计时中：剩余 ${mins} 分 ${secs.toString().padStart(2, '0')} 秒"
+                                    }
+                                    sleepAfterEpisode -> "当前已设为本集播完后自动暂停"
+                                    else -> "到达设定时间后将自动暂停播放"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { showSleepSheet = false }) {
+                            Text("关闭")
+                        }
+                    }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = !sleepTimerActive && !sleepAfterEpisode,
+                            onClick = {
+                                sleepTimerActive = false
+                                sleepRemainingSec = 0
+                                sleepAfterEpisode = false
+                                seekToast = "已取消定时暂停"
+                                showSleepSheet = false
+                            },
+                            label = { Text("关闭") },
+                        )
+                        listOf(15, 30, 45, 60).forEach { minutes ->
+                            val targetSec = minutes * 60
+                            val selected = sleepTimerActive && sleepRemainingSec in (targetSec - 59)..targetSec
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    sleepAfterEpisode = false
+                                    sleepRemainingSec = targetSec
+                                    sleepTimerActive = true
+                                    seekToast = "已设定 ${minutes} 分钟后暂停"
+                                    showSleepSheet = false
+                                },
+                                label = { Text("${minutes} 分钟") },
+                            )
+                        }
+                    }
+                    FilterChip(
+                        selected = sleepAfterEpisode,
+                        onClick = {
+                            sleepTimerActive = false
+                            sleepRemainingSec = 0
+                            sleepAfterEpisode = true
+                            seekToast = "已设定本集播完后暂停"
+                            showSleepSheet = false
+                        },
+                        label = { Text("本集播完后暂停（不自动连播）") },
+                    )
                     Spacer(modifier = Modifier.height(6.dp))
                 }
             }

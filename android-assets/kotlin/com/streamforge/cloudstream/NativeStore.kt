@@ -202,6 +202,15 @@ data class NativePlayerPrefs(
     val vadMode: String = "standard",
     val syncOffsetMs: Int = 0,
     val playbackSpeed: Float = 1.0f,
+    val aspectMode: String = "fit",
+)
+
+data class NativeSavedPlaylist(
+    val playlistJson: String,
+    val episodeIndex: Int = -1,
+    val baseTitle: String = "",
+    val episodeCount: Int = 0,
+    val updatedAtMs: Long = 0L,
 )
 
 data class NativeImportSitesResult(
@@ -272,6 +281,7 @@ object NativeStore {
     private const val FILE_HISTORY = "cloudstream_forge_watch_history_v1.json"
     private const val FILE_TAG_COLORS = "cloudstream_forge_watch_history_tag_colors_v1.json"
     private const val FILE_MEMORY = "cloudstream_forge_site_memory_v1.json"
+    private const val FILE_PLAYLISTS = "native_history_playlists_v1.json"
     private const val PREFS_META = "streamforge_native_meta_v1"
     private const val KEY_ACTIVE_WS = "active_workspace_id"
     private const val KEY_UPDATE_REPO = "update_repo"
@@ -288,6 +298,8 @@ object NativeStore {
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
     private const val MAX_TAGS_PER_ITEM = 8
     private const val MAX_HISTORY_ITEMS = 300
+    private const val MAX_SAVED_PLAYLISTS = 24
+    private const val MAX_PLAYLIST_JSON_CHARS = 256 * 1024
     private const val MAX_SITES_PER_WORKSPACE = 200
     private const val MAX_BATCH_PROBE_SITES = 20
     private const val MAX_IMPORT_BYTES = 1024 * 1024
@@ -311,6 +323,9 @@ object NativeStore {
 
     @Volatile
     private var cachedSnapshot: NativeAppSnapshot? = null
+
+    @Volatile
+    private var cachedPlaylists: LinkedHashMap<String, NativeSavedPlaylist>? = null
 
     private val utcIsoMillisFmt = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat {
@@ -1799,12 +1814,16 @@ object NativeStore {
     }
 
     fun removeWatchHistory(context: Context, key: String): NativeAppSnapshot {
-        return mutateWatchHistoryItem(context, key) { null }
+        val updated = mutateWatchHistoryItem(context, key) { null }
+        removeHistoryPlaylist(context, key)
+        return updated
     }
 
     fun clearWatchHistory(context: Context): NativeAppSnapshot {
         synchronized(ioLock) {
             writeText(File(dir(context), FILE_HISTORY), "[]")
+            writeText(File(dir(context), FILE_PLAYLISTS), "{}")
+            cachedPlaylists = LinkedHashMap()
             val cur = cachedSnapshot
             return if (cur != null) {
                 val updated = cur.copy(watchHistory = emptyList())
@@ -1812,6 +1831,120 @@ object NativeStore {
                 updated
             } else {
                 loadSnapshot(context, forceReload = true)
+            }
+        }
+    }
+
+    private fun loadPlaylistsLocked(context: Context): LinkedHashMap<String, NativeSavedPlaylist> {
+        cachedPlaylists?.let { return it }
+        val map = LinkedHashMap<String, NativeSavedPlaylist>()
+        try {
+            val raw = readText(File(dir(context), FILE_PLAYLISTS))
+            if (raw.isNotBlank()) {
+                val root = JSONObject(raw)
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val obj = root.optJSONObject(k) ?: continue
+                    val pJson = obj.optString("playlistJson", "").trim()
+                    if (pJson.isEmpty() || pJson.length > MAX_PLAYLIST_JSON_CHARS) continue
+                    map[k] = NativeSavedPlaylist(
+                        playlistJson = pJson,
+                        episodeIndex = obj.optInt("episodeIndex", -1),
+                        baseTitle = obj.optString("baseTitle", ""),
+                        episodeCount = obj.optInt("episodeCount", 0).coerceAtLeast(0),
+                        updatedAtMs = obj.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        cachedPlaylists = map
+        return map
+    }
+
+    private fun persistPlaylistsLocked(context: Context, map: LinkedHashMap<String, NativeSavedPlaylist>) {
+        // Trim oldest entries beyond LRU cap
+        while (map.size > MAX_SAVED_PLAYLISTS) {
+            val oldestKey = map.entries.minByOrNull { it.value.updatedAtMs }?.key ?: break
+            map.remove(oldestKey)
+        }
+        try {
+            val root = JSONObject()
+            for ((k, v) in map) {
+                val itemObj = JSONObject()
+                    .put("playlistJson", v.playlistJson)
+                    .put("episodeIndex", v.episodeIndex)
+                    .put("baseTitle", v.baseTitle)
+                    .put("episodeCount", v.episodeCount)
+                    .put("updatedAtMs", v.updatedAtMs)
+                root.put(k, itemObj)
+            }
+            writeText(File(dir(context), FILE_PLAYLISTS), root.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    fun saveHistoryPlaylist(
+        context: Context,
+        historyKey: String,
+        playlistJson: String,
+        episodeIndex: Int,
+        baseTitle: String,
+    ) {
+        val cleanKey = historyKey.trim()
+        val cleanJson = playlistJson.trim()
+        if (cleanKey.isEmpty() || cleanJson.isEmpty() || cleanJson.length > MAX_PLAYLIST_JSON_CHARS) return
+        val count = try {
+            JSONArray(cleanJson).length()
+        } catch (_: Exception) {
+            0
+        }
+        if (count <= 1) return
+        synchronized(ioLock) {
+            val map = loadPlaylistsLocked(context)
+            map[cleanKey] = NativeSavedPlaylist(
+                playlistJson = cleanJson,
+                episodeIndex = episodeIndex.coerceIn(-1, count - 1),
+                baseTitle = baseTitle.trim(),
+                episodeCount = count,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            persistPlaylistsLocked(context, map)
+        }
+    }
+
+    fun updateHistoryPlaylistIndex(context: Context, historyKey: String, episodeIndex: Int) {
+        val cleanKey = historyKey.trim()
+        if (cleanKey.isEmpty() || episodeIndex < 0) return
+        synchronized(ioLock) {
+            val map = loadPlaylistsLocked(context)
+            val existing = map[cleanKey] ?: return
+            val bounded = if (existing.episodeCount > 0) episodeIndex.coerceIn(0, existing.episodeCount - 1) else episodeIndex
+            if (existing.episodeIndex == bounded) return
+            map[cleanKey] = existing.copy(
+                episodeIndex = bounded,
+                updatedAtMs = System.currentTimeMillis(),
+            )
+            persistPlaylistsLocked(context, map)
+        }
+    }
+
+    fun getHistoryPlaylist(context: Context, historyKey: String): NativeSavedPlaylist? {
+        val cleanKey = historyKey.trim()
+        if (cleanKey.isEmpty()) return null
+        synchronized(ioLock) {
+            return loadPlaylistsLocked(context)[cleanKey]
+        }
+    }
+
+    private fun removeHistoryPlaylist(context: Context, historyKey: String) {
+        val cleanKey = historyKey.trim()
+        if (cleanKey.isEmpty()) return
+        synchronized(ioLock) {
+            val map = loadPlaylistsLocked(context)
+            if (map.remove(cleanKey) != null) {
+                persistPlaylistsLocked(context, map)
             }
         }
     }
@@ -2803,6 +2936,9 @@ object NativeStore {
             }
             val rawSpeed = obj.optDouble("playbackSpeed", 1.0).toFloat()
             val safeSpeed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.75f, 2.0f) else 1.0f
+            val safeAspect = obj.optString("aspectMode", "fit").let {
+                if (it == "fit" || it == "fill" || it == "16:9" || it == "4:3") it else "fit"
+            }
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -2813,6 +2949,7 @@ object NativeStore {
                 vadMode = obj.optString("vadMode", "standard").trim().ifBlank { "standard" },
                 syncOffsetMs = obj.optInt("syncOffsetMs", 0).coerceIn(-2000, 2000),
                 playbackSpeed = safeSpeed,
+                aspectMode = safeAspect,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -2836,6 +2973,11 @@ object NativeStore {
         } else {
             1.0f
         }
+        val safeAspect = if (playerPrefs.aspectMode == "fit" || playerPrefs.aspectMode == "fill" || playerPrefs.aspectMode == "16:9" || playerPrefs.aspectMode == "4:3") {
+            playerPrefs.aspectMode
+        } else {
+            "fit"
+        }
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -2846,6 +2988,7 @@ object NativeStore {
             vadMode = playerPrefs.vadMode.trim().ifBlank { "standard" },
             syncOffsetMs = safeOffset,
             playbackSpeed = safeSpeed,
+            aspectMode = safeAspect,
         )
         try {
             val obj = JSONObject()
@@ -2858,6 +3001,7 @@ object NativeStore {
                 .put("vadMode", clean.vadMode)
                 .put("syncOffsetMs", clean.syncOffsetMs)
                 .put("playbackSpeed", clean.playbackSpeed.toDouble())
+                .put("aspectMode", clean.aspectMode)
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()

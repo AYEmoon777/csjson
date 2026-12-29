@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 23）</span>
+              <span>纯原生无 WebView 界面（Phase 25）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              播放器支持左滑亮度 / 右滑音量手势调节与倍速记忆持久化；配合长按 2.0× 倍速、横向滑动快进快退、外部链接秒播与零 WebView 冷启动。
+              观看历史续播自动恢复多集连播队列；播放器新增 4 档画幅记忆（适配/撑满/16:9/4:3）、耳机拔出自动暂停与定时暂停，全程零 WebView。
             </p>
           </div>
           <button
