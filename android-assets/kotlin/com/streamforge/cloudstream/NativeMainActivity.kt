@@ -156,7 +156,9 @@ private fun NativeMainShell(
     var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var showAddSiteDialog by remember { mutableStateOf(false) }
     var crashLogsTick by remember { mutableStateOf(0) }
+    var posterCacheTick by remember { mutableStateOf(0) }
     var isCheckingRelease by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
     var editingSitePair by remember { mutableStateOf<Pair<String, NativeSiteItem>?>(null) }
@@ -330,6 +332,7 @@ private fun NativeMainShell(
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onOpenRepoTab = { activeTab = NativeTab.REPO },
+                    onAddSite = { showAddSiteDialog = true },
                     onManageSite = { wsId, site ->
                         editingSitePair = wsId to site
                     },
@@ -393,25 +396,51 @@ private fun NativeMainShell(
 
                 NativeTab.REPO -> NativeRepoStudioScreen(
                     snapshot = snapshot,
-                    onPreviewJson = { title, json ->
-                        jsonPreviewTitle = title
-                        jsonPreviewBody = json
+                    onPreviewRepo = { ws ->
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { NativeStore.buildRepoJson(ws) }
+                            jsonPreviewTitle = "${ws.label} - repo.json"
+                            jsonPreviewBody = json
+                        }
                     },
-                    onShareText = { title, body ->
-                        sharePlainText(context, title, body)
+                    onPreviewPlugins = { ws ->
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { NativeStore.buildPluginsJson(ws) }
+                            jsonPreviewTitle = "${ws.label} - plugins.json"
+                            jsonPreviewBody = json
+                        }
                     },
-                    onCopyText = { label, body ->
-                        copyPlainText(context, label, body)
+                    onCopySources = { ws ->
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
+                            copyPlainText(context, "sources.json", json)
+                        }
+                    },
+                    onShareSources = { ws ->
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
+                            sharePlainText(context, "${ws.label} sources.json", json)
+                        }
                     },
                 )
 
                 NativeTab.GITHUB -> NativeGitHubAndSystemScreen(
                     snapshot = snapshot,
                     crashLogsTick = crashLogsTick,
+                    posterCacheTick = posterCacheTick,
                     isCheckingRelease = isCheckingRelease,
                     onOpenProxy = { showProxyDialog = true },
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenCrashLogs = { showCrashLogsDialog = true },
+                    onClearPosterCache = {
+                        scope.launch {
+                            val deleted = withContext(Dispatchers.IO) {
+                                NativePosterLoader.clearAllCaches(context)
+                            }
+                            posterCacheTick++
+                            Toast.makeText(context, "已清理海报缓存（$deleted 个文件）", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onRefreshSnapshot = {
@@ -421,6 +450,7 @@ private fun NativeMainShell(
                                 NativeStore.loadSnapshot(context, forceReload = true)
                             }
                             snapshot = reloaded
+                            posterCacheTick++
                             Toast.makeText(context, "已刷新缓存并重置海报重试", Toast.LENGTH_SHORT).show()
                         }
                     },
@@ -479,6 +509,27 @@ private fun NativeMainShell(
         )
     }
 
+    if (showAddSiteDialog) {
+        NativeAddSiteDialog(
+            onDismiss = { showAddSiteDialog = false },
+            onAdd = { name, url, useProxy ->
+                val targetWsId = snapshot.activeWorkspace?.id ?: ""
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.addSite(context, targetWsId, name, url, useProxy)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        showAddSiteDialog = false
+                        Toast.makeText(context, "已新增站点", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "新增失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        )
+    }
+
     val sitePair = editingSitePair
     if (sitePair != null) {
         val (wsId, site) = sitePair
@@ -488,6 +539,20 @@ private fun NativeMainShell(
             onOpenBrowser = {
                 editingSitePair = null
                 onOpenInAppBrowser(site.baseUrl)
+            },
+            onSaveDetails = { newName, newUrl ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.updateSiteDetails(context, wsId, site.id, newName, newUrl)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingSitePair = null
+                        Toast.makeText(context, "已保存站点修改", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
             },
             onToggleEnabled = {
                 editingSitePair = null
@@ -905,6 +970,7 @@ private fun NativeExtractorScreen(
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
     onOpenRepoTab: () -> Unit,
+    onAddSite: () -> Unit,
     onManageSite: (String, NativeSiteItem) -> Unit,
 ) {
     var quickUrl by remember { mutableStateOf("") }
@@ -1046,7 +1112,7 @@ private fun NativeExtractorScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         OutlinedButton(
                             onClick = onOpenAsrPanel,
@@ -1055,16 +1121,32 @@ private fun NativeExtractorScreen(
                                 .height(36.dp),
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
                             Icon(
                                 imageVector = StreamForgeIcons.Languages,
                                 contentDescription = null,
                                 tint = StreamForgeLightColors.Slate700,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(13.5.dp),
                             )
-                            Spacer(Modifier.width(5.dp))
-                            Text("离线翻译引擎", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                            Spacer(Modifier.width(4.dp))
+                            Text("离线翻译", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = onAddSite,
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Plus,
+                                contentDescription = "新增站点",
+                                tint = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.size(13.5.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("新增", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                         }
                         Button(
                             onClick = onOpenRepoTab,
@@ -1073,16 +1155,16 @@ private fun NativeExtractorScreen(
                                 .height(36.dp),
                             shape = RoundedCornerShape(8.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Slate900),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
                             Icon(
                                 imageVector = StreamForgeIcons.Layers,
                                 contentDescription = null,
                                 tint = StreamForgeLightColors.White,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(13.5.dp),
                             )
-                            Spacer(Modifier.width(5.dp))
-                            Text("仓库 JSON", fontSize = 11.5.sp, color = StreamForgeLightColors.White)
+                            Spacer(Modifier.width(4.dp))
+                            Text("仓库 JSON", fontSize = 11.5.sp, color = StreamForgeLightColors.White, maxLines = 1)
                         }
                     }
                 }
@@ -1310,6 +1392,27 @@ private fun NativeMemoryAndHistoryScreen(
                 }
                 if (!okFilter) return@filter false
                 q.isEmpty() || rec.searchBlob.contains(q)
+            }
+        }
+    }
+
+    val context = LocalContext.current
+    LaunchedEffect(mode, filteredHistory) {
+        if (mode == 0 && filteredHistory.isNotEmpty()) {
+            val targets = filteredHistory
+                .asSequence()
+                .filter { it.posterUrl.isNotBlank() }
+                .take(8)
+                .map {
+                    Triple(
+                        it.posterUrl,
+                        it.referer.ifBlank { it.detailUrl.ifBlank { it.pageUrl } },
+                        it.useProxy,
+                    )
+                }
+                .toList()
+            if (targets.isNotEmpty()) {
+                NativePosterLoader.prefetch(context, targets, maxDimPx = 280)
             }
         }
     }
@@ -1574,6 +1677,20 @@ private fun WatchHistoryRowCard(
             if (item.videoWidth > 0 && item.videoHeight > 0) "${item.videoWidth}×${item.videoHeight}" else ""
         }
     }
+    val footerMetaText = remember(item.currentTimeSeconds, item.durationSeconds, pct, relTime) {
+        buildString(40) {
+            append(NativeStore.formatDuration(item.currentTimeSeconds))
+            append(" / ")
+            append(NativeStore.formatDuration(item.durationSeconds))
+            append(" · ")
+            append(pct)
+            append('%')
+            if (relTime.isNotEmpty()) {
+                append(" · ")
+                append(relTime)
+            }
+        }
+    }
     val poster = rememberRemotePoster(
         url = item.posterUrl,
         referer = item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
@@ -1717,7 +1834,9 @@ private fun WatchHistoryRowCard(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             item.tags.take(4).forEach { tag ->
-                                val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                                val palette = remember(tag, tagColorMap) {
+                                    NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                                }
                                 SmallTag(tag, palette.pillBg, palette.pillFg, palette.pillBorder)
                             }
                         }
@@ -1749,18 +1868,7 @@ private fun WatchHistoryRowCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = buildString {
-                        append(NativeStore.formatDuration(item.currentTimeSeconds))
-                        append(" / ")
-                        append(NativeStore.formatDuration(item.durationSeconds))
-                        append(" · ")
-                        append(pct)
-                        append("%")
-                        if (relTime.isNotEmpty()) {
-                            append(" · ")
-                            append(relTime)
-                        }
-                    },
+                    text = footerMetaText,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = StreamForgeLightColors.Slate500,
@@ -1783,9 +1891,10 @@ private fun WatchHistoryRowCard(
 @Composable
 private fun NativeRepoStudioScreen(
     snapshot: NativeAppSnapshot,
-    onPreviewJson: (String, String) -> Unit,
-    onShareText: (String, String) -> Unit,
-    onCopyText: (String, String) -> Unit,
+    onPreviewRepo: (NativeWorkspaceItem) -> Unit,
+    onPreviewPlugins: (NativeWorkspaceItem) -> Unit,
+    onCopySources: (NativeWorkspaceItem) -> Unit,
+    onShareSources: (NativeWorkspaceItem) -> Unit,
 ) {
     LazyColumn(
         contentPadding = PaddingValues(12.dp),
@@ -1837,9 +1946,7 @@ private fun NativeRepoStudioScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             OutlinedButton(
-                                onClick = {
-                                    onPreviewJson("${ws.label} - repo.json", NativeStore.buildRepoJson(ws))
-                                },
+                                onClick = { onPreviewRepo(ws) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
@@ -1849,9 +1956,7 @@ private fun NativeRepoStudioScreen(
                                 Text("repo.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
                             }
                             OutlinedButton(
-                                onClick = {
-                                    onPreviewJson("${ws.label} - plugins.json", NativeStore.buildPluginsJson(ws))
-                                },
+                                onClick = { onPreviewPlugins(ws) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
@@ -1861,9 +1966,7 @@ private fun NativeRepoStudioScreen(
                                 Text("plugins.json", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
                             }
                             Button(
-                                onClick = {
-                                    onCopyText("sources.json", NativeStore.buildSourcesJson(ws))
-                                },
+                                onClick = { onCopySources(ws) },
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(34.dp),
@@ -1874,9 +1977,7 @@ private fun NativeRepoStudioScreen(
                                 Text("复制源", fontSize = 11.sp)
                             }
                             OutlinedButton(
-                                onClick = {
-                                    onShareText("${ws.label} sources.json", NativeStore.buildSourcesJson(ws))
-                                },
+                                onClick = { onShareSources(ws) },
                                 modifier = Modifier.height(34.dp),
                                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                                 shape = RoundedCornerShape(8.dp),
@@ -1900,10 +2001,12 @@ private fun NativeRepoStudioScreen(
 private fun NativeGitHubAndSystemScreen(
     snapshot: NativeAppSnapshot,
     crashLogsTick: Int,
+    posterCacheTick: Int,
     isCheckingRelease: Boolean,
     onOpenProxy: () -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenCrashLogs: () -> Unit,
+    onClearPosterCache: () -> Unit,
     onExportBackup: () -> Unit,
     onOpenRestore: () -> Unit,
     onRefreshSnapshot: () -> Unit,
@@ -1915,6 +2018,7 @@ private fun NativeGitHubAndSystemScreen(
     var repoText by remember(snapshot.updateRepo) { mutableStateOf(snapshot.updateRepo) }
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
+    var cacheSummary by remember { mutableStateOf("计算中...") }
 
     LaunchedEffect(crashLogsTick) {
         val info = withContext(Dispatchers.IO) {
@@ -1924,6 +2028,13 @@ private fun NativeGitHubAndSystemScreen(
         }
         versionStr = info.first
         crashCount = info.second
+    }
+
+    LaunchedEffect(posterCacheTick) {
+        val stats = withContext(Dispatchers.IO) {
+            NativePosterLoader.getCacheStats(context)
+        }
+        cacheSummary = "${stats.diskFiles} 张 · ${NativeStore.formatBytes(stats.diskBytes)}"
     }
 
     val syncStatusText = remember(
@@ -1957,13 +2068,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 3）",
+                    text = "纯原生无 WebView 架构（Phase 4）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "预编译搜索索引 + ThreadLocal 时间格式化 + 失败海报负缓存 + 低内存回收；支持原生站点/标签管理、SOCKS5 握手测速、异常日志查看与 Release 更新检查。",
+                    text = "局部增量快照写入 + 后台限并发海报预取 + 异步 JSON 构建 + 标签哈希缓存；支持原生新增/编辑站点、SOCKS5 测速、日志查看与更新检查。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -2045,6 +2156,24 @@ private fun NativeGitHubAndSystemScreen(
                     fontSize = 11.5.sp,
                     color = StreamForgeLightColors.Slate500,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "海报缓存：$cacheSummary",
+                        fontSize = 11.5.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                    Text(
+                        text = "清理缓存 ›",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StreamForgeLightColors.Blue600,
+                        modifier = Modifier.clickable { onClearPosterCache() },
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2148,20 +2277,90 @@ private fun NativeGitHubAndSystemScreen(
 }
 
 @Composable
-private fun NativeSiteManageDialog(
-    site: NativeSiteItem,
+private fun NativeAddSiteDialog(
     onDismiss: () -> Unit,
-    onOpenBrowser: () -> Unit,
-    onToggleEnabled: () -> Unit,
-    onToggleProxy: () -> Unit,
-    onDelete: () -> Unit,
+    onAdd: (name: String, baseUrl: String, useProxy: Boolean) -> Unit,
 ) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("https://") }
+    var useProxy by remember { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StreamForgeLightColors.White,
         title = {
             Text(
-                text = site.name,
+                text = "新增站点",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("站点名称（可留空自动取域名）", fontSize = 11.5.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("站点地址", fontSize = 11.5.sp) },
+                    placeholder = { Text("https://example.com", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("默认走 SOCKS5 代理", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
+                    Switch(checked = useProxy, onCheckedChange = { useProxy = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onAdd(name, url, useProxy) },
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text("添加", fontSize = 12.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NativeSiteManageDialog(
+    site: NativeSiteItem,
+    onDismiss: () -> Unit,
+    onOpenBrowser: () -> Unit,
+    onSaveDetails: (name: String, baseUrl: String) -> Unit,
+    onToggleEnabled: () -> Unit,
+    onToggleProxy: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var editName by remember(site.id) { mutableStateOf(site.name) }
+    var editUrl by remember(site.id) { mutableStateOf(site.baseUrl) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = "管理站点",
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = StreamForgeLightColors.Slate900,
@@ -2171,11 +2370,26 @@ private fun NativeSiteManageDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = editName,
+                    onValueChange = { editName = it },
+                    label = { Text("站点名称", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = editUrl,
+                    onValueChange = { editUrl = it },
+                    label = { Text("站点地址", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
                 Text(
-                    text = "${site.baseUrl}\n规则数：${site.ruleCount} · ${if (site.playableVerified) "已验证可播" else "未验证"}",
-                    fontSize = 11.5.sp,
-                    lineHeight = 16.sp,
-                    color = StreamForgeLightColors.Slate600,
+                    text = "规则数：${site.ruleCount} · ${if (site.playableVerified) "已验证可播" else "未验证"}",
+                    fontSize = 11.sp,
+                    color = StreamForgeLightColors.Slate500,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2226,7 +2440,15 @@ private fun NativeSiteManageDialog(
                 }
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            Button(
+                onClick = { onSaveDetails(editName, editUrl) },
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Slate900),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text("保存修改", fontSize = 12.sp)
+            }
+        },
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)

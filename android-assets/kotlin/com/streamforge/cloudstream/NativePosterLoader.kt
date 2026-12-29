@@ -12,6 +12,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -51,6 +55,13 @@ object NativePosterLoader {
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
     private val writeCounter = AtomicInteger(0)
+    private val prefetchSemaphore = Semaphore(2)
+
+    data class CacheStats(
+        val ramEntries: Int,
+        val diskFiles: Int,
+        val diskBytes: Long,
+    )
 
     private fun buildCacheKey(url: String, maxDimPx: Int): String {
         return "$maxDimPx|$url"
@@ -67,6 +78,80 @@ object NativePosterLoader {
 
     fun clearFailedCache() {
         failedCache.evictAll()
+    }
+
+    fun getCacheStats(context: Context): CacheStats {
+        val ramCount = memoryCache.snapshot().size
+        var filesCount = 0
+        var totalBytes = 0L
+        try {
+            val diskDir = File(context.applicationContext.cacheDir, DISK_DIR_NAME)
+            val files = diskDir.listFiles()
+            if (files != null) {
+                for (f in files) {
+                    if (f.isFile) {
+                        filesCount++
+                        totalBytes += f.length()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // ignore stat error
+        }
+        return CacheStats(ramEntries = ramCount, diskFiles = filesCount, diskBytes = totalBytes)
+    }
+
+    fun clearAllCaches(context: Context): Int {
+        memoryCache.evictAll()
+        failedCache.evictAll()
+        var deleted = 0
+        try {
+            val diskDir = File(context.applicationContext.cacheDir, DISK_DIR_NAME)
+            val files = diskDir.listFiles()
+            if (files != null) {
+                for (f in files) {
+                    if (f.isFile && f.delete()) deleted++
+                }
+            }
+        } catch (_: Throwable) {
+            // ignore cleanup error
+        }
+        return deleted
+    }
+
+    /**
+     * Bounded low-concurrency background prefetch for upcoming poster thumbnails.
+     * Skips URLs already in RAM or recently failed so scroll stays silky smooth.
+     */
+    suspend fun prefetch(
+        context: Context,
+        items: List<Triple<String, String, Boolean>>,
+        maxDimPx: Int = 280,
+    ) {
+        if (items.isEmpty()) return
+        val appCtx = context.applicationContext
+        val targetDim = maxDimPx.coerceIn(64, 640)
+        coroutineScope {
+            for ((rawUrl, referer, useProxy) in items) {
+                val url = rawUrl.trim()
+                if (!isAllowedHttpUrl(url)) continue
+                if (memoryCache.get(buildCacheKey(url, targetDim)) != null) continue
+                if (isRecentlyFailed(url)) continue
+                launch(Dispatchers.IO) {
+                    prefetchSemaphore.withPermit {
+                        if (memoryCache.get(buildCacheKey(url, targetDim)) == null && !isRecentlyFailed(url)) {
+                            load(
+                                context = appCtx,
+                                rawUrl = url,
+                                referer = referer,
+                                useProxy = useProxy,
+                                maxDimPx = targetDim,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun trimMemory(level: Int) {
