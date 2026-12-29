@@ -2792,7 +2792,7 @@ private fun NativeHistoryManageDialog(
                                 NativeStore.resolveTagColorPalette(activeTarget, tagColorMap)
                             }
                             NativeStore.TAG_PALETTE.forEachIndexed { idx, token ->
-                                val isSelected = token.name == activePalette.name
+                                val isSelected = token.id == activePalette.id
                                 Box(
                                     modifier = Modifier
                                         .size(20.dp)
