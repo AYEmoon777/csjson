@@ -166,8 +166,12 @@ private fun NativeMainShell(
     var posterCacheTick by remember { mutableStateOf(0) }
     var isCheckingRelease by remember { mutableStateOf(false) }
     var showClearHistoryConfirm by remember { mutableStateOf(false) }
+    var showClearMemoryConfirm by remember { mutableStateOf(false) }
     var editingSitePair by remember { mutableStateOf<Pair<String, NativeSiteItem>?>(null) }
+    var editingWorkspace by remember { mutableStateOf<NativeWorkspaceItem?>(null) }
     var editingHistoryKey by remember { mutableStateOf<String?>(null) }
+    var isProbingUrl by remember { mutableStateOf(false) }
+    var probeResult by remember { mutableStateOf<NativeProbeResult?>(null) }
     var releaseResult by remember { mutableStateOf<NativeReleaseCheckResult?>(null) }
     var jsonPreviewTitle by remember { mutableStateOf<String?>(null) }
     var jsonPreviewBody by remember { mutableStateOf("") }
@@ -325,6 +329,7 @@ private fun NativeMainShell(
             when (activeTab) {
                 NativeTab.EXTRACTOR -> NativeExtractorScreen(
                     snapshot = snapshot,
+                    isProbingUrl = isProbingUrl,
                     onSelectWorkspace = { wsId ->
                         scope.launch {
                             val updated = withContext(Dispatchers.IO) {
@@ -334,6 +339,21 @@ private fun NativeMainShell(
                         }
                     },
                     onOpenBrowser = onOpenInAppBrowser,
+                    onProbeUrl = { rawUrl ->
+                        if (!isProbingUrl) {
+                            isProbingUrl = true
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        NativeStore.probeSiteUrl(rawUrl, snapshot.proxyConfig.enabled)
+                                    }
+                                    probeResult = res
+                                } finally {
+                                    isProbingUrl = false
+                                }
+                            }
+                        }
+                    },
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                     onOpenRepoTab = { activeTab = NativeTab.REPO },
@@ -406,6 +426,9 @@ private fun NativeMainShell(
                             snapshot = updated
                         }
                     },
+                    onRequestClearMemory = {
+                        showClearMemoryConfirm = true
+                    },
                 )
 
                 NativeTab.REPO -> NativeRepoStudioScreen(
@@ -435,6 +458,9 @@ private fun NativeMainShell(
                             val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
                             sharePlainText(context, "${ws.label} sources.json", json)
                         }
+                    },
+                    onEditWorkspace = { ws ->
+                        editingWorkspace = ws
                     },
                 )
 
@@ -710,6 +736,135 @@ private fun NativeMainShell(
                 TextButton(onClick = { showClearHistoryConfirm = false }) {
                     Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
                 }
+            },
+        )
+    }
+
+    if (showClearMemoryConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearMemoryConfirm = false },
+            containerColor = StreamForgeLightColors.White,
+            title = {
+                Text(
+                    text = "清空全部站点记忆？",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+            },
+            text = {
+                Text(
+                    text = "此操作将清空原生端保存的 ${snapshot.memoryRecords.size} 条站点提取与代理记忆。",
+                    fontSize = 12.sp,
+                    color = StreamForgeLightColors.Slate600,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearMemoryConfirm = false
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.clearMemoryRecords(context)
+                            }
+                            snapshot = updated
+                            Toast.makeText(context, "已清空站点记忆", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Rose600),
+                ) {
+                    Text("确认清空", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearMemoryConfirm = false }) {
+                    Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+                }
+            },
+        )
+    }
+
+    val editingWs = editingWorkspace
+    if (editingWs != null) {
+        NativeRepoEditDialog(
+            workspace = editingWs,
+            onDismiss = { editingWorkspace = null },
+            onSave = { label, category, repoName, desc, author, baseRawUrl ->
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.updateWorkspaceConfig(
+                            context = context,
+                            workspaceId = editingWs.id,
+                            rawLabel = label,
+                            rawCategory = category,
+                            rawGithubRepoName = repoName,
+                            rawDescription = desc,
+                            rawAuthor = author,
+                            rawBaseRawUrl = baseRawUrl,
+                        )
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingWorkspace = null
+                        Toast.makeText(context, "已保存仓库配置", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "保存失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onDelete = {
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.deleteWorkspace(context, editingWs.id)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        editingWorkspace = null
+                        Toast.makeText(context, "已删除仓库「${editingWs.label}」", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "删除失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        )
+    }
+
+    val probeRes = probeResult
+    if (probeRes != null) {
+        NativeProbeResultDialog(
+            result = probeRes,
+            onDismiss = { probeResult = null },
+            onAddSite = { name, url ->
+                val targetWsId = snapshot.activeWorkspace?.id ?: ""
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.addSite(context, targetWsId, name, url, snapshot.proxyConfig.enabled)
+                    }
+                    res.onSuccess { updated ->
+                        snapshot = updated
+                        probeResult = null
+                        Toast.makeText(context, "已加入当前仓库", Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "添加失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onOpenBrowser = { url ->
+                probeResult = null
+                onOpenInAppBrowser(url)
+            },
+            onCopyM3u8 = { m3u8Url ->
+                copyPlainText(context, "HLS 链接", m3u8Url)
+            },
+            onPlayM3u8 = { m3u8Url, title ->
+                probeResult = null
+                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                    putExtra(NativeComposePlayerActivity.EXTRA_URL, m3u8Url)
+                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, title.ifBlank { "探测流预览" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, true)
+                    putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
+                }
+                playerLauncher.launch(intent)
             },
         )
     }
@@ -1020,8 +1175,10 @@ private fun NativeTopBar(
 @Composable
 private fun NativeExtractorScreen(
     snapshot: NativeAppSnapshot,
+    isProbingUrl: Boolean,
     onSelectWorkspace: (String) -> Unit,
     onOpenBrowser: (String) -> Unit,
+    onProbeUrl: (String) -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenRestore: () -> Unit,
     onOpenRepoTab: () -> Unit,
@@ -1174,11 +1331,26 @@ private fun NativeExtractorScreen(
                             leadingIcon = StreamForgeIcons.Globe,
                             modifier = Modifier.weight(1f),
                         )
+                        OutlinedButton(
+                            onClick = { onProbeUrl(quickUrl) },
+                            enabled = !isProbingUrl && quickUrl.isNotBlank(),
+                            shape = RoundedCornerShape(9.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(38.dp),
+                        ) {
+                            Text(
+                                text = if (isProbingUrl) "探测中" else "探测",
+                                fontSize = 11.5.sp,
+                                color = if (isProbingUrl || quickUrl.isBlank()) StreamForgeLightColors.Slate400 else StreamForgeLightColors.Blue700,
+                                maxLines = 1,
+                            )
+                        }
                         Button(
                             onClick = { onOpenBrowser(quickUrl) },
                             colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             shape = RoundedCornerShape(9.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                             modifier = Modifier.height(38.dp),
                         ) {
                             Text("打开", fontSize = 12.sp)
@@ -1415,6 +1587,7 @@ private fun NativeMemoryAndHistoryScreen(
     onOpenMemorySite: (String) -> Unit,
     onToggleMemoryProxy: (String) -> Unit,
     onDeleteMemory: (String) -> Unit,
+    onRequestClearMemory: () -> Unit,
 ) {
     var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
     var historyQuery by remember { mutableStateOf("") }
@@ -1671,12 +1844,30 @@ private fun NativeMemoryAndHistoryScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FilterChipPill("全部", active = memoryFilter == 0, onClick = { memoryFilter = 0 })
                     FilterChipPill("可播", active = memoryFilter == 1, onClick = { memoryFilter = 1 })
                     FilterChipPill("需代理", active = memoryFilter == 2, onClick = { memoryFilter = 2 })
+                    Spacer(Modifier.weight(1f))
+                    if (snapshot.memoryRecords.isNotEmpty()) {
+                        Surface(
+                            color = StreamForgeLightColors.Rose50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { onRequestClearMemory() },
+                        ) {
+                            Text(
+                                text = "清空",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Rose700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2024,6 +2215,7 @@ private fun NativeRepoStudioScreen(
     onPreviewPlugins: (NativeWorkspaceItem) -> Unit,
     onCopySources: (NativeWorkspaceItem) -> Unit,
     onShareSources: (NativeWorkspaceItem) -> Unit,
+    onEditWorkspace: (NativeWorkspaceItem) -> Unit,
 ) {
     LazyColumn(
         contentPadding = PaddingValues(12.dp),
@@ -2104,6 +2296,19 @@ private fun NativeRepoStudioScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             ) {
                                 Text("复制源", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onEditWorkspace(ws) },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Wrench,
+                                    contentDescription = "编辑仓库",
+                                    tint = StreamForgeLightColors.Slate700,
+                                    modifier = Modifier.size(14.dp),
+                                )
                             }
                             OutlinedButton(
                                 onClick = { onShareSources(ws) },
@@ -2638,6 +2843,307 @@ private fun NativeAddWorkspaceDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) {
                 Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@Composable
+private fun NativeRepoEditDialog(
+    workspace: NativeWorkspaceItem,
+    onDismiss: () -> Unit,
+    onSave: (
+        label: String,
+        category: String,
+        githubRepoName: String,
+        description: String,
+        author: String,
+        baseRawUrl: String,
+    ) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var label by remember(workspace.id) { mutableStateOf(workspace.label) }
+    var category by remember(workspace.id) { mutableStateOf(workspace.category) }
+    var repoName by remember(workspace.id) { mutableStateOf(workspace.githubRepoName) }
+    var description by remember(workspace.id) { mutableStateOf(workspace.config.optString("description", "")) }
+    var author by remember(workspace.id) { mutableStateOf(workspace.config.optString("author", "CloudStreamForge")) }
+    var baseRawUrl by remember(workspace.id) { mutableStateOf(workspace.config.optString("baseRawUrl", "")) }
+    var confirmDelete by remember(workspace.id) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Text(
+                text = "编辑仓库配置",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = StreamForgeLightColors.Slate900,
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("仓库名称", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("分类", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = repoName,
+                    onValueChange = { repoName = it },
+                    label = { Text("GitHub 仓库名", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = author,
+                    onValueChange = { author = it },
+                    label = { Text("作者名", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("描述", fontSize = 11.sp) },
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                OutlinedTextField(
+                    value = baseRawUrl,
+                    onValueChange = { baseRawUrl = it },
+                    label = { Text("Raw 根地址（留空自动生成）", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                HorizontalDivider(color = StreamForgeLightColors.Slate200)
+                if (!confirmDelete) {
+                    TextButton(
+                        onClick = { confirmDelete = true },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = StreamForgeIcons.Trash,
+                            contentDescription = null,
+                            tint = StreamForgeLightColors.Rose600,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("删除此仓库", fontSize = 11.5.sp, color = StreamForgeLightColors.Rose600)
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "确认删除「${workspace.label}」？",
+                            fontSize = 11.5.sp,
+                            color = StreamForgeLightColors.Rose700,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { confirmDelete = false }) {
+                            Text("取消", fontSize = 11.sp, color = StreamForgeLightColors.Slate600)
+                        }
+                        Button(
+                            onClick = onDelete,
+                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Rose600),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp),
+                            shape = RoundedCornerShape(7.dp),
+                        ) {
+                            Text("删除", fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(label, category, repoName, description, author, baseRawUrl) },
+                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Text("保存", fontSize = 12.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeProbeResultDialog(
+    result: NativeProbeResult,
+    onDismiss: () -> Unit,
+    onAddSite: (name: String, url: String) -> Unit,
+    onOpenBrowser: (String) -> Unit,
+    onCopyM3u8: (String) -> Unit,
+    onPlayM3u8: (m3u8Url: String, title: String) -> Unit,
+) {
+    val targetUrl = result.finalUrl.ifBlank { result.url }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (result.ok) StreamForgeIcons.CheckCircle else StreamForgeIcons.AlertTriangle,
+                    contentDescription = null,
+                    tint = if (result.ok) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Amber500,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "纯原生站点探测",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = result.message,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (result.ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Slate700,
+                )
+                if (result.title.isNotBlank()) {
+                    Text(
+                        text = "标题：${result.title}",
+                        fontSize = 12.sp,
+                        color = StreamForgeLightColors.Slate900,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (targetUrl.isNotBlank()) {
+                    Text(
+                        text = targetUrl,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = StreamForgeLightColors.Slate500,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (result.detectedHints.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        result.detectedHints.forEach { hint ->
+                            SmallTag(
+                                text = hint,
+                                bg = StreamForgeLightColors.Blue50,
+                                fg = StreamForgeLightColors.Blue700,
+                                border = StreamForgeLightColors.Blue200,
+                            )
+                        }
+                    }
+                }
+                if (result.sampleM3u8Url.isNotBlank()) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "发现直链流：${result.sampleM3u8Url}",
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = StreamForgeLightColors.Slate700,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = { onCopyM3u8(result.sampleM3u8Url) },
+                                    modifier = Modifier.height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                ) {
+                                    Text("复制 m3u8", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700)
+                                }
+                                Button(
+                                    onClick = { onPlayM3u8(result.sampleM3u8Url, result.title) },
+                                    modifier = Modifier.height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(7.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Emerald600),
+                                ) {
+                                    Text("直接播放", fontSize = 10.5.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (targetUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = { onOpenBrowser(targetUrl) },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        Text("浏览器嗅探", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    Button(
+                        onClick = { onAddSite(result.title, targetUrl) },
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(34.dp),
+                    ) {
+                        Text("加入仓库", fontSize = 11.5.sp)
+                    }
+                } else {
+                    Button(onClick = onDismiss, shape = RoundedCornerShape(8.dp)) {
+                        Text("关闭", fontSize = 12.sp)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            if (targetUrl.isNotBlank()) {
+                TextButton(onClick = onDismiss) {
+                    Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+                }
             }
         },
     )

@@ -129,6 +129,18 @@ data class NativeReleaseCheckResult(
     val message: String = "",
 )
 
+data class NativeProbeResult(
+    val ok: Boolean,
+    val url: String = "",
+    val finalUrl: String = "",
+    val title: String = "",
+    val httpCode: Int = 0,
+    val latencyMs: Long = 0L,
+    val detectedHints: List<String> = emptyList(),
+    val sampleM3u8Url: String = "",
+    val message: String = "",
+)
+
 data class NativeAppSnapshot(
     val workspaces: List<NativeWorkspaceItem>,
     val activeWorkspaceId: String,
@@ -169,6 +181,8 @@ object NativeStore {
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val VERSION_NUM_REGEX = Regex("\\d+")
     private val PLUGIN_NAME_REGEX = Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]+")
+    private val HTML_TITLE_REGEX = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val M3U8_URL_REGEX = Regex("https?://[^\\s\"'<>\\\\]+\\.m3u8(?:\\?[^\\s\"'<>\\\\]*)?", RegexOption.IGNORE_CASE)
     private val tagDefaultIndexCache = android.util.LruCache<String, Int>(256)
 
     @Volatile
@@ -632,6 +646,81 @@ object NativeStore {
         }
     }
 
+    fun updateWorkspaceConfig(
+        context: Context,
+        workspaceId: String,
+        rawLabel: String,
+        rawCategory: String,
+        rawGithubRepoName: String,
+        rawDescription: String,
+        rawAuthor: String,
+        rawBaseRawUrl: String,
+    ): Result<NativeAppSnapshot> {
+        val cleanLabel = rawLabel.trim().take(24)
+        if (cleanLabel.isEmpty()) {
+            return Result.failure(IllegalArgumentException("仓库名称不能为空"))
+        }
+        val cleanCat = rawCategory.trim().ifBlank { "综合影视" }.take(16)
+        val cleanRepoName = rawGithubRepoName.trim().replace(PLUGIN_NAME_REGEX, "-").trim('-').ifBlank { "cloudstream-custom-repo" }
+        val cleanDesc = rawDescription.trim().take(200)
+        val cleanAuthor = rawAuthor.trim().ifBlank { "CloudStreamForge" }.take(40)
+        val cleanBaseRaw = rawBaseRawUrl.trim().trimEnd('/')
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var found = false
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                if (ws.id != workspaceId) return@map ws
+                found = true
+                val nextCfg = copyJsonObject(ws.config).apply {
+                    put("name", cleanLabel)
+                    if (cleanDesc.isNotEmpty()) put("description", cleanDesc) else remove("description")
+                    put("author", cleanAuthor)
+                    if (cleanBaseRaw.isNotEmpty()) put("baseRawUrl", cleanBaseRaw) else remove("baseRawUrl")
+                }
+                val nextRaw = copyJsonObject(ws.rawJson).apply {
+                    put("label", cleanLabel)
+                    put("category", cleanCat)
+                    put("githubRepoName", cleanRepoName)
+                    put("config", nextCfg)
+                }
+                ws.copy(
+                    label = cleanLabel,
+                    category = cleanCat,
+                    githubRepoName = cleanRepoName,
+                    config = nextCfg,
+                    rawJson = nextRaw,
+                )
+            }
+            if (!found) {
+                return Result.failure(IllegalStateException("未找到对应仓库"))
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
+        }
+    }
+
+    fun deleteWorkspace(context: Context, workspaceId: String): Result<NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nextWorkspaces = snap.workspaces.filterNot { it.id == workspaceId }
+            if (nextWorkspaces.size == snap.workspaces.size) {
+                return Result.failure(IllegalStateException("未找到对应仓库"))
+            }
+            val nextActiveId = if (snap.activeWorkspaceId == workspaceId) {
+                nextWorkspaces.firstOrNull()?.id ?: ""
+            } else {
+                snap.activeWorkspaceId
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            context.applicationContext
+                .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_WS, nextActiveId)
+                .apply()
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, nextActiveId))
+        }
+    }
+
     fun addSite(
         context: Context,
         workspaceId: String,
@@ -963,6 +1052,16 @@ object NativeStore {
         }
     }
 
+    fun clearMemoryRecords(context: Context): NativeAppSnapshot {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            writeText(File(dir(context), FILE_MEMORY), "[]")
+            val updated = snap.copy(memoryRecords = emptyList())
+            cachedSnapshot = updated
+            return updated
+        }
+    }
+
     fun buildHeadersJson(item: NativeWatchHistoryItem): String {
         val obj = JSONObject()
         if (item.referer.isNotBlank()) obj.put("Referer", item.referer.trim())
@@ -1242,6 +1341,145 @@ object NativeStore {
                 // ignore
             }
         }
+    }
+
+    /**
+     * Pure-native HTTP site probe routed through ProxyRouter (zero WebView).
+     * Extracts page title, stream hints (HLS/MP4/CMS/players), and sample .m3u8 URL.
+     */
+    fun probeSiteUrl(rawUrl: String, useProxy: Boolean): NativeProbeResult {
+        val startUrl = normalizeHttpUrlInput(rawUrl)
+        if (startUrl.isEmpty()) {
+            return NativeProbeResult(
+                ok = false,
+                message = "请输入有效的 http/https 网址",
+            )
+        }
+        val t0 = System.currentTimeMillis()
+        var currentUrl = startUrl
+        var redirects = 0
+        while (redirects <= 3) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 6000
+                conn.readTimeout = 7000
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
+                    if (loc.isEmpty()) {
+                        return NativeProbeResult(
+                            ok = false,
+                            url = startUrl,
+                            finalUrl = currentUrl,
+                            httpCode = code,
+                            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                            message = "重定向缺少目标地址 (HTTP $code)",
+                        )
+                    }
+                    val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
+                    if (resolved.isEmpty()) {
+                        return NativeProbeResult(
+                            ok = false,
+                            url = startUrl,
+                            finalUrl = currentUrl,
+                            httpCode = code,
+                            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                            message = "重定向目标协议不受支持",
+                        )
+                    }
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                val html = stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val maxChars = 192 * 1024
+                    val buf = CharArray(8192)
+                    val sb = StringBuilder(8192)
+                    var total = 0
+                    while (total < maxChars) {
+                        val n = reader.read(buf, 0, minOf(buf.size, maxChars - total))
+                        if (n == -1) break
+                        sb.append(buf, 0, n)
+                        total += n
+                    }
+                    sb.toString()
+                }
+                val titleMatch = HTML_TITLE_REGEX.find(html)
+                val rawTitle = titleMatch?.groupValues?.getOrNull(1) ?: ""
+                val title = rawTitle
+                    .replace(WHITESPACE_REGEX, " ")
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'")
+                    .trim()
+                    .take(80)
+
+                val hints = ArrayList<String>(6)
+                val m3u8Match = M3U8_URL_REGEX.find(html)?.value ?: ""
+                if (m3u8Match.isNotEmpty() || html.contains(".m3u8", ignoreCase = true)) hints.add("HLS(.m3u8)")
+                if (html.contains(".mp4", ignoreCase = true)) hints.add("MP4")
+                if (html.contains("api.php/provide/vod", ignoreCase = true) || html.contains("vod_play_url", ignoreCase = true)) hints.add("苹果CMS/采集API")
+                if (html.contains("hls.js", ignoreCase = true)) hints.add("hls.js")
+                if (html.contains("dplayer", ignoreCase = true)) hints.add("DPlayer")
+                if (html.contains("artplayer", ignoreCase = true)) hints.add("ArtPlayer")
+                if (html.contains("plyr", ignoreCase = true)) hints.add("Plyr")
+                if (html.contains("cf-chl-", ignoreCase = true) || html.contains("just a moment", ignoreCase = true)) hints.add("Cloudflare验证")
+
+                val ok = code in 200..299
+                return NativeProbeResult(
+                    ok = ok,
+                    url = startUrl,
+                    finalUrl = currentUrl,
+                    title = title,
+                    httpCode = code,
+                    latencyMs = latency,
+                    detectedHints = hints,
+                    sampleM3u8Url = m3u8Match,
+                    message = if (ok) {
+                        "探测成功 (HTTP $code · ${latency}ms)"
+                    } else {
+                        "站点返回异常状态 (HTTP $code · ${latency}ms)"
+                    },
+                )
+            } catch (t: Throwable) {
+                return NativeProbeResult(
+                    ok = false,
+                    url = startUrl,
+                    finalUrl = currentUrl,
+                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                    message = "探测失败：${t.message ?: t.javaClass.simpleName}",
+                )
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                    // ignore
+                }
+            }
+        }
+        return NativeProbeResult(
+            ok = false,
+            url = startUrl,
+            finalUrl = currentUrl,
+            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+            message = "重定向次数过多",
+        )
     }
 
     private fun compareVersionTags(remoteTag: String, localVersion: String): Int {
