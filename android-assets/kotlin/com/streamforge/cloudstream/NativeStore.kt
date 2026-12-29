@@ -1112,6 +1112,7 @@ object NativeStore {
             "baseRawUrl",
             "https://raw.githubusercontent.com/your-username/${workspace.githubRepoName}/builds"
         ).trimEnd('/')
+        val author = cfg.optString("author", "CloudStreamForge")
         val arr = JSONArray()
         for (site in workspace.sites) {
             if (!site.enabled) continue
@@ -1125,7 +1126,7 @@ object NativeStore {
                     put("version", site.rawJson.optInt("version", 1))
                     put("status", 1)
                     put("language", site.rawJson.optString("language", "zh"))
-                    put("authors", JSONArray().put(cfg.optString("author", "CloudStreamForge")))
+                    put("authors", JSONArray().put(author))
                 }
             )
         }

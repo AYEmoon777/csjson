@@ -431,20 +431,37 @@ private fun NativeAsrControlScreen(
                     null
                 }
             }
+            var anyDownloading = false
             if (next != null) {
-                snapshot = next
+                if (next != snapshot) {
+                    snapshot = next
+                }
+                anyDownloading = next.sherpaDownloading || next.openAsrDownloading || next.tinyDownloading
             }
-            delay(650L)
+            delay(if (anyDownloading) 650L else 1800L)
         }
     }
 
-    val modelTabs = listOf(
-        Triple(LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE, "原版 SV", snapshot.sherpaInt8Ready || snapshot.sherpaFp32Ready),
-        Triple(LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA, "Anime-JA", snapshot.animeInt8Ready || snapshot.animeFp32Ready),
-        Triple(LiveSubtitleEngine.LOCAL_MODEL_STREAMING_SENSEVOICE, "流式版", snapshot.sherpaInt8Ready || snapshot.sherpaFp32Ready),
-        Triple(LiveSubtitleEngine.LOCAL_MODEL_OPENASR, "OpenASR", snapshot.openAsrAvailable && (snapshot.openAsrQ4Ready || snapshot.openAsrQ8Ready || snapshot.openAsrFp16Ready)),
-        Triple(LiveSubtitleEngine.LOCAL_MODEL_TINYASR, "TinyASR", snapshot.tinyAvailable && snapshot.tinyReady),
-    )
+    val modelTabs = remember(
+        snapshot.sherpaInt8Ready,
+        snapshot.sherpaFp32Ready,
+        snapshot.animeInt8Ready,
+        snapshot.animeFp32Ready,
+        snapshot.openAsrAvailable,
+        snapshot.openAsrQ4Ready,
+        snapshot.openAsrQ8Ready,
+        snapshot.openAsrFp16Ready,
+        snapshot.tinyAvailable,
+        snapshot.tinyReady,
+    ) {
+        listOf(
+            Triple(LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE, "原版 SV", snapshot.sherpaInt8Ready || snapshot.sherpaFp32Ready),
+            Triple(LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA, "Anime-JA", snapshot.animeInt8Ready || snapshot.animeFp32Ready),
+            Triple(LiveSubtitleEngine.LOCAL_MODEL_STREAMING_SENSEVOICE, "流式版", snapshot.sherpaInt8Ready || snapshot.sherpaFp32Ready),
+            Triple(LiveSubtitleEngine.LOCAL_MODEL_OPENASR, "OpenASR", snapshot.openAsrAvailable && (snapshot.openAsrQ4Ready || snapshot.openAsrQ8Ready || snapshot.openAsrFp16Ready)),
+            Triple(LiveSubtitleEngine.LOCAL_MODEL_TINYASR, "TinyASR", snapshot.tinyAvailable && snapshot.tinyReady),
+        )
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,

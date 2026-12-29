@@ -1038,6 +1038,7 @@ private fun NativeExtractorScreen(
         derivedStateOf {
             val all = activeWs?.sites ?: emptyList()
             val q = siteQuery.trim().lowercase(Locale.US)
+            if (q.isEmpty() && siteFilter == 0) return@derivedStateOf all
             all.filter { site ->
                 val filterOk = when (siteFilter) {
                     1 -> site.playableVerified
@@ -1425,8 +1426,9 @@ private fun NativeMemoryAndHistoryScreen(
     val availableTags by remember(snapshot.watchHistory) {
         derivedStateOf {
             val counts = LinkedHashMap<String, Pair<String, Int>>()
+            val seen = HashSet<String>()
             for (item in snapshot.watchHistory) {
-                val seen = HashSet<String>()
+                seen.clear()
                 for (t in item.tags) {
                     val key = t.trim().lowercase(Locale.US)
                     if (key.isEmpty() || !seen.add(key)) continue
@@ -1443,12 +1445,15 @@ private fun NativeMemoryAndHistoryScreen(
     val filteredHistory by remember(snapshot.watchHistory, historyQuery, historyStatusFilter, selectedTag) {
         derivedStateOf {
             val q = historyQuery.trim().lowercase(Locale.US)
-            val tagKey = selectedTag?.trim()?.lowercase(Locale.US)
+            val tagKey = selectedTag?.trim() ?: ""
+            if (q.isEmpty() && historyStatusFilter == 0 && tagKey.isEmpty()) {
+                return@derivedStateOf snapshot.watchHistory
+            }
             snapshot.watchHistory.filter { item ->
                 if (historyStatusFilter == 1 && item.completed) return@filter false
                 if (historyStatusFilter == 2 && !item.completed) return@filter false
-                if (!tagKey.isNullOrEmpty()) {
-                    val hasTag = item.tags.any { it.trim().lowercase(Locale.US) == tagKey }
+                if (tagKey.isNotEmpty()) {
+                    val hasTag = item.tags.any { it.trim().equals(tagKey, ignoreCase = true) }
                     if (!hasTag) return@filter false
                 }
                 q.isEmpty() || item.searchBlob.contains(q)
@@ -1459,6 +1464,9 @@ private fun NativeMemoryAndHistoryScreen(
     val filteredMemory by remember(snapshot.memoryRecords, memoryQuery, memoryFilter) {
         derivedStateOf {
             val q = memoryQuery.trim().lowercase(Locale.US)
+            if (q.isEmpty() && memoryFilter == 0) {
+                return@derivedStateOf snapshot.memoryRecords
+            }
             snapshot.memoryRecords.filter { rec ->
                 val okFilter = when (memoryFilter) {
                     1 -> rec.playableVerified
@@ -1902,8 +1910,19 @@ private fun WatchHistoryRowCard(
                         }
                     }
 
+                    val metaBadgeCount =
+                        (if (item.siteName.isNotBlank()) 1 else 0) +
+                            (if (item.episodeLabel.isNotBlank()) 1 else 0) +
+                            (if (resText.isNotBlank()) 1 else 0) +
+                            (if (item.isHls) 1 else 0) +
+                            (if (item.useProxy) 1 else 0)
+                    val metaModifier = if (metaBadgeCount > 3) {
+                        Modifier.horizontalScroll(rememberScrollState())
+                    } else {
+                        Modifier
+                    }
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        modifier = metaModifier,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
