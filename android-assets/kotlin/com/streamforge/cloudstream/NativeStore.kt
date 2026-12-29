@@ -192,6 +192,17 @@ data class NativeVodSearchResult(
     val items: List<NativeVodSearchItem> = emptyList(),
 )
 
+data class NativePlayerPrefs(
+    val subtitleEnabled: Boolean = false,
+    val subtitleMode: String = "bilingual",
+    val subtitleFontSize: String = "md",
+    val karaokeEnabled: Boolean = true,
+    val localModel: String = "",
+    val asrLanguage: String = "ja",
+    val vadMode: String = "standard",
+    val syncOffsetMs: Int = 0,
+)
+
 data class NativeAggregateSearchResult(
     val ok: Boolean,
     val message: String,
@@ -238,6 +249,7 @@ object NativeStore {
     private const val KEY_GH_LAST_CLOUD_SYNC = "github_last_cloud_sync_ms"
     private const val KEY_PREFER_NATIVE_START = "prefer_native_start"
     private const val KEY_RECENT_SEARCHES = "recent_vod_searches"
+    private const val KEY_PLAYER_SUBTITLE_PREFS = "native_player_subtitle_prefs_v1"
     private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
@@ -1012,21 +1024,31 @@ object NativeStore {
         itemKey: String,
         positionMs: Long,
         durationMs: Long = 0L,
+        episodeLabel: String = "",
+        streamUrl: String = "",
+        isHls: Boolean? = null,
     ): NativeAppSnapshot {
         val incomingCurSec = (positionMs / 1000.0).coerceAtLeast(0.0)
         val incomingDurSec = (durationMs / 1000.0).coerceAtLeast(0.0)
+        val cleanEp = episodeLabel.trim()
+        val cleanStream = streamUrl.trim()
         return mutateWatchHistoryItem(context, itemKey, moveToFront = true) { copy ->
+            val prevStream = copy.optString("streamUrl", copy.optString("lastStreamUrl", "")).trim()
+            val switchedEpisode = cleanStream.isNotEmpty() && cleanStream != prevStream
             val prevCur = copy.optDouble("currentTimeSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
             val prevDur = copy.optDouble("durationSeconds", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-            if (incomingCurSec <= 0.5 && prevCur >= 3.0) {
+            if (!switchedEpisode && incomingCurSec <= 0.5 && prevCur >= 3.0) {
                 return@mutateWatchHistoryItem copy
             }
-            val nextDur = if (incomingDurSec > 0.0) incomingDurSec else prevDur
+            val nextDur = if (incomingDurSec > 0.0) incomingDurSec else if (switchedEpisode) 0.0 else prevDur
             val clampedCur = if (nextDur > 0.0) incomingCurSec.coerceAtMost(nextDur) else incomingCurSec
             val ratio = if (nextDur > 0.0) (clampedCur / nextDur).coerceIn(0.0, 1.0) else 0.0
             val completed = nextDur >= 10.0 && ratio >= COMPLETE_THRESHOLD_RATIO
             val nowMs = System.currentTimeMillis()
 
+            if (cleanEp.isNotEmpty()) copy.put("episodeLabel", cleanEp)
+            if (cleanStream.isNotEmpty()) copy.put("streamUrl", cleanStream)
+            if (isHls != null) copy.put("isHls", isHls)
             copy.put("currentTimeSeconds", Math.round(clampedCur * 100.0) / 100.0)
             copy.put("durationSeconds", Math.round(nextDur * 100.0) / 100.0)
             copy.put("progressRatio", Math.round(ratio * 10000.0) / 10000.0)
@@ -1035,6 +1057,26 @@ object NativeStore {
             copy.put("updatedAtMs", nowMs)
             copy
         }
+    }
+
+    /** Serializes up to 200 episodes within ~96KB so Binder Intent extras never hit TransactionTooLargeException. */
+    fun buildPlaylistJson(episodes: List<NativeVodEpisode>): String {
+        if (episodes.size <= 1) return ""
+        val arr = JSONArray()
+        var approxBytes = 2
+        val limit = minOf(episodes.size, 200)
+        for (i in 0 until limit) {
+            val ep = episodes[i]
+            val obj = JSONObject()
+                .put("name", ep.name)
+                .put("url", ep.url)
+                .put("isHls", ep.isHls)
+            val entry = obj.toString()
+            if (approxBytes + entry.length + 1 > 96_000) break
+            arr.put(obj)
+            approxBytes += entry.length + 1
+        }
+        return if (arr.length() > 1) arr.toString() else ""
     }
 
     fun toggleWatchHistoryCompleted(context: Context, itemKey: String): NativeAppSnapshot {
@@ -2153,6 +2195,75 @@ object NativeStore {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
         prefs.edit().putBoolean(KEY_PREFER_NATIVE_START, enabled).apply()
         return enabled
+    }
+
+    fun getPlayerPrefs(context: Context): NativePlayerPrefs {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_PLAYER_SUBTITLE_PREFS, "") ?: ""
+        if (raw.isBlank()) return NativePlayerPrefs()
+        return try {
+            val obj = JSONObject(raw)
+            val mode = obj.optString("subtitleMode", "bilingual").let {
+                if (it == "bilingual" || it == "zh" || it == "ja") it else "bilingual"
+            }
+            val size = obj.optString("subtitleFontSize", "md").let {
+                if (it == "sm" || it == "md" || it == "lg") it else "md"
+            }
+            NativePlayerPrefs(
+                subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
+                subtitleMode = mode,
+                subtitleFontSize = size,
+                karaokeEnabled = obj.optBoolean("karaokeEnabled", true),
+                localModel = obj.optString("localModel", "").trim(),
+                asrLanguage = obj.optString("asrLanguage", "ja").trim().ifBlank { "ja" },
+                vadMode = obj.optString("vadMode", "standard").trim().ifBlank { "standard" },
+                syncOffsetMs = obj.optInt("syncOffsetMs", 0).coerceIn(-2000, 2000),
+            )
+        } catch (_: Exception) {
+            NativePlayerPrefs()
+        }
+    }
+
+    fun savePlayerPrefs(context: Context, playerPrefs: NativePlayerPrefs): NativePlayerPrefs {
+        val safeMode = if (playerPrefs.subtitleMode == "bilingual" || playerPrefs.subtitleMode == "zh" || playerPrefs.subtitleMode == "ja") {
+            playerPrefs.subtitleMode
+        } else {
+            "bilingual"
+        }
+        val safeSize = if (playerPrefs.subtitleFontSize == "sm" || playerPrefs.subtitleFontSize == "md" || playerPrefs.subtitleFontSize == "lg") {
+            playerPrefs.subtitleFontSize
+        } else {
+            "md"
+        }
+        val safeOffset = playerPrefs.syncOffsetMs.coerceIn(-2000, 2000)
+        val clean = NativePlayerPrefs(
+            subtitleEnabled = playerPrefs.subtitleEnabled,
+            subtitleMode = safeMode,
+            subtitleFontSize = safeSize,
+            karaokeEnabled = playerPrefs.karaokeEnabled,
+            localModel = playerPrefs.localModel.trim(),
+            asrLanguage = playerPrefs.asrLanguage.trim().ifBlank { "ja" },
+            vadMode = playerPrefs.vadMode.trim().ifBlank { "standard" },
+            syncOffsetMs = safeOffset,
+        )
+        try {
+            val obj = JSONObject()
+                .put("subtitleEnabled", clean.subtitleEnabled)
+                .put("subtitleMode", clean.subtitleMode)
+                .put("subtitleFontSize", clean.subtitleFontSize)
+                .put("karaokeEnabled", clean.karaokeEnabled)
+                .put("localModel", clean.localModel)
+                .put("asrLanguage", clean.asrLanguage)
+                .put("vadMode", clean.vadMode)
+                .put("syncOffsetMs", clean.syncOffsetMs)
+            context.applicationContext
+                .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PLAYER_SUBTITLE_PREFS, obj.toString())
+                .apply()
+        } catch (_: Exception) {
+        }
+        return clean
     }
 
     private val WORKSPACE_SLUG_REGEX = Regex("[^A-Za-z0-9._-]+")

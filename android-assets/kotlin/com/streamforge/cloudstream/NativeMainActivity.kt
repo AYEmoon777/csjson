@@ -192,12 +192,31 @@ private fun NativeMainShell(
 
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
+    var playerPrefs by remember { mutableStateOf(NativePlayerPrefs()) }
+
+    fun applyPlayerPrefs(intent: Intent, prefs: NativePlayerPrefs) {
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, prefs.subtitleEnabled)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_MODE, prefs.subtitleMode)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_FONT_SIZE, prefs.subtitleFontSize)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_KARAOKE_ENABLED, prefs.karaokeEnabled)
+        if (prefs.localModel.isNotBlank()) {
+            intent.putExtra(NativeComposePlayerActivity.EXTRA_MODEL, prefs.localModel)
+        }
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_ASR_LANGUAGE, prefs.asrLanguage)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_VAD_MODE, prefs.vadMode)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS, prefs.syncOffsetMs)
+    }
 
     LaunchedEffect(Unit) {
-        val (pref, loaded) = withContext(Dispatchers.IO) {
-            NativeStore.isPreferNativeStart(context) to NativeStore.loadSnapshot(context, forceReload = true)
+        val (pref, pPrefs, loaded) = withContext(Dispatchers.IO) {
+            Triple(
+                NativeStore.isPreferNativeStart(context),
+                NativeStore.getPlayerPrefs(context),
+                NativeStore.loadSnapshot(context, forceReload = true),
+            )
         }
         preferNativeStart = pref
+        playerPrefs = pPrefs
         snapshot = loaded
     }
 
@@ -210,20 +229,70 @@ private fun NativeMainShell(
         activePlaybackDurationMs = 0L
 
         val data = result.data
-        if (result.resultCode == Activity.RESULT_OK && data != null && !histKey.isNullOrBlank()) {
-            val posMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
-            if (posMs >= 0L) {
-                scope.launch {
-                    val updated = withContext(Dispatchers.IO) {
-                        NativeStore.updateWatchProgress(context, histKey, posMs, histDurMs)
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val nextPrefs = NativePlayerPrefs(
+                subtitleEnabled = data.getBooleanExtra(
+                    NativeComposePlayerActivity.RESULT_SUBTITLE_ENABLED,
+                    playerPrefs.subtitleEnabled,
+                ),
+                subtitleMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_SUBTITLE_MODE)
+                    ?: playerPrefs.subtitleMode,
+                subtitleFontSize = data.getStringExtra(NativeComposePlayerActivity.RESULT_SUBTITLE_FONT_SIZE)
+                    ?: playerPrefs.subtitleFontSize,
+                karaokeEnabled = data.getBooleanExtra(
+                    NativeComposePlayerActivity.RESULT_KARAOKE_ENABLED,
+                    playerPrefs.karaokeEnabled,
+                ),
+                localModel = data.getStringExtra(NativeComposePlayerActivity.RESULT_MODEL)
+                    ?: playerPrefs.localModel,
+                asrLanguage = data.getStringExtra(NativeComposePlayerActivity.RESULT_ASR_LANGUAGE)
+                    ?: playerPrefs.asrLanguage,
+                vadMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_VAD_MODE)
+                    ?: playerPrefs.vadMode,
+                syncOffsetMs = data.getIntExtra(
+                    NativeComposePlayerActivity.RESULT_SYNC_OFFSET_MS,
+                    playerPrefs.syncOffsetMs,
+                ),
+            )
+            if (nextPrefs != playerPrefs) {
+                playerPrefs = nextPrefs
+                scope.launch(Dispatchers.IO) {
+                    NativeStore.savePlayerPrefs(context, nextPrefs)
+                }
+            }
+
+            if (!histKey.isNullOrBlank()) {
+                val posMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
+                val returnedDurMs = data.getLongExtra(NativeComposePlayerActivity.RESULT_DURATION_MS, 0L)
+                val effectiveDurMs = if (returnedDurMs > 0L) returnedDurMs else histDurMs
+                val returnedEp = data.getStringExtra(NativeComposePlayerActivity.RESULT_EPISODE_LABEL)?.trim().orEmpty()
+                val returnedUrl = data.getStringExtra(NativeComposePlayerActivity.RESULT_STREAM_URL)?.trim().orEmpty()
+                val returnedIsHls = if (data.hasExtra(NativeComposePlayerActivity.RESULT_IS_HLS)) {
+                    data.getBooleanExtra(NativeComposePlayerActivity.RESULT_IS_HLS, false)
+                } else {
+                    null
+                }
+                if (posMs >= 0L) {
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            NativeStore.updateWatchProgress(
+                                context = context,
+                                itemKey = histKey,
+                                positionMs = posMs,
+                                durationMs = effectiveDurMs,
+                                episodeLabel = returnedEp,
+                                streamUrl = returnedUrl,
+                                isHls = returnedIsHls,
+                            )
+                        }
+                        snapshot = updated
                     }
-                    snapshot = updated
                 }
             }
         }
     }
 
-    val launchPlayerWithHistory: (
+    fun launchPlayerWithHistory(
         title: String,
         siteName: String,
         pageUrl: String,
@@ -232,7 +301,9 @@ private fun NativeMainShell(
         episodeLabel: String,
         isHls: Boolean,
         useProxy: Boolean,
-    ) -> Unit = { title, siteName, pageUrl, streamUrl, posterUrl, episodeLabel, isHls, useProxy ->
+        playlistJson: String = "",
+        episodeIndex: Int = -1,
+    ) {
         val cleanStream = streamUrl.trim()
         if (cleanStream.isEmpty()) {
             Toast.makeText(context, "无效的播放链接", Toast.LENGTH_SHORT).show()
@@ -260,7 +331,12 @@ private fun NativeMainShell(
                 val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
                     putExtra(NativeComposePlayerActivity.EXTRA_URL, cleanStream)
                     putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, title.ifBlank { "原生播放" })
                     putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
+                    if (playlistJson.isNotBlank()) {
+                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, playlistJson)
+                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, episodeIndex)
+                    }
                     putExtra(
                         NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
                         ((savedItem?.currentTimeSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L),
@@ -268,7 +344,7 @@ private fun NativeMainShell(
                     if (headersJson.isNotBlank()) {
                         putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
                     }
-                    putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
+                    applyPlayerPrefs(this, playerPrefs)
                 }
                 playerLauncher.launch(intent)
             }
@@ -468,7 +544,7 @@ private fun NativeMainShell(
                                 if (headersJson.isNotEmpty()) {
                                     putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
                                 }
-                                putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
+                                applyPlayerPrefs(this, playerPrefs)
                             }
                             playerLauncher.launch(intent)
                         } else if (item.pageUrl.isNotBlank()) {
@@ -1108,12 +1184,13 @@ private fun NativeMainShell(
                     }
                 }
             },
-            onPlayEpisode = { item, episode ->
+            onPlayEpisode = { item, episode, lineEpisodes, epIndex ->
                 val proxyForPlay = if (isAggregateMode) {
                     activeWsForSearch?.sites?.firstOrNull { it.baseUrl == item.sourceBaseUrl }?.useProxy == true || snapshot.proxyConfig.enabled
                 } else {
                     searchTargetSite?.useProxy == true || snapshot.proxyConfig.enabled
                 }
+                val playlistJson = NativeStore.buildPlaylistJson(lineEpisodes)
                 vodSearchSite = null
                 showAggregateSearchDialog = false
                 launchPlayerWithHistory(
@@ -1125,6 +1202,8 @@ private fun NativeMainShell(
                     episode.name,
                     episode.isHls,
                     proxyForPlay,
+                    playlistJson,
+                    epIndex,
                 )
             },
         )
@@ -1933,6 +2012,7 @@ private fun NativeMemoryAndHistoryScreen(
             snapshot.watchHistory.filter { item ->
                 if (historyStatusFilter == 1 && item.completed) return@filter false
                 if (historyStatusFilter == 2 && !item.completed) return@filter false
+                if (historyStatusFilter == 3 && !item.isHls) return@filter false
                 if (tagKey.isNotEmpty()) {
                     val hasTag = item.tags.any { it.trim().equals(tagKey, ignoreCase = true) }
                     if (!hasTag) return@filter false
@@ -2037,6 +2117,7 @@ private fun NativeMemoryAndHistoryScreen(
                     FilterChipPill("全部", active = historyStatusFilter == 0, onClick = { historyStatusFilter = 0 })
                     FilterChipPill("观看中", active = historyStatusFilter == 1, onClick = { historyStatusFilter = 1 })
                     FilterChipPill("已看完", active = historyStatusFilter == 2, onClick = { historyStatusFilter = 2 })
+                    FilterChipPill("HLS", active = historyStatusFilter == 3, onClick = { historyStatusFilter = 3 })
                     if (availableTags.isNotEmpty()) {
                         Box(
                             modifier = Modifier
@@ -2764,13 +2845,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 16）",
+                    text = "纯原生无 WebView 架构（Phase 18）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "已修复 CMS 请求 URL 类型问题；新增全站并发聚合搜片、CMS 接口自动缓存（快 3 倍）与搜索历史，支持零 WebView 冷启动及一键发布 GitHub。",
+                    text = "原生播放器新增快速选集抽屉与字幕/语音偏好持久化，播完自动连播同步重置计时；搜片支持按站代理与展开全部剧集，全端保持零 WebView 流畅运行。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -4495,12 +4576,15 @@ private fun NativeVodSearchDialog(
     onDismiss: () -> Unit,
     onOpenBrowser: (String) -> Unit,
     onDiscoveredEndpoints: (Map<String, String>) -> Unit,
-    onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode) -> Unit,
+    onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode, List<NativeVodEpisode>, Int) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isAggregate = site == null
     val sessionKey = site?.id ?: "__aggregate__"
+    val proxyByBaseUrl = remember(sites) {
+        sites.associate { it.baseUrl to it.useProxy }
+    }
 
     var keyword by remember(sessionKey) { mutableStateOf("") }
     var isSearching by remember(sessionKey) { mutableStateOf(false) }
@@ -4510,6 +4594,7 @@ private fun NativeVodSearchDialog(
     var hasSearched by remember(sessionKey) { mutableStateOf(false) }
     var expandedKey by remember(sessionKey) { mutableStateOf<String?>(null) }
     var selectedLineIndex by remember(sessionKey) { mutableStateOf(0) }
+    var showAllEpisodesForKey by remember(sessionKey) { mutableStateOf<String?>(null) }
     var recentKeywords by remember(sessionKey) { mutableStateOf<List<String>>(emptyList()) }
 
     LaunchedEffect(sessionKey) {
@@ -4584,7 +4669,8 @@ private fun NativeVodSearchDialog(
                         }
                         if (agg.items.isNotEmpty()) {
                             val posterItems = agg.items.take(12).mapNotNull { vod ->
-                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.sourceBaseUrl, globalProxyEnabled) }
+                                val vodProxy = globalProxyEnabled || (proxyByBaseUrl[vod.sourceBaseUrl] == true)
+                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.sourceBaseUrl, vodProxy) }
                             }
                             if (posterItems.isNotEmpty()) {
                                 scope.launch(Dispatchers.IO) {
@@ -4720,7 +4806,7 @@ private fun NativeVodSearchDialog(
                         ) { _, item ->
                             val itemKey = "${item.sourceSiteName}_${item.id}"
                             val isExpanded = expandedKey == itemKey
-                            val itemProxy = globalProxyEnabled || (site?.useProxy == true)
+                            val itemProxy = globalProxyEnabled || (site?.useProxy ?: (proxyByBaseUrl[item.sourceBaseUrl] == true))
                             val posterBmp = rememberRemotePoster(
                                 url = item.posterUrl,
                                 useProxy = itemProxy,
@@ -4848,17 +4934,25 @@ private fun NativeVodSearchDialog(
                                                 }
                                             }
                                         }
-                                        val cappedEpisodes = if (activeLine.episodes.size > 48) activeLine.episodes.take(48) else activeLine.episodes
+                                        val lineKey = "${itemKey}_$safeIdx"
+                                        val isShowingAll = showAllEpisodesForKey == lineKey
+                                        val visibleEpisodes = if (!isShowingAll && activeLine.episodes.size > 48) {
+                                            activeLine.episodes.take(48)
+                                        } else {
+                                            activeLine.episodes
+                                        }
                                         FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(5.dp),
                                             verticalArrangement = Arrangement.spacedBy(5.dp),
                                         ) {
-                                            cappedEpisodes.forEach { ep ->
+                                            visibleEpisodes.forEachIndexed { epIdx, ep ->
                                                 Surface(
                                                     color = StreamForgeLightColors.White,
                                                     border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
                                                     shape = RoundedCornerShape(6.dp),
-                                                    modifier = Modifier.clickable { onPlayEpisode(item, ep) },
+                                                    modifier = Modifier.clickable {
+                                                        onPlayEpisode(item, ep, activeLine.episodes, epIdx)
+                                                    },
                                                 ) {
                                                     Text(
                                                         text = ep.name,
@@ -4871,9 +4965,19 @@ private fun NativeVodSearchDialog(
                                         }
                                         if (activeLine.episodes.size > 48) {
                                             Text(
-                                                text = "共 ${activeLine.episodes.size} 集（当前显示前 48 集以保持流畅）",
-                                                fontSize = 10.sp,
-                                                color = StreamForgeLightColors.Slate500,
+                                                text = if (isShowingAll) {
+                                                    "收起（共 ${activeLine.episodes.size} 集）"
+                                                } else {
+                                                    "展开全部 ${activeLine.episodes.size} 集"
+                                                },
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Blue600,
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        showAllEpisodesForKey = if (isShowingAll) null else lineKey
+                                                    }
+                                                    .padding(vertical = 2.dp),
                                             )
                                         }
                                     }

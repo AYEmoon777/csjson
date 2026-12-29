@@ -34,16 +34,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,6 +77,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,7 +118,9 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
 import kotlin.math.min
@@ -151,8 +158,16 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_SYNC_STRATEGY = "syncStrategy"
         const val EXTRA_SYNC_OFFSET_MS = "syncOffsetMs"
         const val EXTRA_GITHUB_REPO = "githubRepo"
+        const val EXTRA_PLAYLIST_JSON = "playlistJson"
+        const val EXTRA_EPISODE_INDEX = "episodeIndex"
+        const val EXTRA_BASE_TITLE = "baseTitle"
 
         const val RESULT_POSITION_MS = "positionMs"
+        const val RESULT_DURATION_MS = "durationMs"
+        const val RESULT_EPISODE_INDEX = "episodeIndex"
+        const val RESULT_EPISODE_LABEL = "episodeLabel"
+        const val RESULT_STREAM_URL = "streamUrl"
+        const val RESULT_IS_HLS = "isHls"
         const val RESULT_SUBTITLE_ENABLED = "subtitleEnabled"
         const val RESULT_SUBTITLE_MODE = "subtitleMode"
         const val RESULT_SUBTITLE_FONT_SIZE = "subtitleFontSize"
@@ -165,6 +180,12 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_SYNC_STRATEGY = "syncStrategy"
         const val RESULT_SYNC_OFFSET_MS = "syncOffsetMs"
     }
+
+    private data class PlaylistEpisode(
+        val name: String,
+        val url: String,
+        val isHls: Boolean,
+    )
 
     private var exoPlayer: ExoPlayer? = null
     private var subtitleEngine: LiveSubtitleEngine? = null
@@ -190,6 +211,14 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private var githubRepo = ""
     private var videoWidth = 16
     private var videoHeight = 9
+    private var playlist: List<PlaylistEpisode> = emptyList()
+    private var playlistNames: List<String> = emptyList()
+    private var cachedHttpFactory: DefaultHttpDataSource.Factory? = null
+    private var baseTitleText: String = ""
+    private val currentTitleState = mutableStateOf("原生播放")
+    private val currentEpisodeIndexState = mutableIntStateOf(-1)
+    private var currentStreamUrl: String = ""
+    private var currentIsHls: Boolean = false
 
     private val asrControlLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -237,10 +266,21 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
 
         val title = intent.getStringExtra(EXTRA_TITLE)?.trim().orEmpty().ifBlank { "原生播放" }
+        baseTitleText = intent.getStringExtra(EXTRA_BASE_TITLE)?.trim().orEmpty().ifBlank {
+            title.substringBefore(" · ").ifBlank { title }
+        }
+        playlist = parsePlaylistJson(intent.getStringExtra(EXTRA_PLAYLIST_JSON))
+        playlistNames = playlist.map { it.name }
+        val requestedIdx = intent.getIntExtra(EXTRA_EPISODE_INDEX, -1)
+        val initialIdx = if (requestedIdx in playlist.indices) requestedIdx else -1
+        currentEpisodeIndexState.intValue = initialIdx
+        currentTitleState.value = title
+        currentStreamUrl = streamUrl
         val headersMap = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
         val startPosMs = max(0L, intent.getLongExtra(EXTRA_START_POSITION_MS, 0L))
         val isHlsHint = intent.getBooleanExtra(EXTRA_IS_HLS, false) ||
             streamUrl.lowercase().contains(".m3u8")
+        currentIsHls = isHlsHint
 
         subtitleEnabledState.value = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, false)
         subtitleModeState.value = intent.getStringExtra(EXTRA_SUBTITLE_MODE)?.takeIf {
@@ -333,21 +373,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         if (headersMap.isNotEmpty()) {
             httpFactory.setDefaultRequestProperties(headersMap)
         }
+        cachedHttpFactory = httpFactory
 
-        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
-        if (isHlsHint) {
-            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
-        }
-        val mediaItem = mediaItemBuilder.build()
-        val mediaSource = if (isHlsHint) {
-            HlsMediaSource.Factory(httpFactory)
-                .setAllowChunklessPreparation(true)
-                .createMediaSource(mediaItem)
-        } else {
-            DefaultMediaSourceFactory(this)
-                .setDataSourceFactory(httpFactory)
-                .createMediaSource(mediaItem)
-        }
+        val mediaSource = buildMediaSource(streamUrl, isHlsHint, httpFactory)
 
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
@@ -372,11 +400,20 @@ class NativeComposePlayerActivity : ComponentActivity() {
 
         setContent {
             StreamForgeM3Theme {
+                val epIdx = currentEpisodeIndexState.intValue
                 NativeComposePlayerScreen(
                     player = player,
                     subtitleEngine = engine,
-                    title = title,
+                    title = currentTitleState.value,
                     inPipMode = inPipModeState.value,
+                    episodeIndex = epIdx,
+                    episodeCount = playlist.size,
+                    episodeNames = playlistNames,
+                    hasPrevEpisode = epIdx > 0 && playlist.size > 1,
+                    hasNextEpisode = epIdx >= 0 && epIdx + 1 < playlist.size,
+                    onPrevEpisode = { switchToEpisode(currentEpisodeIndexState.intValue - 1) },
+                    onNextEpisode = { switchToEpisode(currentEpisodeIndexState.intValue + 1) },
+                    onSelectEpisode = { targetIdx -> switchToEpisode(targetIdx) },
                     subtitleEnabled = subtitleEnabledState.value,
                     subtitleMode = subtitleModeState.value,
                     subtitleFontSize = subtitleFontSizeState.value,
@@ -527,8 +564,16 @@ class NativeComposePlayerActivity : ComponentActivity() {
 
     private fun finishWithResult() {
         val posMs = max(0L, exoPlayer?.currentPosition ?: 0L)
+        val durMs = max(0L, exoPlayer?.duration ?: 0L)
+        val epIdx = currentEpisodeIndexState.intValue
+        val epLabel = if (epIdx in playlist.indices) playlist[epIdx].name else ""
         val result = Intent().apply {
             putExtra(RESULT_POSITION_MS, posMs)
+            putExtra(RESULT_DURATION_MS, durMs)
+            putExtra(RESULT_EPISODE_INDEX, epIdx)
+            putExtra(RESULT_EPISODE_LABEL, epLabel)
+            putExtra(RESULT_STREAM_URL, currentStreamUrl)
+            putExtra(RESULT_IS_HLS, currentIsHls)
             putExtra(RESULT_SUBTITLE_ENABLED, subtitleEnabledState.value)
             putExtra(RESULT_SUBTITLE_MODE, subtitleModeState.value)
             putExtra(RESULT_SUBTITLE_FONT_SIZE, subtitleFontSizeState.value)
@@ -543,6 +588,71 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
         setResult(Activity.RESULT_OK, result)
         finish()
+    }
+
+    private fun buildMediaSource(
+        url: String,
+        isHlsHint: Boolean,
+        httpFactory: DefaultHttpDataSource.Factory,
+    ): MediaSource {
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(url))
+        if (isHlsHint) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        val mediaItem = mediaItemBuilder.build()
+        return if (isHlsHint) {
+            HlsMediaSource.Factory(httpFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(mediaItem)
+        } else {
+            DefaultMediaSourceFactory(this)
+                .setDataSourceFactory(httpFactory)
+                .createMediaSource(mediaItem)
+        }
+    }
+
+    private fun switchToEpisode(targetIndex: Int) {
+        val player = exoPlayer ?: return
+        val httpFactory = cachedHttpFactory ?: return
+        if (targetIndex !in playlist.indices) return
+        val ep = playlist[targetIndex]
+        val isHls = ep.isHls || ep.url.contains(".m3u8", ignoreCase = true)
+        currentEpisodeIndexState.intValue = targetIndex
+        currentStreamUrl = ep.url
+        currentIsHls = isHls
+        currentTitleState.value = if (baseTitleText.isNotBlank()) "$baseTitleText · ${ep.name}" else ep.name
+        try {
+            player.setSeekParameters(if (isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            player.setMediaSource(buildMediaSource(ep.url, isHls, httpFactory))
+            player.seekTo(0L)
+            player.playWhenReady = true
+            player.prepare()
+            subtitleEngine?.onSeek()
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "switchToEpisode", t, Thread.currentThread().name)
+        }
+    }
+
+    private fun parsePlaylistJson(raw: String?): List<PlaylistEpisode> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val limit = min(arr.length(), 200)
+            val list = ArrayList<PlaylistEpisode>(limit)
+            for (i in 0 until limit) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val url = obj.optString("url", "").trim()
+                if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+                    continue
+                }
+                val name = obj.optString("name", "").trim().ifBlank { "第${i + 1}集" }
+                val isHls = obj.optBoolean("isHls", url.contains(".m3u8", ignoreCase = true))
+                list.add(PlaylistEpisode(name = name, url = url, isHls = isHls))
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -597,6 +707,14 @@ private fun NativeComposePlayerScreen(
     subtitleEngine: LiveSubtitleEngine,
     title: String,
     inPipMode: Boolean,
+    episodeIndex: Int = -1,
+    episodeCount: Int = 0,
+    episodeNames: List<String> = emptyList(),
+    hasPrevEpisode: Boolean = false,
+    hasNextEpisode: Boolean = false,
+    onPrevEpisode: () -> Unit = {},
+    onNextEpisode: () -> Unit = {},
+    onSelectEpisode: (Int) -> Unit = {},
     subtitleEnabled: Boolean,
     subtitleMode: String,
     subtitleFontSize: String,
@@ -640,11 +758,15 @@ private fun NativeComposePlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubValueMs by remember { mutableLongStateOf(0L) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showEpisodeSheet by remember { mutableStateOf(false) }
 
     // 60fps native KTV bilingual subtitle frame directly from LiveSubtitleEngine
     var activeSubtitle by remember {
         mutableStateOf<LiveSubtitleEngine.ActiveSubtitleFrame?>(null)
     }
+
+    val currentHasNext by rememberUpdatedState(hasNextEpisode)
+    val currentOnNext by rememberUpdatedState(onNextEpisode)
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
@@ -664,6 +786,13 @@ private fun NativeComposePlayerScreen(
                     if (player.duration > 0L) {
                         durationMs = player.duration
                     }
+                } else if (playbackState == Player.STATE_ENDED && currentHasNext) {
+                    seekToast = "即将自动播放下一集"
+                    positionMs = 0L
+                    durationMs = 0L
+                    playbackError = ""
+                    isBuffering = true
+                    currentOnNext()
                 }
             }
 
@@ -690,8 +819,8 @@ private fun NativeComposePlayerScreen(
     }
 
     // Auto-hide transport HUD after 3.5s while playing
-    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet) {
-        if (controlsVisible && isPlaying && !showSubtitleSheet) {
+    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet) {
             delay(3500L)
             controlsVisible = false
         }
@@ -1081,6 +1210,45 @@ private fun NativeComposePlayerScreen(
                         ) {
                             Text(if (isPlaying) "暂停" else "播放", fontWeight = FontWeight.SemiBold)
                         }
+                        if (episodeCount > 1) {
+                            OutlinedButton(
+                                onClick = {
+                                    onPrevEpisode()
+                                    positionMs = 0L
+                                    durationMs = 0L
+                                    playbackError = ""
+                                    isBuffering = true
+                                    hudInteractionTick++
+                                },
+                                enabled = hasPrevEpisode,
+                            ) {
+                                Text("上一集", color = if (hasPrevEpisode) Color.White else Color(0xFF64748B))
+                            }
+                            if (episodeNames.size > 1) {
+                                OutlinedButton(
+                                    onClick = {
+                                        showEpisodeSheet = true
+                                        hudInteractionTick++
+                                    },
+                                ) {
+                                    val pickerLabel = if (episodeIndex >= 0) "选集 (${episodeIndex + 1}/$episodeCount)" else "选集 ($episodeCount)"
+                                    Text(pickerLabel, color = Color.White)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onNextEpisode()
+                                    positionMs = 0L
+                                    durationMs = 0L
+                                    playbackError = ""
+                                    isBuffering = true
+                                    hudInteractionTick++
+                                },
+                                enabled = hasNextEpisode,
+                            ) {
+                                Text("下一集", color = if (hasNextEpisode) Color.White else Color(0xFF64748B))
+                            }
+                        }
                         OutlinedButton(
                             onClick = {
                                 val target = max(0L, player.currentPosition - 10_000L)
@@ -1384,6 +1552,116 @@ private fun NativeComposePlayerScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+        }
+
+        // 8. In-Player Material 3 ModalBottomSheet for Instant Episode Switching (Zero Relaunch)
+        if (showEpisodeSheet && !inPipMode && episodeNames.size > 1) {
+            val epSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val episodeRows = remember(episodeNames) {
+                episodeNames.mapIndexed { idx, name -> idx to name }.chunked(3)
+            }
+            ModalBottomSheet(
+                onDismissRequest = { showEpisodeSheet = false },
+                sheetState = epSheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "快速选集（共 ${episodeNames.size} 集）",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (episodeIndex in episodeNames.indices) {
+                                    "当前播放：${episodeNames[episodeIndex]} · 点选原地无缝切换"
+                                } else {
+                                    "点选任意剧集原地无缝切换"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = { showEpisodeSheet = false }) {
+                            Text("关闭")
+                        }
+                    }
+                    HorizontalDivider()
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(
+                            items = episodeRows,
+                            key = { rowIdx, _ -> rowIdx },
+                        ) { _, rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowItems.forEach { (epIdx, epName) ->
+                                    val isCurrent = epIdx == episodeIndex
+                                    if (isCurrent) {
+                                        Button(
+                                            onClick = { showEpisodeSheet = false },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                        ) {
+                                            Text(
+                                                text = epName,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = {
+                                                onSelectEpisode(epIdx)
+                                                positionMs = 0L
+                                                durationMs = 0L
+                                                playbackError = ""
+                                                isBuffering = true
+                                                seekToast = "切换至：$epName"
+                                                showEpisodeSheet = false
+                                                hudInteractionTick++
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                                        ) {
+                                            Text(
+                                                text = epName,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                                repeat(3 - rowItems.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
         }
