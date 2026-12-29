@@ -184,12 +184,29 @@ data class NativeVodSearchItem(
     val sourceBaseUrl: String,
 )
 
+data class NativeVodCategory(
+    val id: String,
+    val name: String,
+)
+
+data class NativeDebugLogEntry(
+    val id: Long,
+    val tsMs: Long,
+    val level: String,
+    val tag: String,
+    val message: String,
+)
+
 data class NativeVodSearchResult(
     val ok: Boolean,
     val message: String,
     val endpointUrl: String = "",
     val latencyMs: Long = 0L,
     val items: List<NativeVodSearchItem> = emptyList(),
+    val categories: List<NativeVodCategory> = emptyList(),
+    val page: Int = 1,
+    val pageCount: Int = 1,
+    val total: Int = 0,
 )
 
 data class NativePlayerPrefs(
@@ -303,6 +320,7 @@ object NativeStore {
     private const val MAX_SITES_PER_WORKSPACE = 200
     private const val MAX_BATCH_PROBE_SITES = 20
     private const val MAX_IMPORT_BYTES = 1024 * 1024
+    private const val MAX_DEBUG_LOGS = 200
     private val CMS_API_SUFFIXES = listOf(
         "/api.php/provide/vod/",
         "/api.php/provide/vod/at/json/",
@@ -312,6 +330,12 @@ object NativeStore {
     val PRESET_TAGS: List<String> = listOf("电影", "剧集", "动漫", "综艺", "纪录", "收藏", "精彩", "待看")
 
     private val ioLock = Any()
+    private val debugLogLock = Any()
+    private val debugLogBuffer = ArrayDeque<NativeDebugLogEntry>(MAX_DEBUG_LOGS)
+    private var debugLogSeq: Long = 0L
+    private val debugTimeFmt = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
+    }
     private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
     private val BRANCH_NAME_REGEX = Regex("^[A-Za-z0-9._/-]{1,80}$")
     private val WHITESPACE_REGEX = Regex("\\s+")
@@ -326,6 +350,75 @@ object NativeStore {
 
     @Volatile
     private var cachedPlaylists: LinkedHashMap<String, NativeSavedPlaylist>? = null
+
+    /** Appends a bounded in-memory operational log entry (zero disk IO; never pass secrets/tokens). */
+    fun appendLog(level: String, tag: String, message: String) {
+        val cleanLevel = when (level.uppercase(Locale.US)) {
+            "ERROR", "WARN", "INFO" -> level.uppercase(Locale.US)
+            else -> "INFO"
+        }
+        val cleanTag = tag.trim().ifBlank { "APP" }.take(24)
+        val cleanMsg = message.trim().replace('\n', ' ').take(320)
+        if (cleanMsg.isEmpty()) return
+        synchronized(debugLogLock) {
+            if (debugLogBuffer.size >= MAX_DEBUG_LOGS) {
+                debugLogBuffer.removeFirst()
+            }
+            debugLogSeq += 1L
+            debugLogBuffer.addLast(
+                NativeDebugLogEntry(
+                    id = debugLogSeq,
+                    tsMs = System.currentTimeMillis(),
+                    level = cleanLevel,
+                    tag = cleanTag,
+                    message = cleanMsg,
+                )
+            )
+        }
+    }
+
+    /** Returns operational debug logs ordered newest-first for UI inspection. */
+    fun getDebugLogs(): List<NativeDebugLogEntry> {
+        synchronized(debugLogLock) {
+            if (debugLogBuffer.isEmpty()) return emptyList()
+            val out = ArrayList<NativeDebugLogEntry>(debugLogBuffer.size)
+            for (i in debugLogBuffer.size - 1 downTo 0) {
+                out.add(debugLogBuffer[i])
+            }
+            return out
+        }
+    }
+
+    fun getDebugLogCount(): Int {
+        synchronized(debugLogLock) {
+            return debugLogBuffer.size
+        }
+    }
+
+    fun clearDebugLogs() {
+        synchronized(debugLogLock) {
+            debugLogBuffer.clear()
+        }
+    }
+
+    fun formatDebugLogsText(): String {
+        val entries = getDebugLogs()
+        if (entries.isEmpty()) return "暂无运行日志"
+        val fmt = debugTimeFmt.get() ?: SimpleDateFormat("HH:mm:ss", Locale.US)
+        val sb = StringBuilder(entries.size * 72)
+        for (e in entries) {
+            sb.append('[')
+                .append(fmt.format(Date(e.tsMs)))
+                .append("] [")
+                .append(e.level)
+                .append("] [")
+                .append(e.tag)
+                .append("] ")
+                .append(e.message)
+                .append('\n')
+        }
+        return sb.toString().trimEnd()
+    }
 
     private val utcIsoMillisFmt = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat {
@@ -1000,7 +1093,100 @@ object NativeStore {
                 }
             }
             persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "MEMORY", "站点入库：$cleanName ($host)")
             return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, chosenId))
+        }
+    }
+
+    /**
+     * Atomically promotes all playableVerified site memories not already in the workspace.
+     * Single disk write with O(1) host deduplication and MAX_SITES_PER_WORKSPACE cap.
+     */
+    fun promotePlayableMemoriesToWorkspace(
+        context: Context,
+        workspaceId: String,
+    ): Result<Pair<Int, NativeAppSnapshot>> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val chosenId = if (snap.workspaces.any { it.id == workspaceId }) workspaceId
+            else snap.activeWorkspace?.id ?: "ws-default"
+            val existingWs = snap.workspaces.firstOrNull { it.id == chosenId }
+            val existingHosts = HashSet<String>((existingWs?.sites?.size ?: 0) + 16)
+            existingWs?.sites?.forEach { s ->
+                val h = s.host.lowercase(Locale.US)
+                if (h.isNotEmpty()) existingHosts.add(h)
+            }
+            val currentCount = existingWs?.sites?.size ?: 0
+            val capacityLeft = (MAX_SITES_PER_WORKSPACE - currentCount).coerceAtLeast(0)
+            if (capacityLeft == 0) {
+                return Result.failure(IllegalStateException("当前仓库已达站点上限 ($MAX_SITES_PER_WORKSPACE)"))
+            }
+            val nowMs = System.currentTimeMillis()
+            val addedItems = ArrayList<NativeSiteItem>()
+            val addedJsons = ArrayList<JSONObject>()
+            for (memory in snap.memoryRecords) {
+                if (!memory.playableVerified) continue
+                if (addedItems.size >= capacityLeft) break
+                val rawHost = memory.host.trim()
+                val baseUrl = normalizeHttpUrlInput(if (rawHost.startsWith("http", ignoreCase = true)) rawHost else "https://$rawHost")
+                val host = extractHost(baseUrl).lowercase(Locale.US)
+                if (baseUrl.isEmpty() || host.isEmpty() || !existingHosts.add(host)) continue
+                val cleanName = memory.siteName.trim().ifBlank { host }
+                val idx = addedItems.size
+                val newSiteJson = JSONObject().apply {
+                    put("id", "mem-$nowMs-$idx-${(host.hashCode() and 0xFFFF)}")
+                    put("name", cleanName)
+                    put("baseUrl", baseUrl)
+                    put("url", baseUrl)
+                    put("enabled", true)
+                    put("useProxy", memory.useProxy)
+                    put("playableVerified", true)
+                    put("searchVerified", memory.searchVerified)
+                    put("createdAt", formatIsoUtc(nowMs))
+                }
+                addedJsons.add(newSiteJson)
+                addedItems.add(parseSingleSiteItem(newSiteJson, 0, idx))
+            }
+            if (addedItems.isEmpty()) {
+                return Result.failure(IllegalStateException("没有新的可播站点记忆可入库"))
+            }
+            val nextWorkspaces = if (existingWs == null) {
+                val sitesArr = JSONArray()
+                for (j in addedJsons) sitesArr.put(j)
+                val wsJson = JSONObject().apply {
+                    put("id", chosenId)
+                    put("label", "综合影视")
+                    put("category", "综合影视")
+                    put("githubRepoName", "cloudstream-custom-repo")
+                    put("config", JSONObject())
+                    put("sites", sitesArr)
+                }
+                context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ACTIVE_WS, chosenId)
+                    .apply()
+                listOf(
+                    NativeWorkspaceItem(
+                        id = chosenId,
+                        label = "综合影视",
+                        category = "综合影视",
+                        githubRepoName = "cloudstream-custom-repo",
+                        config = JSONObject(),
+                        sites = addedItems,
+                        rawJson = wsJson,
+                    ),
+                )
+            } else {
+                snap.workspaces.map { ws ->
+                    if (ws.id != chosenId) ws
+                    else ws.copy(sites = addedItems + ws.sites)
+                }
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            val patched = patchWorkspacesSnapshot(context, nextWorkspaces, chosenId)
+            appendLog("INFO", "MEMORY", "批量入库 ${addedItems.size} 个可播站点到仓库 $chosenId")
+            return Result.success(addedItems.size to patched)
         }
     }
 
@@ -1938,6 +2124,38 @@ object NativeStore {
         }
     }
 
+    fun getSavedPlaylistSummaryMap(context: Context): Map<String, Pair<Int, Int>> {
+        synchronized(ioLock) {
+            val map = loadPlaylistsLocked(context)
+            if (map.isEmpty()) return emptyMap()
+            val out = HashMap<String, Pair<Int, Int>>(map.size)
+            for ((k, v) in map) {
+                if (v.episodeCount > 1) {
+                    out[k] = v.episodeIndex to v.episodeCount
+                }
+            }
+            return out
+        }
+    }
+
+    fun resolveNextEpisodeFromPlaylist(saved: NativeSavedPlaylist): Triple<Int, String, String>? {
+        val nextIdx = saved.episodeIndex + 1
+        if (saved.episodeIndex < 0 || nextIdx <= 0 || saved.playlistJson.isBlank()) return null
+        return try {
+            val arr = JSONArray(saved.playlistJson)
+            if (nextIdx >= arr.length()) return null
+            val obj = arr.optJSONObject(nextIdx) ?: return null
+            val url = obj.optString("url", "").trim()
+            if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) {
+                return null
+            }
+            val name = obj.optString("name", "").trim().ifBlank { "第${nextIdx + 1}集" }
+            Triple(nextIdx, name, url)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun removeHistoryPlaylist(context: Context, historyKey: String) {
         val cleanKey = historyKey.trim()
         if (cleanKey.isEmpty()) return
@@ -2179,6 +2397,33 @@ object NativeStore {
             arr.put(site.rawJson)
         }
         return arr.toString(2)
+    }
+
+    /**
+     * Resolves the CloudStream raw subscription URL (repo.json) for a workspace using
+     * configured GitHub sync repo/branch or workspace config baseRawUrl.
+     */
+    fun buildPublishedRepoRawUrl(context: Context, workspace: NativeWorkspaceItem): String {
+        val cfg = getGitHubSyncConfig(context)
+        val slug = normalizeRepoSlug(cfg.repoSlug)
+        val branch = cfg.branch.trim().ifBlank { "main" }
+        if (slug.isNotEmpty() && BRANCH_NAME_REGEX.matches(branch)) {
+            val wsSlug = workspace.githubRepoName
+                .lowercase(Locale.US)
+                .replace(WORKSPACE_SLUG_REGEX, "-")
+                .trim('-')
+                .ifBlank { "default" }
+            return "https://raw.githubusercontent.com/$slug/$branch/workspaces/$wsSlug/repo.json"
+        }
+        val baseRaw = workspace.config.optString("baseRawUrl", "").trim().trimEnd('/')
+        if (baseRaw.startsWith("http", ignoreCase = true) && !baseRaw.contains("your-username")) {
+            return "$baseRaw/repo.json"
+        }
+        val directSlug = normalizeRepoSlug(workspace.githubRepoName)
+        if (directSlug.isNotEmpty()) {
+            return "https://raw.githubusercontent.com/$directSlug/main/repo.json"
+        }
+        return ""
     }
 
     /**
@@ -2577,7 +2822,7 @@ object NativeStore {
         return emptyList()
     }
 
-    /** Strips transient wd= and pg= query params from a discovered CMS JSON endpoint URL (zero regex). */
+    /** Strips transient wd=, pg=, and t= query params from a discovered CMS JSON endpoint URL (zero regex). */
     private fun stripCmsQueryParam(rawEndpoint: String): String {
         val trimmed = rawEndpoint.trim()
         if (trimmed.isEmpty()) return ""
@@ -2594,7 +2839,7 @@ object NativeStore {
             if (part.isNotEmpty()) {
                 val eq = part.indexOf('=')
                 val key = (if (eq >= 0) part.substring(0, eq) else part).lowercase(Locale.US)
-                if (key != "wd" && key != "pg") {
+                if (key != "wd" && key != "pg" && key != "t") {
                     kept.add(part)
                 }
             }
@@ -2603,26 +2848,56 @@ object NativeStore {
         return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
     }
 
+    private fun parseVodCategories(root: JSONObject): List<NativeVodCategory> {
+        val arr = root.optJSONArray("class") ?: return emptyList()
+        val limit = minOf(arr.length(), 40)
+        val out = ArrayList<NativeVodCategory>(limit)
+        val seenIds = HashSet<String>(limit)
+        for (i in 0 until limit) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("type_id", "").trim()
+            val name = obj.optString("type_name", "").trim()
+            if (id.isNotEmpty() && name.isNotEmpty() && seenIds.add(id)) {
+                out.add(NativeVodCategory(id = id, name = name))
+            }
+        }
+        return out
+    }
+
     private fun buildVodSearchCandidates(
         rawBaseUrl: String,
         keyword: String,
         cachedCmsApiUrl: String = "",
+        page: Int = 1,
+        typeId: String = "",
     ): List<String> {
         val base = normalizeHttpUrlInput(rawBaseUrl)
         val cached = normalizeHttpUrlInput(cachedCmsApiUrl)
         if (base.isEmpty() && cached.isEmpty()) return emptyList()
         val encodedWd = android.net.Uri.encode(keyword.trim())
+        val safePage = page.coerceAtLeast(1)
+        val cleanType = typeId.trim()
+        val encodedType = if (cleanType.isNotEmpty()) android.net.Uri.encode(cleanType) else ""
         val candidates = ArrayList<String>(4)
 
-        fun appendDirectQuery(target: String) {
+        fun appendDirectQuery(rawTarget: String) {
+            val target = stripCmsQueryParam(rawTarget)
+            if (target.isEmpty()) return
             val lower = target.lowercase(Locale.US)
-            val sep = if (target.contains('?')) "&" else "?"
-            val query = when {
-                lower.contains("ac=detail") || lower.contains("ac=videolist") ->
-                    if (encodedWd.isEmpty()) target else "${target}${sep}wd=$encodedWd"
-                encodedWd.isEmpty() -> "${target}${sep}ac=detail&pg=1"
-                else -> "${target}${sep}ac=detail&wd=$encodedWd"
+            val sb = StringBuilder(target.length + 48)
+            sb.append(target)
+            var hasQ = target.contains('?')
+            fun addParam(k: String, v: String) {
+                sb.append(if (hasQ) '&' else '?').append(k).append('=').append(v)
+                hasQ = true
             }
+            if (!lower.contains("ac=detail") && !lower.contains("ac=videolist")) {
+                addParam("ac", "detail")
+            }
+            addParam("pg", safePage.toString())
+            if (encodedType.isNotEmpty()) addParam("t", encodedType)
+            if (encodedWd.isNotEmpty()) addParam("wd", encodedWd)
+            val query = sb.toString()
             if (!candidates.contains(query)) candidates.add(query)
         }
 
@@ -2641,7 +2916,11 @@ object NativeStore {
                 } catch (_: Throwable) {
                     base.trimEnd('/')
                 }
-                val suffixParams = if (encodedWd.isEmpty()) "?ac=detail&pg=1" else "?ac=detail&wd=$encodedWd"
+                val suffixParams = buildString(48) {
+                    append("?ac=detail&pg=").append(safePage)
+                    if (encodedType.isNotEmpty()) append("&t=").append(encodedType)
+                    if (encodedWd.isNotEmpty()) append("&wd=").append(encodedWd)
+                }
                 for (suffix in CMS_API_SUFFIXES) {
                     val url = "$origin$suffix$suffixParams"
                     if (!candidates.contains(url)) candidates.add(url)
@@ -2652,7 +2931,73 @@ object NativeStore {
     }
 
     /**
-     * Pure-native AppleCMS / MacCMS JSON VOD search routed via ProxyRouter (zero WebView).
+     * Lightweight CMS category list fetcher (?ac=list&pg=1, capped at 128KB) used only
+     * when ac=detail responses omit the `class` category array.
+     */
+    fun fetchVodCategories(
+        rawBaseUrl: String,
+        useProxy: Boolean,
+        cachedCmsApiUrl: String = "",
+    ): List<NativeVodCategory> {
+        val base = normalizeHttpUrlInput(rawBaseUrl)
+        val cached = normalizeHttpUrlInput(cachedCmsApiUrl)
+        val candidates = ArrayList<String>(3)
+        fun addListUrl(rawTarget: String) {
+            val cleaned = stripCmsQueryParam(rawTarget)
+            if (cleaned.isEmpty()) return
+            val qIdx = cleaned.indexOf('?')
+            val pathOnly = if (qIdx >= 0) cleaned.substring(0, qIdx) else cleaned
+            val listUrl = "$pathOnly?ac=list&pg=1"
+            if (!candidates.contains(listUrl)) candidates.add(listUrl)
+        }
+        if (cached.isNotEmpty()) addListUrl(cached)
+        if (base.isNotEmpty()) {
+            val lower = base.lowercase(Locale.US)
+            if (lower.contains("/api.php/provide/vod") || lower.contains("apijson.php")) {
+                addListUrl(base)
+            } else {
+                val origin = try {
+                    val u = URL(base)
+                    val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+                    "${u.protocol}://${u.host}$portPart"
+                } catch (_: Throwable) {
+                    base.trimEnd('/')
+                }
+                for (suffix in CMS_API_SUFFIXES) {
+                    val url = "$origin$suffix?ac=list&pg=1"
+                    if (!candidates.contains(url)) candidates.add(url)
+                }
+            }
+        }
+        for (endpoint in candidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 4500
+                conn.readTimeout = 6000
+                conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
+                conn.setRequestProperty("User-Agent", "CloudStreamForge-Native/1.0")
+                if (conn.responseCode !in 200..299) continue
+                val stream = conn.inputStream ?: continue
+                val body = readBoundedUtf8(stream, 131_072).trim()
+                if (!body.startsWith("{")) continue
+                val cats = parseVodCategories(JSONObject(body))
+                if (cats.isNotEmpty()) return cats
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    /**
+     * Pure-native AppleCMS / MacCMS JSON VOD search & category browse routed via ProxyRouter (zero WebView).
      * Caps response read at 1.5 MB and result count at 40 items for instant rendering.
      */
     fun searchVodCatalog(
@@ -2661,8 +3006,11 @@ object NativeStore {
         keyword: String,
         useProxy: Boolean,
         cachedCmsApiUrl: String = "",
+        page: Int = 1,
+        typeId: String = "",
     ): NativeVodSearchResult {
-        val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl)
+        val safePage = page.coerceAtLeast(1)
+        val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl, safePage, typeId)
         if (candidates.isEmpty()) {
             return NativeVodSearchResult(ok = false, message = "无效的站点地址")
         }
@@ -2691,6 +3039,9 @@ object NativeStore {
                     continue
                 }
                 val root = JSONObject(body)
+                val categories = parseVodCategories(root)
+                val resPage = root.optString("page", "$safePage").trim().toIntOrNull()?.coerceAtLeast(1) ?: safePage
+                val resPageCount = root.optString("pagecount", "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val listArr = root.optJSONArray("list") ?: JSONArray()
                 val limit = minOf(listArr.length(), 40)
                 val items = ArrayList<NativeVodSearchItem>(limit)
@@ -2717,14 +3068,26 @@ object NativeStore {
                         )
                     )
                 }
+                val resTotal = root.optString("total", "${items.size}").trim().toIntOrNull()?.coerceAtLeast(items.size) ?: items.size
                 val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                val msg = if (items.isEmpty()) "未搜到匹配影片" else "找到 ${items.size} 部 · ${latency}ms"
+                val msg = if (items.isEmpty()) {
+                    "未找到匹配影片"
+                } else if (resPageCount > 1) {
+                    "第 $resPage/$resPageCount 页 · 本页 ${items.size} 部 · ${latency}ms"
+                } else {
+                    "找到 ${items.size} 部 · ${latency}ms"
+                }
+                appendLog("INFO", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} p$resPage/${resPageCount} 命中 ${items.size} 部 (${latency}ms)")
                 return NativeVodSearchResult(
                     ok = true,
                     message = msg,
                     endpointUrl = endpoint,
                     latencyMs = latency,
                     items = items,
+                    categories = categories,
+                    page = resPage,
+                    pageCount = resPageCount,
+                    total = resTotal,
                 )
             } catch (t: Throwable) {
                 lastErr = t.message?.take(80) ?: t.javaClass.simpleName
@@ -2735,6 +3098,7 @@ object NativeStore {
                 }
             }
         }
+        appendLog("WARN", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$lastErr")
         return NativeVodSearchResult(
             ok = false,
             message = "搜片失败：$lastErr（站点若非 CMS 接口可点「打开浏览」嗅探）",
@@ -2833,6 +3197,7 @@ object NativeStore {
         } else {
             "已并发检索 ${targets.size} 站（${latency}ms），未找到匹配影片"
         }
+        appendLog(if (ok) "INFO" else "WARN", "AGG_SEARCH", msg)
         return NativeAggregateSearchResult(
             ok = ok,
             message = msg,
@@ -3192,7 +3557,10 @@ object NativeStore {
                 commitMessage = "chore(native): publish $path",
                 useProxy = useProxy,
             )
-            if (!res.ok) return res
+            if (!res.ok) {
+                appendLog("ERROR", "GH_PUBLISH", "发布失败 ($path)：${res.message}")
+                return res
+            }
         }
         val nowMs = System.currentTimeMillis()
         context.applicationContext
@@ -3200,6 +3568,7 @@ object NativeStore {
             .edit()
             .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
             .apply()
+        appendLog("INFO", "GH_PUBLISH", "已发布 3 文件至 $slug/$baseDir ($branch)")
         return NativeGitHubSyncResult(
             ok = true,
             message = "已发布 3 个文件至 $slug/$baseDir ($branch)",

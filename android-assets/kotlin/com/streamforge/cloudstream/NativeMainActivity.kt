@@ -203,6 +203,7 @@ private fun NativeMainShell(
     var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var showDebugLogsDialog by remember { mutableStateOf(false) }
     var showAddSiteDialog by remember { mutableStateOf(false) }
     var showAddWorkspaceDialog by remember { mutableStateOf(false) }
     var crashLogsTick by remember { mutableStateOf(0) }
@@ -234,6 +235,7 @@ private fun NativeMainShell(
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
     var playerPrefs by remember { mutableStateOf(NativePlayerPrefs()) }
+    var playlistSummaryMap by remember { mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap()) }
 
     fun applyPlayerPrefs(intent: Intent, prefs: NativePlayerPrefs) {
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, prefs.subtitleEnabled)
@@ -251,16 +253,20 @@ private fun NativeMainShell(
     }
 
     LaunchedEffect(Unit) {
-        val (pref, pPrefs, loaded) = withContext(Dispatchers.IO) {
-            Triple(
-                NativeStore.isPreferNativeStart(context),
-                NativeStore.getPlayerPrefs(context),
-                NativeStore.loadSnapshot(context, forceReload = true),
-            )
+        var pref = false
+        var pPrefs = NativePlayerPrefs()
+        var loaded = snapshot
+        var pMap: Map<String, Pair<Int, Int>> = emptyMap()
+        withContext(Dispatchers.IO) {
+            pref = NativeStore.isPreferNativeStart(context)
+            pPrefs = NativeStore.getPlayerPrefs(context)
+            loaded = NativeStore.loadSnapshot(context, forceReload = true)
+            pMap = NativeStore.getSavedPlaylistSummaryMap(context)
         }
         preferNativeStart = pref
         playerPrefs = pPrefs
         snapshot = loaded
+        playlistSummaryMap = pMap
     }
 
     val playerLauncher = rememberLauncherForActivityResult(
@@ -325,11 +331,11 @@ private fun NativeMainShell(
                 }
                 if (posMs >= 0L) {
                     scope.launch {
-                        val updated = withContext(Dispatchers.IO) {
+                        val (updated, pMap) = withContext(Dispatchers.IO) {
                             if (returnedEpIdx >= 0) {
                                 NativeStore.updateHistoryPlaylistIndex(context, histKey, returnedEpIdx)
                             }
-                            NativeStore.updateWatchProgress(
+                            val snap = NativeStore.updateWatchProgress(
                                 context = context,
                                 itemKey = histKey,
                                 positionMs = posMs,
@@ -338,8 +344,10 @@ private fun NativeMainShell(
                                 streamUrl = returnedUrl,
                                 isHls = returnedIsHls,
                             )
+                            snap to NativeStore.getSavedPlaylistSummaryMap(context)
                         }
                         snapshot = updated
+                        playlistSummaryMap = pMap
                     }
                 }
             }
@@ -363,7 +371,7 @@ private fun NativeMainShell(
             Toast.makeText(context, "无效的播放链接", Toast.LENGTH_SHORT).show()
         } else {
             scope.launch {
-                val (histKey, updatedSnap) = withContext(Dispatchers.IO) {
+                val (histKey, updatedSnap, nextPMap) = withContext(Dispatchers.IO) {
                     val rec = NativeStore.recordNativeWatchHistory(
                         context = context,
                         title = title,
@@ -384,9 +392,10 @@ private fun NativeMainShell(
                             baseTitle = title,
                         )
                     }
-                    rec
+                    Triple(rec.first, rec.second, NativeStore.getSavedPlaylistSummaryMap(context))
                 }
                 snapshot = updatedSnap
+                playlistSummaryMap = nextPMap
                 val savedItem = updatedSnap.watchHistory.firstOrNull { it.key == histKey }
                 activePlaybackHistoryKey = histKey
                 activePlaybackDurationMs = ((savedItem?.durationSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
@@ -681,6 +690,7 @@ private fun NativeMainShell(
 
                 NativeTab.MEMORY -> NativeMemoryAndHistoryScreen(
                     snapshot = snapshot,
+                    playlistSummaryMap = playlistSummaryMap,
                     onResumeHistory = { item ->
                         if (item.streamUrl.isNotBlank()) {
                             scope.launch {
@@ -724,15 +734,63 @@ private fun NativeMainShell(
                             Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
                         }
                     },
+                    onPlayNextHistoryEpisode = { item ->
+                        scope.launch {
+                            val savedPlaylist = withContext(Dispatchers.IO) {
+                                NativeStore.getHistoryPlaylist(context, item.key)
+                            }
+                            val nextEp = savedPlaylist?.let { NativeStore.resolveNextEpisodeFromPlaylist(it) }
+                            if (savedPlaylist == null || nextEp == null) {
+                                Toast.makeText(context, "暂无下一集信息", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val (nextIdx, nextName, nextUrl) = nextEp
+                                val nextIsHls = NativeStore.isHlsStreamUrl(nextUrl)
+                                val (updated, pMap) = withContext(Dispatchers.IO) {
+                                    NativeStore.updateHistoryPlaylistIndex(context, item.key, nextIdx)
+                                    val snap = NativeStore.updateWatchProgress(
+                                        context = context,
+                                        itemKey = item.key,
+                                        positionMs = 0L,
+                                        durationMs = 0L,
+                                        episodeLabel = nextName,
+                                        streamUrl = nextUrl,
+                                        isHls = nextIsHls,
+                                    )
+                                    snap to NativeStore.getSavedPlaylistSummaryMap(context)
+                                }
+                                snapshot = updated
+                                playlistSummaryMap = pMap
+                                activePlaybackHistoryKey = item.key
+                                activePlaybackDurationMs = 0L
+                                val headersJson = NativeStore.buildHeadersJson(item)
+                                val baseTitle = savedPlaylist.baseTitle.ifBlank { item.title }
+                                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                                    putExtra(NativeComposePlayerActivity.EXTRA_URL, nextUrl)
+                                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, "$baseTitle · $nextName")
+                                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
+                                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, nextIsHls)
+                                    putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
+                                    putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, nextIdx)
+                                    putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, 0L)
+                                    if (headersJson.isNotEmpty()) {
+                                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                                    }
+                                    applyPlayerPrefs(this, playerPrefs)
+                                }
+                                playerLauncher.launch(intent)
+                            }
+                        }
+                    },
                     onManageHistory = { item ->
                         editingHistoryKey = item.key
                     },
                     onDeleteHistory = { key ->
                         scope.launch {
-                            val updated = withContext(Dispatchers.IO) {
-                                NativeStore.removeWatchHistory(context, key)
+                            val (updated, pMap) = withContext(Dispatchers.IO) {
+                                NativeStore.removeWatchHistory(context, key) to NativeStore.getSavedPlaylistSummaryMap(context)
                             }
                             snapshot = updated
+                            playlistSummaryMap = pMap
                         }
                     },
                     onRequestClearHistory = {
@@ -764,6 +822,21 @@ private fun NativeMainShell(
                             }
                         }
                     },
+                    onPromoteAllPlayableMemories = {
+                        val activeWsId = snapshot.activeWorkspace?.id ?: ""
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                NativeStore.promotePlayableMemoriesToWorkspace(context, activeWsId)
+                            }
+                            res.onSuccess { (addedCount, updated) ->
+                                snapshot = updated
+                                statusBanner = "已批量将 $addedCount 个可播站点加入当前仓库"
+                                Toast.makeText(context, "批量入库成功：$addedCount 个站点", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "批量入库失败", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    },
                     onDeleteMemory = { host ->
                         scope.launch {
                             val updated = withContext(Dispatchers.IO) {
@@ -780,6 +853,7 @@ private fun NativeMainShell(
                 NativeTab.REPO -> NativeRepoStudioScreen(
                     snapshot = snapshot,
                     publishingWorkspaceId = publishingWorkspaceId,
+                    onAddWorkspace = { showAddWorkspaceDialog = true },
                     onPreviewRepo = { ws ->
                         scope.launch {
                             val json = withContext(Dispatchers.IO) { NativeStore.buildRepoJson(ws) }
@@ -798,6 +872,18 @@ private fun NativeMainShell(
                         scope.launch {
                             val json = withContext(Dispatchers.IO) { NativeStore.buildSourcesJson(ws) }
                             copyPlainText(context, "sources.json", json)
+                        }
+                    },
+                    onCopyRepoUrl = { ws ->
+                        scope.launch {
+                            val url = withContext(Dispatchers.IO) {
+                                NativeStore.buildPublishedRepoRawUrl(context, ws)
+                            }
+                            if (url.isNotBlank()) {
+                                copyPlainText(context, "订阅链", url)
+                            } else {
+                                Toast.makeText(context, "请先在「GitHub」页配置云同步仓库或仓库 baseRawUrl", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     onShareSources = { ws ->
@@ -866,6 +952,7 @@ private fun NativeMainShell(
                     onOpenProxy = { showProxyDialog = true },
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenCrashLogs = { showCrashLogsDialog = true },
+                    onOpenDebugLogs = { showDebugLogsDialog = true },
                     onClearPosterCache = {
                         scope.launch {
                             val deleted = withContext(Dispatchers.IO) {
@@ -1196,6 +1283,7 @@ private fun NativeMainShell(
                                 NativeStore.clearWatchHistory(context)
                             }
                             snapshot = updated
+                            playlistSummaryMap = emptyMap()
                             Toast.makeText(context, "已清空观看历史", Toast.LENGTH_SHORT).show()
                         }
                     },
@@ -1523,6 +1611,12 @@ private fun NativeMainShell(
                 showCrashLogsDialog = false
                 crashLogsTick++
             },
+        )
+    }
+
+    if (showDebugLogsDialog) {
+        NativeDebugLogDialog(
+            onDismiss = { showDebugLogsDialog = false },
         )
     }
 
@@ -2397,13 +2491,16 @@ private fun NativeExtractorScreen(
 @Composable
 private fun NativeMemoryAndHistoryScreen(
     snapshot: NativeAppSnapshot,
+    playlistSummaryMap: Map<String, Pair<Int, Int>>,
     onResumeHistory: (NativeWatchHistoryItem) -> Unit,
+    onPlayNextHistoryEpisode: (NativeWatchHistoryItem) -> Unit,
     onManageHistory: (NativeWatchHistoryItem) -> Unit,
     onDeleteHistory: (String) -> Unit,
     onRequestClearHistory: () -> Unit,
     onOpenMemorySite: (String) -> Unit,
     onToggleMemoryProxy: (String) -> Unit,
     onPromoteMemorySite: (NativeMemoryItem) -> Unit,
+    onPromoteAllPlayableMemories: () -> Unit,
     onDeleteMemory: (String) -> Unit,
     onRequestClearMemory: () -> Unit,
 ) {
@@ -2416,9 +2513,22 @@ private fun NativeMemoryAndHistoryScreen(
         }
         set
     }
+    val promotablePlayableCount = remember(snapshot.memoryRecords, activeWsHostSet) {
+        var count = 0
+        val seen = HashSet<String>()
+        for (rec in snapshot.memoryRecords) {
+            if (!rec.playableVerified) continue
+            val h = rec.host.trim().lowercase(Locale.US)
+            if (h.isNotEmpty() && !activeWsHostSet.contains(h) && seen.add(h)) {
+                count++
+            }
+        }
+        count
+    }
     var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
     var historyQuery by remember { mutableStateOf("") }
-    var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed
+    var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed, 3=hls, 4=playlist
+    var historySortMode by remember { mutableStateOf(0) } // 0=recent, 1=progress, 2=title
     var selectedTag by remember { mutableStateOf<String?>(null) }
     var memoryQuery by remember { mutableStateOf("") }
     var memoryFilter by remember { mutableStateOf(0) } // 0=all, 1=playable, 2=proxy
@@ -2442,24 +2552,31 @@ private fun NativeMemoryAndHistoryScreen(
         }
     }
 
-    val filteredHistory by remember(snapshot.watchHistory, historyQuery, historyStatusFilter, selectedTag) {
+    val filteredHistory by remember(snapshot.watchHistory, historyQuery, historyStatusFilter, historySortMode, selectedTag, playlistSummaryMap) {
         derivedStateOf {
             val q = historyQuery.trim().lowercase(Locale.US)
             val tagKey = selectedTag?.trim() ?: ""
-            if (q.isEmpty() && historyStatusFilter == 0 && tagKey.isEmpty()) {
-                return@derivedStateOf snapshot.watchHistory
-            }
-            snapshot.watchHistory.filter { item ->
-                if (historyStatusFilter == 1 && item.completed) return@filter false
-                if (historyStatusFilter == 2 && !item.completed) return@filter false
-                if (historyStatusFilter == 3 && !item.isHls) return@filter false
-                if (tagKey.isNotEmpty()) {
-                    val hasTag = item.tags.any {
-                        it.equals(tagKey, ignoreCase = true) || it.trim().equals(tagKey, ignoreCase = true)
+            val baseList = if (q.isEmpty() && historyStatusFilter == 0 && tagKey.isEmpty()) {
+                snapshot.watchHistory
+            } else {
+                snapshot.watchHistory.filter { item ->
+                    if (historyStatusFilter == 1 && item.completed) return@filter false
+                    if (historyStatusFilter == 2 && !item.completed) return@filter false
+                    if (historyStatusFilter == 3 && !item.isHls) return@filter false
+                    if (historyStatusFilter == 4 && !playlistSummaryMap.containsKey(item.key)) return@filter false
+                    if (tagKey.isNotEmpty()) {
+                        val hasTag = item.tags.any {
+                            it.equals(tagKey, ignoreCase = true) || it.trim().equals(tagKey, ignoreCase = true)
+                        }
+                        if (!hasTag) return@filter false
                     }
-                    if (!hasTag) return@filter false
+                    q.isEmpty() || item.searchBlob.contains(q)
                 }
-                q.isEmpty() || item.searchBlob.contains(q)
+            }
+            when (historySortMode) {
+                1 -> baseList.sortedByDescending { it.progressPercent }
+                2 -> baseList.sortedBy { it.title.lowercase(Locale.US) }
+                else -> baseList
             }
         }
     }
@@ -2560,6 +2677,32 @@ private fun NativeMemoryAndHistoryScreen(
                     FilterChipPill("观看中", active = historyStatusFilter == 1, onClick = { historyStatusFilter = 1 })
                     FilterChipPill("已看完", active = historyStatusFilter == 2, onClick = { historyStatusFilter = 2 })
                     FilterChipPill("HLS", active = historyStatusFilter == 3, onClick = { historyStatusFilter = 3 })
+                    if (playlistSummaryMap.isNotEmpty()) {
+                        FilterChipPill("连播", active = historyStatusFilter == 4, onClick = { historyStatusFilter = 4 })
+                    }
+                    val sortLabel = when (historySortMode) {
+                        1 -> "排序:进度"
+                        2 -> "排序:片名"
+                        else -> "排序:最近"
+                    }
+                    Surface(
+                        color = if (historySortMode != 0) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate100,
+                        border = BorderStroke(
+                            1.dp,
+                            if (historySortMode != 0) StreamForgeLightColors.Blue200 else StreamForgeLightColors.Slate200,
+                        ),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier.clickable { historySortMode = (historySortMode + 1) % 3 },
+                    ) {
+                        Text(
+                            text = sortLabel,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (historySortMode != 0) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate700,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            maxLines = 1,
+                        )
+                    }
                     if (availableTags.isNotEmpty()) {
                         Box(
                             modifier = Modifier
@@ -2653,7 +2796,9 @@ private fun NativeMemoryAndHistoryScreen(
                         WatchHistoryRowCard(
                             item = item,
                             tagColorMap = snapshot.tagColorMap,
+                            playlistInfo = playlistSummaryMap[item.key],
                             onResume = { onResumeHistory(item) },
+                            onPlayNextEpisode = { onPlayNextHistoryEpisode(item) },
                             onManage = { onManageHistory(item) },
                             onDelete = { onDeleteHistory(item.key) },
                         )
@@ -2675,14 +2820,32 @@ private fun NativeMemoryAndHistoryScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FilterChipPill("全部", active = memoryFilter == 0, onClick = { memoryFilter = 0 })
                     FilterChipPill("可播", active = memoryFilter == 1, onClick = { memoryFilter = 1 })
                     FilterChipPill("需代理", active = memoryFilter == 2, onClick = { memoryFilter = 2 })
-                    Spacer(Modifier.weight(1f))
+                    if (promotablePlayableCount > 0) {
+                        Surface(
+                            color = StreamForgeLightColors.Emerald50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { onPromoteAllPlayableMemories() },
+                        ) {
+                            Text(
+                                text = "批量入库($promotablePlayableCount)",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Emerald700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     if (snapshot.memoryRecords.isNotEmpty()) {
                         Surface(
                             color = StreamForgeLightColors.Rose50,
@@ -2816,7 +2979,9 @@ private fun NativeMemoryAndHistoryScreen(
 private fun WatchHistoryRowCard(
     item: NativeWatchHistoryItem,
     tagColorMap: Map<String, Int>,
+    playlistInfo: Pair<Int, Int>? = null,
     onResume: () -> Unit,
+    onPlayNextEpisode: () -> Unit = {},
     onManage: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -2953,6 +3118,7 @@ private fun WatchHistoryRowCard(
                     val metaBadgeCount =
                         (if (item.siteName.isNotBlank()) 1 else 0) +
                             (if (item.episodeLabel.isNotBlank()) 1 else 0) +
+                            (if (playlistInfo != null) 1 else 0) +
                             (if (resText.isNotBlank()) 1 else 0) +
                             (if (item.isHls) 1 else 0) +
                             (if (item.useProxy) 1 else 0)
@@ -2976,6 +3142,14 @@ private fun WatchHistoryRowCard(
                         }
                         if (item.episodeLabel.isNotBlank()) {
                             SmallTag(item.episodeLabel, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                        }
+                        if (playlistInfo != null && playlistInfo.second > 1) {
+                            val queueLabel = if (playlistInfo.first >= 0) {
+                                "连播 ${playlistInfo.first + 1}/${playlistInfo.second}"
+                            } else {
+                                "连播 ${playlistInfo.second}集"
+                            }
+                            SmallTag(queueLabel, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
                         }
                         if (resText.isNotBlank()) {
                             SmallTag(resText, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
@@ -3046,12 +3220,36 @@ private fun WatchHistoryRowCard(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = StreamForgeLightColors.Blue600,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val hasNextInQueue = playlistInfo != null &&
+                        playlistInfo.first >= 0 &&
+                        playlistInfo.first + 1 < playlistInfo.second
+                    if (hasNextInQueue) {
+                        Surface(
+                            color = StreamForgeLightColors.Emerald50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.clickable { onPlayNextEpisode() },
+                        ) {
+                            Text(
+                                text = "下集 ›",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Emerald700,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StreamForgeLightColors.Blue600,
+                    )
+                }
             }
         }
     }
@@ -3061,9 +3259,11 @@ private fun WatchHistoryRowCard(
 private fun NativeRepoStudioScreen(
     snapshot: NativeAppSnapshot,
     publishingWorkspaceId: String?,
+    onAddWorkspace: () -> Unit,
     onPreviewRepo: (NativeWorkspaceItem) -> Unit,
     onPreviewPlugins: (NativeWorkspaceItem) -> Unit,
     onCopySources: (NativeWorkspaceItem) -> Unit,
+    onCopyRepoUrl: (NativeWorkspaceItem) -> Unit,
     onShareSources: (NativeWorkspaceItem) -> Unit,
     onSaveSourcesFile: (NativeWorkspaceItem) -> Unit,
     onEditWorkspace: (NativeWorkspaceItem) -> Unit,
@@ -3074,9 +3274,45 @@ private fun NativeRepoStudioScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
+        item(key = "repo-header", contentType = "header") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "多仓库管理 (${snapshot.workspaces.size})",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = StreamForgeLightColors.Slate900,
+                    )
+                    Text(
+                        text = "共 ${snapshot.totalSiteCount} 个站点 · 支持导出 sources.json 与一键发布",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                }
+                Button(
+                    onClick = onAddWorkspace,
+                    modifier = Modifier.height(34.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                ) {
+                    Icon(
+                        imageVector = StreamForgeIcons.Plus,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.5.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("新建仓库", fontSize = 11.sp, maxLines = 1)
+                }
+            }
+        }
         if (snapshot.workspaces.isEmpty()) {
             item(key = "repo-empty", contentType = "empty") {
-                EmptyCard("暂无仓库数据", "请从 Web 版点击「打开原生外壳」自动同步，或从顶部「恢复」导入备份 JSON。")
+                EmptyCard("暂无仓库数据", "点击右上角「新建仓库」，或从顶部「恢复」导入备份 JSON。")
             }
         } else {
             itemsIndexed(
@@ -3145,6 +3381,14 @@ private fun NativeRepoStudioScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             ) {
                                 Text("复制源", fontSize = 11.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onCopyRepoUrl(ws) },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Text("订阅链", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { onEditWorkspace(ws) },
@@ -3236,6 +3480,7 @@ private fun NativeGitHubAndSystemScreen(
     onOpenProxy: () -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenCrashLogs: () -> Unit,
+    onOpenDebugLogs: () -> Unit,
     onClearPosterCache: () -> Unit,
     onExportBackup: () -> Unit,
     onOpenRestore: () -> Unit,
@@ -3316,13 +3561,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 25）",
+                    text = "纯原生无 WebView 架构（Phase 27）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "观看历史续播自动恢复完整多集队列（LRU 本地缓存，续播也能无缝选集与连播）；原生播放器新增 4 档画幅比例持久化（适配/撑满/16:9/4:3）及耳机断开自动暂停保护。",
+                    text = "CMS 站点支持分类浏览与翻页，站点记忆支持一键批量入库可播源，播放器新增媒体技术信息面板（支持外部播放器/悬浮小窗直转），并内置实时运行日志台。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -3428,13 +3673,25 @@ private fun NativeGitHubAndSystemScreen(
                         fontWeight = FontWeight.SemiBold,
                         color = StreamForgeLightColors.Slate900,
                     )
-                    Text(
-                        text = "查看日志 ›",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (crashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Blue600,
-                        modifier = Modifier.clickable { onOpenCrashLogs() },
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "运行日志 ›",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Blue600,
+                            modifier = Modifier.clickable { onOpenDebugLogs() },
+                        )
+                        Text(
+                            text = "异常日志 ›",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (crashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Blue600,
+                            modifier = Modifier.clickable { onOpenCrashLogs() },
+                        )
+                    }
                 }
                 Text(
                     text = "当前版本：$versionStr · 异常日志：$crashCount 条",
@@ -5062,6 +5319,11 @@ private fun NativeVodSearchDialog(
     var statusOk by remember(sessionKey) { mutableStateOf(false) }
     var statusMessage by remember(sessionKey) { mutableStateOf("") }
     var resultItems by remember(sessionKey) { mutableStateOf<List<NativeVodSearchItem>>(emptyList()) }
+    var categories by remember(sessionKey) { mutableStateOf<List<NativeVodCategory>>(emptyList()) }
+    var selectedTypeId by remember(sessionKey) { mutableStateOf("") }
+    var currentPage by remember(sessionKey) { mutableStateOf(1) }
+    var pageCount by remember(sessionKey) { mutableStateOf(1) }
+    var totalCount by remember(sessionKey) { mutableStateOf(0) }
     var hasSearched by remember(sessionKey) { mutableStateOf(false) }
     var expandedKey by remember(sessionKey) { mutableStateOf<String?>(null) }
     var selectedLineIndex by remember(sessionKey) { mutableStateOf(0) }
@@ -5074,20 +5336,16 @@ private fun NativeVodSearchDialog(
     val directCount = directResultItems.size
     val visibleResultItems = if (!directStreamOnly || directCount == 0) resultItems else directResultItems
 
-    LaunchedEffect(sessionKey) {
-        recentKeywords = withContext(Dispatchers.IO) {
-            NativeStore.getRecentVodSearches(context)
-        }
-    }
-
-    val triggerSearch: (String) -> Unit = { rawQ ->
+    val executeQuery: (String, Int, String, Boolean) -> Unit = { rawQ, targetPage, targetTypeId, recordRecent ->
         if (!isSearching) {
             val q = rawQ.trim()
+            val safePage = targetPage.coerceAtLeast(1)
             keyword = q
+            selectedTypeId = targetTypeId
             isSearching = true
             scope.launch {
                 try {
-                    if (q.isNotEmpty()) {
+                    if (recordRecent && q.isNotEmpty()) {
                         val nextRecent = withContext(Dispatchers.IO) {
                             NativeStore.addRecentVodSearch(context, q)
                         }
@@ -5102,16 +5360,37 @@ private fun NativeVodSearchDialog(
                                 keyword = q,
                                 useProxy = useProxy,
                                 cachedCmsApiUrl = site.cmsApiUrl,
+                                page = safePage,
+                                typeId = targetTypeId,
                             )
                         }
                         hasSearched = true
                         statusOk = res.ok
                         statusMessage = res.message
                         resultItems = res.items
+                        currentPage = res.page
+                        pageCount = res.pageCount
+                        totalCount = res.total
+                        if (res.categories.isNotEmpty()) {
+                            categories = res.categories
+                        }
                         expandedKey = res.items.firstOrNull()?.let { "${it.sourceSiteName}_${it.id}" }
                         selectedLineIndex = 0
                         if (res.ok && res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
                             onDiscoveredEndpoints(mapOf(site.id to res.endpointUrl))
+                        }
+                        if (res.ok && categories.isEmpty()) {
+                            val discoveredApi = res.endpointUrl.ifBlank { site.cmsApiUrl }
+                            scope.launch {
+                                val cats = withContext(Dispatchers.IO) {
+                                    NativeStore.fetchVodCategories(
+                                        rawBaseUrl = site.baseUrl,
+                                        useProxy = useProxy,
+                                        cachedCmsApiUrl = discoveredApi,
+                                    )
+                                }
+                                if (cats.isNotEmpty()) categories = cats
+                            }
                         }
                         if (res.ok && res.items.isNotEmpty()) {
                             val posterItems = res.items.take(12).mapNotNull { vod ->
@@ -5139,6 +5418,9 @@ private fun NativeVodSearchDialog(
                         statusOk = agg.ok
                         statusMessage = agg.message
                         resultItems = agg.items
+                        currentPage = 1
+                        pageCount = 1
+                        totalCount = agg.items.size
                         expandedKey = agg.items.firstOrNull()?.let { "${it.sourceSiteName}_${it.id}" }
                         selectedLineIndex = 0
                         if (agg.discoveredEndpoints.isNotEmpty()) {
@@ -5167,13 +5449,26 @@ private fun NativeVodSearchDialog(
         }
     }
 
+    val triggerSearch: (String) -> Unit = { rawQ ->
+        executeQuery(rawQ, 1, if (rawQ.trim().isNotEmpty()) "" else selectedTypeId, true)
+    }
+
+    LaunchedEffect(sessionKey) {
+        recentKeywords = withContext(Dispatchers.IO) {
+            NativeStore.getRecentVodSearches(context)
+        }
+        if (site != null) {
+            executeQuery("", 1, "", false)
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StreamForgeLightColors.White,
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = if (site != null) "原生搜片 · ${site.name}" else "全站并发搜片（当前仓库）",
+                    text = if (site != null) "原生片库 · ${site.name}" else "全站并发搜片（当前仓库）",
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = StreamForgeLightColors.Slate900,
@@ -5182,7 +5477,7 @@ private fun NativeVodSearchDialog(
                 )
                 Text(
                     text = if (site != null) {
-                        if (site.cmsApiUrl.isNotBlank()) "已缓存 CMS 接口 · 直连秒搜并自动续播" else "免 WebView 直连 CMS 接口 · 自动缓存并记录历史"
+                        if (site.cmsApiUrl.isNotBlank()) "已缓存 CMS 接口 · 支持分类浏览、翻页与直连秒搜" else "免 WebView 直连 CMS 接口 · 自动拉取分类与最新片单"
                     } else {
                         "最多并发检索 12 个启用站 · 自动缓存 CMS 接口并优先展示直链"
                     },
@@ -5216,7 +5511,30 @@ private fun NativeVodSearchDialog(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
                         modifier = Modifier.height(38.dp),
                     ) {
-                        Text(if (isSearching) "搜索中" else "搜索", fontSize = 11.5.sp)
+                        Text(if (isSearching) "加载中" else "搜索", fontSize = 11.5.sp)
+                    }
+                }
+
+                if (site != null && categories.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChipPill(
+                            label = "全部分类",
+                            active = selectedTypeId.isEmpty() && keyword.isBlank(),
+                            onClick = { executeQuery("", 1, "", false) },
+                        )
+                        categories.forEach { cat ->
+                            FilterChipPill(
+                                label = cat.name,
+                                active = selectedTypeId == cat.id,
+                                onClick = { executeQuery("", 1, cat.id, false) },
+                            )
+                        }
                     }
                 }
 
@@ -5261,8 +5579,9 @@ private fun NativeVodSearchDialog(
                 }
 
                 if (hasSearched && statusMessage.isNotEmpty()) {
+                    val extraTotal = if (site != null && totalCount > resultItems.size) " · 共 $totalCount 部" else ""
                     Text(
-                        text = statusMessage,
+                        text = "$statusMessage$extraTotal",
                         fontSize = 11.sp,
                         color = if (statusOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
                         maxLines = 2,
@@ -5284,7 +5603,7 @@ private fun NativeVodSearchDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(320.dp),
+                            .height(300.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(
@@ -5472,10 +5791,42 @@ private fun NativeVodSearchDialog(
                             }
                         }
                     }
+                    if (site != null && pageCount > 1) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedButton(
+                                enabled = !isSearching && currentPage > 1,
+                                onClick = { executeQuery(keyword, currentPage - 1, selectedTypeId, false) },
+                                modifier = Modifier.height(32.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text("上一页", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                            }
+                            Text(
+                                text = "第 $currentPage / $pageCount 页",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = StreamForgeLightColors.Slate600,
+                            )
+                            OutlinedButton(
+                                enabled = !isSearching && currentPage < pageCount,
+                                onClick = { executeQuery(keyword, currentPage + 1, selectedTypeId, false) },
+                                modifier = Modifier.height(32.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(7.dp),
+                            ) {
+                                Text("下一页", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                            }
+                        }
+                    }
                 } else if (!hasSearched) {
                     Text(
                         text = if (site != null) {
-                            "提示：输入关键词或留空点「搜索」检测该站点的 AppleCMS / MacCMS JSON 接口，命中后会自动缓存以加快后续搜索。"
+                            "正在直连该站点 CMS JSON 接口拉取最新片单与分类..."
                         } else {
                             "提示：输入片名点「搜索」会并发检索当前仓库最多 12 个启用站，自动缓存可用接口并优先排序直链结果。"
                         },
@@ -5794,4 +6145,194 @@ private fun NativeBatchProbeDialog(
         },
     )
 }
+
+@Composable
+private fun NativeDebugLogDialog(
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var logs by remember { mutableStateOf(NativeStore.getDebugLogs()) }
+    var levelFilter by remember { mutableStateOf("ALL") }
+    var query by remember { mutableStateOf("") }
+    val timeFmt = remember { java.text.SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    val filteredLogs = remember(logs, levelFilter, query) {
+        val q = query.trim().lowercase(Locale.US)
+        logs.filter { entry ->
+            val okLevel = levelFilter == "ALL" || entry.level == levelFilter
+            if (!okLevel) return@filter false
+            q.isEmpty() || entry.tag.lowercase(Locale.US).contains(q) || entry.message.lowercase(Locale.US).contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = StreamForgeLightColors.White,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "实时运行日志 (${logs.size})",
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = StreamForgeLightColors.Slate900,
+                    )
+                    Text(
+                        text = "纯内存环形缓冲（最多 200 条 · 不含任何密钥）",
+                        fontSize = 10.5.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                }
+                Text(
+                    text = "刷新",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = StreamForgeLightColors.Blue600,
+                    modifier = Modifier
+                        .clickable { logs = NativeStore.getDebugLogs() }
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = "筛选标签或日志内容...",
+                    leadingIcon = StreamForgeIcons.Search,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChipPill("全部", active = levelFilter == "ALL", onClick = { levelFilter = "ALL" })
+                    FilterChipPill("INFO", active = levelFilter == "INFO", onClick = { levelFilter = "INFO" })
+                    FilterChipPill("WARN", active = levelFilter == "WARN", onClick = { levelFilter = "WARN" })
+                    FilterChipPill("ERROR", active = levelFilter == "ERROR", onClick = { levelFilter = "ERROR" })
+                }
+                if (filteredLogs.isEmpty()) {
+                    Text(
+                        text = if (logs.isEmpty()) "暂无运行日志，执行搜片、探测、批量入库或发布操作后会在此实时记录。" else "没有匹配的日志条目。",
+                        fontSize = 11.5.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(290.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        itemsIndexed(
+                            items = filteredLogs,
+                            key = { _, item -> item.id },
+                        ) { _, entry ->
+                            val badgeBg = when (entry.level) {
+                                "ERROR" -> StreamForgeLightColors.Rose50
+                                "WARN" -> StreamForgeLightColors.Amber50
+                                else -> StreamForgeLightColors.Blue50
+                            }
+                            val badgeFg = when (entry.level) {
+                                "ERROR" -> StreamForgeLightColors.Rose700
+                                "WARN" -> StreamForgeLightColors.Amber700
+                                else -> StreamForgeLightColors.Blue700
+                            }
+                            Surface(
+                                color = StreamForgeLightColors.Slate50,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = timeFmt.format(java.util.Date(entry.tsMs)),
+                                            fontSize = 9.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = StreamForgeLightColors.Slate500,
+                                        )
+                                        Surface(
+                                            color = badgeBg,
+                                            shape = RoundedCornerShape(4.dp),
+                                        ) {
+                                            Text(
+                                                text = entry.level,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = badgeFg,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = entry.tag,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = StreamForgeLightColors.Slate700,
+                                        )
+                                    }
+                                    Text(
+                                        text = entry.message,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        color = StreamForgeLightColors.Slate800,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (logs.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = {
+                            NativeStore.clearDebugLogs()
+                            logs = emptyList()
+                            Toast.makeText(context, "已清空运行日志", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                    ) {
+                        Text("清空", fontSize = 11.5.sp, color = StreamForgeLightColors.Rose700)
+                    }
+                    Button(
+                        onClick = {
+                            copyPlainText(context, "运行日志", NativeStore.formatDebugLogsText())
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                    ) {
+                        Text("复制全部", fontSize = 11.5.sp)
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
+            }
+        },
+    )
+}
+
 

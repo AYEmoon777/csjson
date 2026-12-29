@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 25）</span>
+              <span>纯原生无 WebView 界面（Phase 27）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              观看历史续播自动恢复多集连播队列；播放器新增 4 档画幅记忆（适配/撑满/16:9/4:3）、耳机拔出自动暂停与定时暂停，全程零 WebView。
+              CMS 站点支持分类浏览与翻页、站点记忆支持一键批量入库可播源、播放器新增媒体技术信息面板（支持外部播放器/悬浮小窗直转），并内置实时运行日志台。
             </p>
           </div>
           <button

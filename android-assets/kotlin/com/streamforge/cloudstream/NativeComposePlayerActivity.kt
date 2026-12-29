@@ -2,6 +2,8 @@ package com.streamforge.cloudstream
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -10,6 +12,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -230,6 +233,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val currentEpisodeIndexState = mutableIntStateOf(-1)
     private var currentStreamUrl: String = ""
     private var currentIsHls: Boolean = false
+    private var currentReferer: String = ""
+    private var currentUserAgent: String = ""
+    private var currentCookie: String = ""
 
     private val asrControlLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -288,6 +294,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         currentTitleState.value = title
         currentStreamUrl = streamUrl
         val headersMap = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
+        currentReferer = headersMap.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+        currentUserAgent = headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
+        currentCookie = headersMap.entries.firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value.orEmpty()
         val startPosMs = max(0L, intent.getLongExtra(EXTRA_START_POSITION_MS, 0L))
         val isHlsHint = intent.getBooleanExtra(EXTRA_IS_HLS, false) ||
             streamUrl.lowercase().contains(".m3u8")
@@ -458,6 +467,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     onSetBrightnessLevel = { level -> applyBrightnessLevel(level) },
                     onGetVolumeLevel = { readVolumeLevel() },
                     onSetVolumeLevel = { level -> applyVolumeLevel(level) },
+                    onCopyStreamUrl = { copyCurrentStreamUrl() },
+                    streamUrl = currentStreamUrl,
+                    isHlsStream = currentIsHls,
+                    onOpenExternalPlayer = { openInExternalPlayer() },
+                    onLaunchFloatingOverlay = { launchFloatingOverlayPip() },
                     onVideoSizeChanged = { w, h ->
                         if (w > 0 && h > 0) {
                             videoWidth = w
@@ -592,6 +606,69 @@ class NativeComposePlayerActivity : ComponentActivity() {
             am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
         } catch (_: Throwable) {
             // Ignore Do-Not-Disturb or OEM volume restriction exceptions
+        }
+    }
+
+    private fun copyCurrentStreamUrl(): Boolean {
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return false
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+            cm.setPrimaryClip(ClipData.newPlainText("stream_url", url))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun openInExternalPlayer(): Boolean {
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return false
+        return try {
+            exoPlayer?.pause()
+            val mime = if (currentIsHls) "application/x-mpegURL" else "video/*"
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(url), mime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(Intent.createChooser(viewIntent, "选择外部播放器"))
+            NativeStore.appendLog("INFO", "PLAYER", "调用外部播放器打开流")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun launchFloatingOverlayPip(): Boolean {
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            return false
+        }
+        return try {
+            val posMs = max(0L, exoPlayer?.currentPosition ?: 0L)
+            exoPlayer?.pause()
+            val svcIntent = Intent(this, FloatingPipService::class.java).apply {
+                action = FloatingPipService.ACTION_START
+                putExtra(FloatingPipService.EXTRA_STREAM_URL, url)
+                putExtra(FloatingPipService.EXTRA_STREAM_TYPE, if (currentIsHls) "hls" else "mp4")
+                putExtra(FloatingPipService.EXTRA_TITLE, currentTitleState.value)
+                putExtra(FloatingPipService.EXTRA_START_MS, posMs)
+                if (currentReferer.isNotBlank()) putExtra(FloatingPipService.EXTRA_REFERER, currentReferer)
+                if (currentUserAgent.isNotBlank()) putExtra(FloatingPipService.EXTRA_USER_AGENT, currentUserAgent)
+                if (currentCookie.isNotBlank()) putExtra(FloatingPipService.EXTRA_COOKIE, currentCookie)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+            NativeStore.appendLog("INFO", "PLAYER", "切至全局悬浮小窗播放")
+            finishWithResult()
+            true
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "launchFloatingOverlayPip", t, Thread.currentThread().name)
+            false
         }
     }
 
@@ -813,6 +890,11 @@ private fun NativeComposePlayerScreen(
     onSetBrightnessLevel: (Float) -> Unit = {},
     onGetVolumeLevel: () -> Float = { 0.5f },
     onSetVolumeLevel: (Float) -> Unit = {},
+    onCopyStreamUrl: () -> Boolean = { false },
+    streamUrl: String = "",
+    isHlsStream: Boolean = false,
+    onOpenExternalPlayer: () -> Boolean = { false },
+    onLaunchFloatingOverlay: () -> Boolean = { false },
     onVideoSizeChanged: (Int, Int) -> Unit,
     onToggleSubtitle: (Boolean) -> Unit,
     onSubtitleModeChange: (String) -> Unit,
@@ -845,6 +927,7 @@ private fun NativeComposePlayerScreen(
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
+    var showInfoSheet by remember { mutableStateOf(false) }
     var sleepTimerActive by remember { mutableStateOf(false) }
     var sleepRemainingSec by remember { mutableIntStateOf(0) }
     var sleepAfterEpisode by remember { mutableStateOf(false) }
@@ -929,8 +1012,8 @@ private fun NativeComposePlayerScreen(
     }
 
     // Auto-hide transport HUD after 3.5s while playing
-    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet, showSleepSheet) {
-        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet && !showSleepSheet) {
+    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet, showSleepSheet, showInfoSheet) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet) {
             delay(3500L)
             controlsVisible = false
         }
@@ -1236,6 +1319,15 @@ private fun NativeComposePlayerScreen(
                         OutlinedButton(onClick = onClose) {
                             Text("返回")
                         }
+                        OutlinedButton(
+                            onClick = {
+                                if (onCopyStreamUrl()) {
+                                    seekToast = "已复制流地址"
+                                }
+                            },
+                        ) {
+                            Text("复制地址")
+                        }
                         Button(
                             onClick = {
                                 playbackError = ""
@@ -1539,6 +1631,19 @@ private fun NativeComposePlayerScreen(
                         }
                         OutlinedButton(
                             onClick = {
+                                val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                val target = min(maxDur, player.currentPosition + 85_000L)
+                                player.seekTo(target)
+                                subtitleEngine.onSeek()
+                                positionMs = target
+                                seekToast = "跳过片头 +85秒"
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("跳过片头", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
                                 val speeds = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
                                 val idx = speeds.indexOfFirst { kotlin.math.abs(it - speed) < 0.05f }
                                 val next = speeds[(idx + 1) % speeds.size]
@@ -1630,6 +1735,14 @@ private fun NativeComposePlayerScreen(
                                 text = sleepLabel,
                                 color = if (sleepTimerActive || sleepAfterEpisode) StreamForgeColors.ReadyGreen else Color.White,
                             )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showInfoSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("信息", color = Color.White)
                         }
                     }
                 }
@@ -2061,6 +2174,130 @@ private fun NativeComposePlayerScreen(
                         },
                         label = { Text("本集播完后暂停（不自动连播）") },
                     )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+            }
+        }
+
+        // 10. In-Player Media Tech Info & External/Overlay Actions ModalBottomSheet (zero polling overhead)
+        if (showInfoSheet && !inPipMode) {
+            val infoSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val vFmt = player.videoFormat
+            val aFmt = player.audioFormat
+            val resLabel = if (vFmt != null && vFmt.width > 0 && vFmt.height > 0) {
+                "${vFmt.width} × ${vFmt.height}"
+            } else {
+                "未知"
+            }
+            val fpsLabel = if (vFmt != null && vFmt.frameRate > 0f && vFmt.frameRate.isFinite()) {
+                "${vFmt.frameRate.roundToInt()} fps"
+            } else {
+                "-"
+            }
+            val vCodecLabel = listOfNotNull(
+                vFmt?.sampleMimeType?.substringAfter('/'),
+                vFmt?.codecs?.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").ifBlank { "未知" }
+            val aCodecLabel = buildString {
+                val base = aFmt?.sampleMimeType?.substringAfter('/') ?: "未知"
+                append(base)
+                if (aFmt != null && aFmt.channelCount > 0) append(" · ${aFmt.channelCount}ch")
+                if (aFmt != null && aFmt.sampleRate > 0) append(" · ${aFmt.sampleRate / 1000}kHz")
+            }
+            val bufAheadSec = max(0L, (player.bufferedPosition - player.currentPosition) / 1000L)
+            val streamHost = try {
+                Uri.parse(streamUrl).host?.ifBlank { "本地/未知" } ?: "未知"
+            } catch (_: Throwable) {
+                "未知"
+            }
+            ModalBottomSheet(
+                onDismissRequest = { showInfoSheet = false },
+                sheetState = infoSheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "媒体信息与播放操作",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "${if (isHlsStream) "HLS (m3u8)" else "直连视频"} · $streamHost",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = { showInfoSheet = false }) {
+                            Text("关闭")
+                        }
+                    }
+                    HorizontalDivider()
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "视频规格：$resLabel · $fpsLabel · $vCodecLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = "音频轨道：$aCodecLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = "缓冲余量：+${bufAheadSec} 秒 · 倍速 ${speed}× · 画幅 $aspectMode",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                seekToast = if (onCopyStreamUrl()) "已复制流地址" else "复制失败"
+                                showInfoSheet = false
+                            },
+                        ) {
+                            Text("复制流地址")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showInfoSheet = false
+                                if (!onOpenExternalPlayer()) {
+                                    seekToast = "未找到可用的外部播放器"
+                                }
+                            },
+                        ) {
+                            Text("外部播放器")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showInfoSheet = false
+                                if (!onLaunchFloatingOverlay()) {
+                                    seekToast = "请先在系统设置中授予悬浮窗权限"
+                                }
+                            },
+                        ) {
+                            Text("悬浮小窗")
+                        }
+                    }
                     Spacer(modifier = Modifier.height(6.dp))
                 }
             }
