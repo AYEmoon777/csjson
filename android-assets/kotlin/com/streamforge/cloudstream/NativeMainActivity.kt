@@ -1,5 +1,6 @@
 package com.streamforge.cloudstream
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -13,6 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,10 +30,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -46,6 +49,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,9 +60,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 private enum class NativeTab(val label: String) {
     EXTRACTOR("提取工坊"),
@@ -74,10 +82,27 @@ private enum class NativeTab(val label: String) {
     GITHUB("GitHub"),
 }
 
+private fun emptySnapshot(): NativeAppSnapshot {
+    return NativeAppSnapshot(
+        workspaces = emptyList(),
+        activeWorkspaceId = "",
+        watchHistory = emptyList(),
+        tagColorMap = emptyMap(),
+        memoryRecords = emptyList(),
+        proxyConfig = NativeProxyConfig(),
+        updateRepo = "",
+        lastSyncedAtMs = 0L,
+    )
+}
+
 /**
- * Pure Kotlin + Jetpack Compose zero-WebView main shell (Phase 1).
- * Mirrors the exact original TopBar, icon mark, light Slate/Blue/Violet palette,
- * 4-tab navigation, and Lucide vector icons with zero Chromium WebView memory overhead.
+ * Pure Kotlin + Jetpack Compose zero-WebView main shell (Phase 2).
+ * Features:
+ * - Zero main-thread disk I/O with volatile snapshot caching
+ * - Async two-tier LRU poster cache (RAM + disk, RGB_565 downsampled)
+ * - Exact Web schema parity & colored tag palette (FNV-1a hashed)
+ * - Live search + status/tag filter bars with derivedStateOf & safe deduplicated LazyColumn keys
+ * - NativeComposePlayerActivity progress write-back with request headers passthrough
  */
 class NativeMainActivity : ComponentActivity() {
 
@@ -90,23 +115,6 @@ class NativeMainActivity : ComponentActivity() {
         setContent {
             StreamForgeLightTheme {
                 NativeMainShell(
-                    onOpenNativePlayer = { title, url, isHls, startSec, _ ->
-                        if (url.isBlank()) {
-                            Toast.makeText(this, "当前记录暂无可直连视频流地址", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val intent = Intent(this, NativeComposePlayerActivity::class.java).apply {
-                                putExtra(NativeComposePlayerActivity.EXTRA_URL, url)
-                                putExtra(NativeComposePlayerActivity.EXTRA_TITLE, title)
-                                putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
-                                putExtra(
-                                    NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
-                                    (startSec * 1000.0).toLong().coerceAtLeast(0L),
-                                )
-                                putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
-                            }
-                            startActivity(intent)
-                        }
-                    },
                     onOpenInAppBrowser = { url ->
                         val target = url.trim().ifBlank { "https://example.com" }
                         val intent = Intent(this, InAppBrowserActivity::class.java).apply {
@@ -129,7 +137,6 @@ class NativeMainActivity : ComponentActivity() {
 
 @Composable
 private fun NativeMainShell(
-    onOpenNativePlayer: (title: String, url: String, isHls: Boolean, startSec: Double, useProxy: Boolean) -> Unit,
     onOpenInAppBrowser: (url: String) -> Unit,
     onOpenNativeAsrPanel: () -> Unit,
     onBackToWebShell: () -> Unit,
@@ -137,12 +144,44 @@ private fun NativeMainShell(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var snapshot by remember { mutableStateOf(NativeStore.loadSnapshot(context)) }
+    var snapshot by remember { mutableStateOf(NativeStore.getCachedSnapshot() ?: emptySnapshot()) }
     var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var jsonPreviewTitle by remember { mutableStateOf<String?>(null) }
     var jsonPreviewBody by remember { mutableStateOf("") }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
+    var activePlaybackDurationMs by remember { mutableStateOf(0L) }
+
+    // Async initial snapshot load off the main thread for instant first paint
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            NativeStore.loadSnapshot(context, forceReload = true)
+        }
+        snapshot = loaded
+    }
+
+    val playerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val histKey = activePlaybackHistoryKey
+        val histDurMs = activePlaybackDurationMs
+        activePlaybackHistoryKey = null
+        activePlaybackDurationMs = 0L
+
+        if (result.resultCode == Activity.RESULT_OK && result.data != null && !histKey.isNullOrBlank()) {
+            val posMs = result.data!!.getLongExtra(NativeComposePlayerActivity.RESULT_POSITION_MS, -1L)
+            if (posMs >= 0L) {
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.updateWatchProgress(context, histKey, posMs, histDurMs)
+                    }
+                    snapshot = updated
+                }
+            }
+        }
+    }
 
     val restoreLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -164,7 +203,10 @@ private fun NativeMainShell(
                     }
                 }
                 result.onSuccess { msg ->
-                    snapshot = NativeStore.loadSnapshot(context)
+                    val reloaded = withContext(Dispatchers.IO) {
+                        NativeStore.loadSnapshot(context, forceReload = true)
+                    }
+                    snapshot = reloaded
                     statusBanner = msg
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
@@ -259,8 +301,12 @@ private fun NativeMainShell(
                 NativeTab.EXTRACTOR -> NativeExtractorScreen(
                     snapshot = snapshot,
                     onSelectWorkspace = { wsId ->
-                        NativeStore.setActiveWorkspace(context, wsId)
-                        snapshot = NativeStore.loadSnapshot(context)
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.setActiveWorkspace(context, wsId)
+                            }
+                            snapshot = updated
+                        }
                     },
                     onOpenBrowser = onOpenInAppBrowser,
                     onOpenAsrPanel = onOpenNativeAsrPanel,
@@ -272,25 +318,49 @@ private fun NativeMainShell(
                     snapshot = snapshot,
                     onResumeHistory = { item ->
                         if (item.streamUrl.isNotBlank()) {
-                            onOpenNativePlayer(
-                                item.title,
-                                item.streamUrl,
-                                item.isHls,
-                                item.currentTimeSeconds,
-                                item.useProxy,
-                            )
+                            activePlaybackHistoryKey = item.key
+                            activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                            val headersJson = NativeStore.buildHeadersJson(item)
+                            val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+                                putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
+                                putExtra(NativeComposePlayerActivity.EXTRA_TITLE, item.title)
+                                putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
+                                putExtra(
+                                    NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
+                                    (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L),
+                                )
+                                if (headersJson.isNotEmpty()) {
+                                    putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+                                }
+                                putExtra(NativeComposePlayerActivity.EXTRA_SUBTITLE_ENABLED, false)
+                            }
+                            playerLauncher.launch(intent)
                         } else if (item.pageUrl.isNotBlank()) {
                             onOpenInAppBrowser(item.pageUrl)
+                        } else if (item.detailUrl.isNotBlank()) {
+                            onOpenInAppBrowser(item.detailUrl)
+                        } else {
+                            Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
                         }
                     },
                     onDeleteHistory = { key ->
-                        snapshot = NativeStore.removeWatchHistory(context, key)
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.removeWatchHistory(context, key)
+                            }
+                            snapshot = updated
+                        }
                     },
                     onOpenMemorySite = { host ->
                         onOpenInAppBrowser("https://$host")
                     },
                     onDeleteMemory = { host ->
-                        snapshot = NativeStore.removeMemoryRecord(context, host)
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.removeMemoryRecord(context, host)
+                            }
+                            snapshot = updated
+                        }
                     },
                 )
 
@@ -314,11 +384,24 @@ private fun NativeMainShell(
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
                     onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
+                    onRefreshSnapshot = {
+                        scope.launch {
+                            val reloaded = withContext(Dispatchers.IO) {
+                                NativeStore.loadSnapshot(context, forceReload = true)
+                            }
+                            snapshot = reloaded
+                            Toast.makeText(context, "已刷新本地缓存数据", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onBackToWebShell = onBackToWebShell,
                     onSaveUpdateRepo = { repo ->
-                        NativeStore.saveUpdateRepo(context, repo)
-                        snapshot = NativeStore.loadSnapshot(context)
-                        Toast.makeText(context, "已保存更新仓库", Toast.LENGTH_SHORT).show()
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.saveUpdateRepo(context, repo)
+                            }
+                            snapshot = updated
+                            Toast.makeText(context, "已保存更新仓库", Toast.LENGTH_SHORT).show()
+                        }
                     },
                 )
             }
@@ -329,15 +412,19 @@ private fun NativeMainShell(
         NativeProxySettingsDialog(
             initial = snapshot.proxyConfig,
             onDismiss = { showProxyDialog = false },
-            onSave = { updated ->
-                NativeStore.saveProxyConfig(context, updated)
-                snapshot = NativeStore.loadSnapshot(context)
+            onSave = { updatedCfg ->
                 showProxyDialog = false
-                Toast.makeText(
-                    context,
-                    if (updated.enabled) "SOCKS5 代理已开启 (:${updated.port})" else "SOCKS5 代理已关闭",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                scope.launch {
+                    val updatedSnap = withContext(Dispatchers.IO) {
+                        NativeStore.saveProxyConfig(context, updatedCfg)
+                    }
+                    snapshot = updatedSnap
+                    Toast.makeText(
+                        context,
+                        if (updatedCfg.enabled) "SOCKS5 代理已开启 (:${updatedCfg.port})" else "SOCKS5 代理已关闭",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             },
         )
     }
@@ -625,7 +712,28 @@ private fun NativeExtractorScreen(
     onOpenRepoTab: () -> Unit,
 ) {
     var quickUrl by remember { mutableStateOf("") }
+    var siteQuery by remember { mutableStateOf("") }
+    var siteFilter by remember { mutableStateOf(0) } // 0=all, 1=verified, 2=proxy
+
     val activeWs = snapshot.activeWorkspace
+    val filteredSites by remember(activeWs, siteQuery, siteFilter) {
+        derivedStateOf {
+            val all = activeWs?.sites ?: emptyList()
+            val q = siteQuery.trim().lowercase(Locale.US)
+            all.filter { site ->
+                val filterOk = when (siteFilter) {
+                    1 -> site.playableVerified
+                    2 -> site.useProxy
+                    else -> true
+                }
+                if (!filterOk) return@filter false
+                if (q.isEmpty()) true
+                else site.name.lowercase(Locale.US).contains(q) ||
+                    site.host.lowercase(Locale.US).contains(q) ||
+                    site.baseUrl.lowercase(Locale.US).contains(q)
+            }
+        }
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(12.dp),
@@ -634,7 +742,7 @@ private fun NativeExtractorScreen(
     ) {
         // Workspace switcher strip matching RepoSwitcherBar.tsx
         if (snapshot.workspaces.isNotEmpty()) {
-            item {
+            item(key = "ws-strip", contentType = "ws-strip") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -677,7 +785,7 @@ private fun NativeExtractorScreen(
         }
 
         // Quick URL browser / sniff entry card
-        item {
+        item(key = "extractor-header", contentType = "card-header") {
             Surface(
                 color = StreamForgeLightColors.White,
                 border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -726,20 +834,19 @@ private fun NativeExtractorScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        OutlinedTextField(
+                        CompactTextField(
                             value = quickUrl,
                             onValueChange = { quickUrl = it },
-                            placeholder = { Text("输入视频网页地址打开嗅探...", fontSize = 12.sp) },
-                            singleLine = true,
+                            placeholder = "输入视频网页地址打开嗅探...",
+                            leadingIcon = StreamForgeIcons.Globe,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(10.dp),
                         )
                         Button(
                             onClick = { onOpenBrowser(quickUrl) },
                             colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier.height(48.dp),
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            modifier = Modifier.height(38.dp),
                         ) {
                             Text("打开", fontSize = 12.sp)
                         }
@@ -791,7 +898,7 @@ private fun NativeExtractorScreen(
         }
 
         if (activeWs == null || activeWs.sites.isEmpty()) {
-            item {
+            item(key = "extractor-empty", contentType = "empty") {
                 Surface(
                     color = StreamForgeLightColors.White,
                     border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -812,13 +919,13 @@ private fun NativeExtractorScreen(
                             modifier = Modifier.size(28.dp),
                         )
                         Text(
-                            text = "尚未导入站点规则数据",
+                            text = "尚未同步站点规则数据",
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = StreamForgeLightColors.Slate800,
                         )
                         Text(
-                            text = "点击顶部「恢复」导入旧版统一备份 JSON，即可将所有仓库、站点与记忆库无缝迁入纯原生架构。",
+                            text = "从 Web 版点击「打开原生外壳」会自动同步全部仓库与历史，也可点顶部「恢复」手动导入统一备份 JSON。",
                             fontSize = 11.5.sp,
                             color = StreamForgeLightColors.Slate500,
                         )
@@ -841,59 +948,89 @@ private fun NativeExtractorScreen(
                 }
             }
         } else {
-            items(activeWs.sites, key = { it.id }) { site ->
-                Surface(
-                    color = StreamForgeLightColors.White,
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenBrowser(site.baseUrl) },
-                ) {
+            item(key = "site-filter-bar", contentType = "filter-bar") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactTextField(
+                        value = siteQuery,
+                        onValueChange = { siteQuery = it },
+                        placeholder = "搜索当前仓库站点 (${activeWs.sites.size})...",
+                        leadingIcon = StreamForgeIcons.Search,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChipPill("全部", active = siteFilter == 0, onClick = { siteFilter = 0 })
+                        FilterChipPill("已验证", active = siteFilter == 1, onClick = { siteFilter = 1 })
+                        FilterChipPill("需代理", active = siteFilter == 2, onClick = { siteFilter = 2 })
+                    }
+                }
+            }
+
+            if (filteredSites.isEmpty()) {
+                item(key = "site-no-match", contentType = "empty") {
+                    EmptyCard("没有匹配的站点", "尝试清空搜索词或切换筛选条件。")
+                }
+            } else {
+                itemsIndexed(
+                    items = filteredSites,
+                    key = { idx, site -> "${site.id}#$idx" },
+                    contentType = { _, _ -> "site-row" },
+                ) { _, site ->
+                    Surface(
+                        color = StreamForgeLightColors.White,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .clickable { onOpenBrowser(site.baseUrl) },
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = site.name,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = StreamForgeLightColors.Slate900,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (site.useProxy) {
+                                        SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                                    }
+                                    if (site.playableVerified) {
+                                        SmallTag("已验证", StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                                    }
+                                }
                                 Text(
-                                    text = site.name,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = StreamForgeLightColors.Slate900,
+                                    text = "${site.host.ifBlank { site.baseUrl }} · ${site.ruleCount} 项规则",
+                                    fontSize = 11.sp,
+                                    color = StreamForgeLightColors.Slate500,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (site.useProxy) {
-                                    SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
-                                }
-                                if (site.playableVerified) {
-                                    SmallTag("已验证", StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
-                                }
                             }
-                            Text(
-                                text = "${site.host.ifBlank { site.baseUrl }} · ${site.ruleCount} 项规则",
-                                fontSize = 11.sp,
-                                color = StreamForgeLightColors.Slate500,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                            Icon(
+                                imageVector = StreamForgeIcons.ChevronRight,
+                                contentDescription = "打开",
+                                tint = StreamForgeLightColors.Slate400,
+                                modifier = Modifier.size(18.dp),
                             )
                         }
-                        Icon(
-                            imageVector = StreamForgeIcons.ChevronRight,
-                            contentDescription = "打开",
-                            tint = StreamForgeLightColors.Slate400,
-                            modifier = Modifier.size(18.dp),
-                        )
                     }
                 }
             }
@@ -910,6 +1047,70 @@ private fun NativeMemoryAndHistoryScreen(
     onDeleteMemory: (String) -> Unit,
 ) {
     var mode by remember { mutableStateOf(0) } // 0=history, 1=memory
+    var historyQuery by remember { mutableStateOf("") }
+    var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed
+    var selectedTag by remember { mutableStateOf<String?>(null) }
+    var memoryQuery by remember { mutableStateOf("") }
+    var memoryFilter by remember { mutableStateOf(0) } // 0=all, 1=playable, 2=proxy
+
+    val availableTags by remember(snapshot.watchHistory) {
+        derivedStateOf {
+            val counts = LinkedHashMap<String, Pair<String, Int>>()
+            for (item in snapshot.watchHistory) {
+                val seen = HashSet<String>()
+                for (t in item.tags) {
+                    val key = t.trim().lowercase(Locale.US)
+                    if (key.isEmpty() || !seen.add(key)) continue
+                    val prev = counts[key]
+                    counts[key] = if (prev == null) (t to 1) else (prev.first to prev.second + 1)
+                }
+            }
+            counts.entries
+                .sortedWith(compareByDescending<Map.Entry<String, Pair<String, Int>>> { it.value.second }.thenBy { it.value.first })
+                .map { it.value }
+        }
+    }
+
+    val filteredHistory by remember(snapshot.watchHistory, historyQuery, historyStatusFilter, selectedTag) {
+        derivedStateOf {
+            val q = historyQuery.trim().lowercase(Locale.US)
+            val tagKey = selectedTag?.trim()?.lowercase(Locale.US)
+            snapshot.watchHistory.filter { item ->
+                if (historyStatusFilter == 1 && item.completed) return@filter false
+                if (historyStatusFilter == 2 && !item.completed) return@filter false
+                if (!tagKey.isNullOrEmpty()) {
+                    val hasTag = item.tags.any { it.trim().lowercase(Locale.US) == tagKey }
+                    if (!hasTag) return@filter false
+                }
+                if (q.isEmpty()) true
+                else {
+                    item.title.lowercase(Locale.US).contains(q) ||
+                        item.siteName.lowercase(Locale.US).contains(q) ||
+                        item.episodeLabel.lowercase(Locale.US).contains(q) ||
+                        item.resolutionLabel.lowercase(Locale.US).contains(q) ||
+                        item.tags.any { it.lowercase(Locale.US).contains(q) }
+                }
+            }
+        }
+    }
+
+    val filteredMemory by remember(snapshot.memoryRecords, memoryQuery, memoryFilter) {
+        derivedStateOf {
+            val q = memoryQuery.trim().lowercase(Locale.US)
+            snapshot.memoryRecords.filter { rec ->
+                val okFilter = when (memoryFilter) {
+                    1 -> rec.playableVerified
+                    2 -> rec.useProxy
+                    else -> true
+                }
+                if (!okFilter) return@filter false
+                if (q.isEmpty()) true
+                else rec.siteName.lowercase(Locale.US).contains(q) ||
+                    rec.host.lowercase(Locale.US).contains(q) ||
+                    rec.category.lowercase(Locale.US).contains(q)
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
@@ -932,115 +1133,148 @@ private fun NativeMemoryAndHistoryScreen(
             )
         }
 
-        LazyColumn(
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            if (mode == 0) {
-                if (snapshot.watchHistory.isEmpty()) {
-                    item { EmptyCard("暂无观看历史记录", "通过统一备份导入或使用原生播放器观看后自动保存。") }
-                } else {
-                    items(snapshot.watchHistory, key = { it.key }) { item ->
-                        val pct = if (item.durationSeconds > 0.0) {
-                            ((item.currentTimeSeconds / item.durationSeconds) * 100.0).toInt().coerceIn(0, 100)
-                        } else 0
-                        Surface(
-                            color = StreamForgeLightColors.White,
-                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
-                            shape = RoundedCornerShape(12.dp),
+        if (mode == 0) {
+            // Sticky compact search & filter controls for watch history
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CompactTextField(
+                    value = historyQuery,
+                    onValueChange = { historyQuery = it },
+                    placeholder = "搜索标题、站点、集数或标签...",
+                    leadingIcon = StreamForgeIcons.Search,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChipPill("全部", active = historyStatusFilter == 0, onClick = { historyStatusFilter = 0 })
+                    FilterChipPill("观看中", active = historyStatusFilter == 1, onClick = { historyStatusFilter = 1 })
+                    FilterChipPill("已看完", active = historyStatusFilter == 2, onClick = { historyStatusFilter = 2 })
+                    if (availableTags.isNotEmpty()) {
+                        Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onResumeHistory(item) },
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(StreamForgeLightColors.Slate200)
+                        )
+                        availableTags.forEach { (tagLabel, tagCount) ->
+                            val isSelected = selectedTag?.equals(tagLabel, ignoreCase = true) == true
+                            val palette = NativeStore.resolveTagColorPalette(tagLabel, snapshot.tagColorMap)
+                            Surface(
+                                color = if (isSelected) palette.pillActiveBg else palette.pillBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) palette.pillActiveBg else palette.pillBorder,
+                                ),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.clickable {
+                                    selectedTag = if (isSelected) null else tagLabel
+                                },
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = item.title,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = StreamForgeLightColors.Slate900,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Icon(
-                                        imageVector = StreamForgeIcons.Trash,
-                                        contentDescription = "删除",
-                                        tint = StreamForgeLightColors.Slate400,
-                                        modifier = Modifier
-                                            .size(16.dp)
-                                            .clickable { onDeleteHistory(item.key) },
-                                    )
-                                }
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = item.siteName.ifBlank { "未知站点" },
-                                        fontSize = 11.sp,
-                                        color = StreamForgeLightColors.Slate500,
-                                    )
-                                    if (item.videoWidth > 0 && item.videoHeight > 0) {
-                                        SmallTag("${item.videoWidth}×${item.videoHeight}", StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
-                                    }
-                                    if (item.isHls) {
-                                        SmallTag("HLS", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
-                                    }
-                                    if (item.useProxy) {
-                                        SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
-                                    }
-                                }
-                                // Thin progress track
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(4.dp)
-                                        .clip(CircleShape)
-                                        .background(StreamForgeLightColors.Slate100)
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .fillMaxWidth((pct / 100f).coerceIn(0f, 1f))
-                                            .height(4.dp)
+                                            .size(6.dp)
                                             .clip(CircleShape)
-                                            .background(StreamForgeLightColors.Blue600)
+                                            .background(if (isSelected) palette.pillActiveFg.copy(alpha = 0.85f) else palette.dot)
                                     )
-                                }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
                                     Text(
-                                        text = "${NativeStore.formatDuration(item.currentTimeSeconds)} / ${NativeStore.formatDuration(item.durationSeconds)} · $pct%",
+                                        text = "$tagLabel $tagCount",
                                         fontSize = 10.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = StreamForgeLightColors.Slate500,
-                                    )
-                                    Text(
-                                        text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
-                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Medium,
-                                        color = StreamForgeLightColors.Blue600,
+                                        color = if (isSelected) palette.pillActiveFg else palette.pillFg,
+                                        maxLines = 1,
                                     )
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                if (snapshot.memoryRecords.isEmpty()) {
-                    item { EmptyCard("暂无站点记忆", "导入统一备份 JSON 后会在这里展示全部站点提取与验证记忆。") }
+            }
+
+            LazyColumn(
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                if (snapshot.watchHistory.isEmpty()) {
+                    item(key = "hist-empty", contentType = "empty") {
+                        EmptyCard("暂无观看历史记录", "从 Web 版点击「打开原生外壳」自动同步，或使用原生播放器观看后自动保存。")
+                    }
+                } else if (filteredHistory.isEmpty()) {
+                    item(key = "hist-no-match", contentType = "empty") {
+                        EmptyCard("没有匹配的观看记录", "请调整搜索关键词或清除状态/标签筛选。")
+                    }
                 } else {
-                    items(snapshot.memoryRecords, key = { it.host }) { rec ->
+                    itemsIndexed(
+                        items = filteredHistory,
+                        key = { idx, item -> "${item.key}#$idx" },
+                        contentType = { _, _ -> "history-card" },
+                    ) { _, item ->
+                        WatchHistoryRowCard(
+                            item = item,
+                            tagColorMap = snapshot.tagColorMap,
+                            onResume = { onResumeHistory(item) },
+                            onDelete = { onDeleteHistory(item.key) },
+                        )
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CompactTextField(
+                    value = memoryQuery,
+                    onValueChange = { memoryQuery = it },
+                    placeholder = "搜索站名、域名或分类...",
+                    leadingIcon = StreamForgeIcons.Search,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChipPill("全部", active = memoryFilter == 0, onClick = { memoryFilter = 0 })
+                    FilterChipPill("可播", active = memoryFilter == 1, onClick = { memoryFilter = 1 })
+                    FilterChipPill("需代理", active = memoryFilter == 2, onClick = { memoryFilter = 2 })
+                }
+            }
+
+            LazyColumn(
+                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                if (snapshot.memoryRecords.isEmpty()) {
+                    item(key = "mem-empty", contentType = "empty") {
+                        EmptyCard("暂无站点记忆", "同步或导入统一备份 JSON 后会在这里展示全部站点提取与验证记忆。")
+                    }
+                } else if (filteredMemory.isEmpty()) {
+                    item(key = "mem-no-match", contentType = "empty") {
+                        EmptyCard("没有匹配的站点记忆", "请调整搜索关键词或切换筛选条件。")
+                    }
+                } else {
+                    itemsIndexed(
+                        items = filteredMemory,
+                        key = { idx, rec -> "${rec.host}#$idx" },
+                        contentType = { _, _ -> "memory-card" },
+                    ) { _, rec ->
                         Surface(
                             color = StreamForgeLightColors.White,
                             border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -1065,11 +1299,19 @@ private fun NativeMemoryAndHistoryScreen(
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = StreamForgeLightColors.Slate900,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
                                         SmallTag(rec.host, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
                                         if (rec.playableVerified) {
                                             SmallTag("可播", StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                                        }
+                                        if (rec.searchVerified) {
+                                            SmallTag("可搜", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
                                         }
                                         if (rec.useProxy) {
                                             SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
@@ -1094,6 +1336,213 @@ private fun NativeMemoryAndHistoryScreen(
 }
 
 @Composable
+private fun WatchHistoryRowCard(
+    item: NativeWatchHistoryItem,
+    tagColorMap: Map<String, Int>,
+    onResume: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val pct = ((item.progressRatio.coerceIn(0.0, 1.0)) * 100.0).toInt()
+    val poster = rememberRemotePoster(
+        url = item.posterUrl,
+        referer = item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
+        useProxy = item.useProxy,
+        maxDimPx = 280,
+    )
+    val relTime = NativeStore.formatRelativeTime(item.updatedAtMs)
+    val resText = item.resolutionLabel.ifBlank {
+        if (item.videoWidth > 0 && item.videoHeight > 0) "${item.videoWidth}×${item.videoHeight}" else ""
+    }
+
+    Surface(
+        color = StreamForgeLightColors.White,
+        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onResume() },
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                // Fixed-size poster thumbnail prevents layout shift during async decode
+                Box(
+                    modifier = Modifier
+                        .width(92.dp)
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(StreamForgeLightColors.Slate100)
+                        .border(0.5.dp, StreamForgeLightColors.Slate200, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (poster != null) {
+                        Image(
+                            bitmap = poster,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = StreamForgeIcons.Play,
+                            contentDescription = null,
+                            tint = StreamForgeLightColors.Slate400,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (item.completed) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(3.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(StreamForgeLightColors.Emerald600.copy(alpha = 0.92f))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "已完",
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.White,
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = item.title,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.Slate900,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Icon(
+                            imageVector = StreamForgeIcons.Trash,
+                            contentDescription = "删除",
+                            tint = StreamForgeLightColors.Slate400,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .clickable { onDelete() },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (item.siteName.isNotBlank()) {
+                            Text(
+                                text = item.siteName,
+                                fontSize = 10.5.sp,
+                                color = StreamForgeLightColors.Slate500,
+                                maxLines = 1,
+                            )
+                        }
+                        if (item.episodeLabel.isNotBlank()) {
+                            SmallTag(item.episodeLabel, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                        }
+                        if (resText.isNotBlank()) {
+                            SmallTag(resText, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                        }
+                        if (item.isHls) {
+                            SmallTag("HLS", StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                        }
+                        if (item.useProxy) {
+                            SmallTag("代理", StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                        }
+                    }
+
+                    if (item.tags.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            item.tags.take(4).forEach { tag ->
+                                val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                                SmallTag(tag, palette.pillBg, palette.pillFg, palette.pillBorder)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Thin progress track
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(StreamForgeLightColors.Slate100)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth((item.progressRatio.toFloat()).coerceIn(0f, 1f))
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (item.completed) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600
+                        )
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = buildString {
+                        append(NativeStore.formatDuration(item.currentTimeSeconds))
+                        append(" / ")
+                        append(NativeStore.formatDuration(item.durationSeconds))
+                        append(" · ")
+                        append(pct)
+                        append("%")
+                        if (relTime.isNotEmpty()) {
+                            append(" · ")
+                            append(relTime)
+                        }
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = StreamForgeLightColors.Slate500,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = StreamForgeLightColors.Blue600,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun NativeRepoStudioScreen(
     snapshot: NativeAppSnapshot,
     onPreviewJson: (String, String) -> Unit,
@@ -1106,9 +1555,15 @@ private fun NativeRepoStudioScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         if (snapshot.workspaces.isEmpty()) {
-            item { EmptyCard("暂无仓库数据", "请先从顶部「恢复」导入备份 JSON。") }
+            item(key = "repo-empty", contentType = "empty") {
+                EmptyCard("暂无仓库数据", "请从 Web 版点击「打开原生外壳」自动同步，或从顶部「恢复」导入备份 JSON。")
+            }
         } else {
-            items(snapshot.workspaces, key = { it.id }) { ws ->
+            itemsIndexed(
+                items = snapshot.workspaces,
+                key = { idx, ws -> "${ws.id}#$idx" },
+                contentType = { _, _ -> "repo-card" },
+            ) { _, ws ->
                 Surface(
                     color = StreamForgeLightColors.White,
                     border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -1198,13 +1653,30 @@ private fun NativeGitHubAndSystemScreen(
     onOpenAsrPanel: () -> Unit,
     onExportBackup: () -> Unit,
     onOpenRestore: () -> Unit,
+    onRefreshSnapshot: () -> Unit,
     onBackToWebShell: () -> Unit,
     onSaveUpdateRepo: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var repoText by remember(snapshot.updateRepo) { mutableStateOf(snapshot.updateRepo) }
-    val versionStr = remember { CrashLogManager.getAppVersion(context).ifBlank { "未知版本" } }
-    val crashCount = remember { CrashLogManager.getLogs(context).length() }
+    var versionStr by remember { mutableStateOf("加载中...") }
+    var crashCount by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        val info = withContext(Dispatchers.IO) {
+            val v = CrashLogManager.getAppVersion(context).ifBlank { "未知版本" }
+            val c = CrashLogManager.getLogs(context).length()
+            v to c
+        }
+        versionStr = info.first
+        crashCount = info.second
+    }
+
+    val syncStatusText = if (snapshot.lastSyncedAtMs > 0L) {
+        "最近同步：${NativeStore.formatRelativeTime(snapshot.lastSyncedAtMs)} · ${snapshot.workspaces.size} 库 / ${snapshot.watchHistory.size} 历史 / ${snapshot.memoryRecords.size} 记忆"
+    } else {
+        "尚未从 Web 版自动同步（打开原生外壳时会自动同步）"
+    }
 
     Column(
         modifier = Modifier
@@ -1213,7 +1685,7 @@ private fun NativeGitHubAndSystemScreen(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // Pure-native migration status card
+        // Pure-native status card
         Surface(
             color = StreamForgeLightColors.Blue50,
             border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
@@ -1225,32 +1697,56 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 1）",
+                    text = "纯原生无 WebView 架构（Phase 2）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "当前界面完全由 Jetpack Compose 原生渲染，零 WebView 实例。已完成：顶栏与四栏导航、原始图标与配色、代理设置、备份恢复、原生播放器流光骨架屏、离线翻译设置页。",
+                    text = "全异步 IO 内存缓存、双层 LRU 海报图缓存（RGB_565 降采样）、Web 一键无损同步、观看历史进度回写、彩色标签与实时搜索筛选。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
                 )
-                OutlinedButton(
-                    onClick = onBackToWebShell,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
-                    modifier = Modifier.height(34.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                ) {
-                    Icon(
-                        imageVector = StreamForgeIcons.ArrowLeft,
-                        contentDescription = null,
-                        tint = StreamForgeLightColors.Blue700,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text("切回完整 Web 版界面", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700)
+                Text(
+                    text = syncStatusText,
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = StreamForgeLightColors.Blue700,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onBackToWebShell,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        modifier = Modifier.height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    ) {
+                        Icon(
+                            imageVector = StreamForgeIcons.ArrowLeft,
+                            contentDescription = null,
+                            tint = StreamForgeLightColors.Blue700,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("切回完整 Web 版", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700)
+                    }
+                    OutlinedButton(
+                        onClick = onRefreshSnapshot,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        modifier = Modifier.height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    ) {
+                        Icon(
+                            imageVector = StreamForgeIcons.RefreshCw,
+                            contentDescription = null,
+                            tint = StreamForgeLightColors.Blue700,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("刷新缓存", fontSize = 11.5.sp, color = StreamForgeLightColors.Blue700)
+                    }
                 }
             }
         }
@@ -1481,6 +1977,98 @@ private fun NativeProxySettingsDialog(
             }
         },
     )
+}
+
+@Composable
+private fun CompactTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = StreamForgeLightColors.White,
+        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+        shape = RoundedCornerShape(9.dp),
+        modifier = modifier.height(38.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = StreamForgeLightColors.Slate400,
+                modifier = Modifier.size(14.dp),
+            )
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        fontSize = 12.sp,
+                        color = StreamForgeLightColors.Slate400,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontSize = 12.sp,
+                        color = StreamForgeLightColors.Slate900,
+                    ),
+                    cursorBrush = SolidColor(StreamForgeLightColors.Blue600),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            if (value.isNotEmpty()) {
+                Icon(
+                    imageVector = StreamForgeIcons.Close,
+                    contentDescription = "清空",
+                    tint = StreamForgeLightColors.Slate400,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clickable { onValueChange("") },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilterChipPill(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (active) StreamForgeLightColors.Slate900 else StreamForgeLightColors.White,
+        border = BorderStroke(
+            1.dp,
+            if (active) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate200,
+        ),
+        shape = RoundedCornerShape(7.dp),
+        modifier = Modifier.clickable { onClick() },
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate600,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+        )
+    }
 }
 
 @Composable

@@ -1,0 +1,339 @@
+package com.streamforge.cloudstream
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * High-performance two-tier async poster cache (12 MB RAM LruCache + disk cache)
+ * with downsampled RGB_565 decoding, ProxyRouter routing, and in-flight deduplication.
+ * Zero third-party dependencies (no Coil/Glide needed).
+ */
+object NativePosterLoader {
+    private const val DISK_DIR_NAME = "native_posters_v1"
+    private const val MAX_RAM_BYTES = 12 * 1024 * 1024
+    private const val MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
+    private const val MAX_DISK_FILES = 180
+    private const val CONNECT_TIMEOUT_MS = 5500
+    private const val READ_TIMEOUT_MS = 6500
+    private const val MAX_REDIRECTS = 2
+    private const val DEFAULT_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val memoryCache = object : LruCache<String, ImageBitmap>(MAX_RAM_BYTES) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int {
+            // Decoded with RGB_565 (~2 bytes/pixel)
+            return (value.width * value.height * 2).coerceAtLeast(1024)
+        }
+    }
+
+    private val inFlightLock = Any()
+    private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
+    private val writeCounter = AtomicInteger(0)
+
+    private fun buildCacheKey(url: String, maxDimPx: Int): String {
+        return "$maxDimPx|$url"
+    }
+
+    fun getMemoryCached(url: String, maxDimPx: Int = 280): ImageBitmap? {
+        if (!isAllowedHttpUrl(url)) return null
+        return memoryCache.get(buildCacheKey(url.trim(), maxDimPx))
+    }
+
+    fun clearMemoryCache() {
+        memoryCache.evictAll()
+    }
+
+    suspend fun load(
+        context: Context,
+        rawUrl: String,
+        referer: String = "",
+        useProxy: Boolean = false,
+        maxDimPx: Int = 280,
+    ): ImageBitmap? {
+        val url = rawUrl.trim()
+        if (!isAllowedHttpUrl(url)) return null
+        val targetDim = maxDimPx.coerceIn(64, 640)
+        val cacheKey = buildCacheKey(url, targetDim)
+
+        memoryCache.get(cacheKey)?.let { return it }
+
+        var isOwner = false
+        val deferred: CompletableDeferred<ImageBitmap?>
+        synchronized(inFlightLock) {
+            val existing = inFlight[cacheKey]
+            if (existing != null) {
+                deferred = existing
+            } else {
+                deferred = CompletableDeferred()
+                inFlight[cacheKey] = deferred
+                isOwner = true
+            }
+        }
+
+        if (!isOwner) {
+            return deferred.await()
+        }
+
+        val appCtx = context.applicationContext
+        var result: ImageBitmap? = null
+        try {
+            result = withContext(Dispatchers.IO) {
+                fetchOrReadPoster(appCtx, url, referer.trim(), useProxy, targetDim)
+            }
+            if (result != null) {
+                memoryCache.put(cacheKey, result)
+            }
+            return result
+        } finally {
+            synchronized(inFlightLock) {
+                inFlight.remove(cacheKey)
+            }
+            deferred.complete(result)
+        }
+    }
+
+    private fun fetchOrReadPoster(
+        appCtx: Context,
+        url: String,
+        referer: String,
+        useProxy: Boolean,
+        maxDimPx: Int,
+    ): ImageBitmap? {
+        val diskDir = File(appCtx.cacheDir, DISK_DIR_NAME)
+        if (!diskDir.exists()) {
+            diskDir.mkdirs()
+        }
+        val fileName = sha256Hex(url) + ".img"
+        val diskFile = File(diskDir, fileName)
+
+        // 1) Try disk cache first
+        if (diskFile.exists() && diskFile.length() in 64..MAX_DOWNLOAD_BYTES.toLong()) {
+            val bytes = try {
+                diskFile.readBytes()
+            } catch (_: Throwable) {
+                null
+            }
+            if (bytes != null) {
+                val decoded = decodeDownsampled(bytes, maxDimPx)
+                if (decoded != null) {
+                    try {
+                        diskFile.setLastModified(System.currentTimeMillis())
+                    } catch (_: Throwable) {
+                        // ignore mtime update failure
+                    }
+                    return decoded.asImageBitmap()
+                }
+                // Corrupt cached bytes: delete so we can refetch cleanly
+                try {
+                    diskFile.delete()
+                } catch (_: Throwable) {
+                    // ignore delete failure
+                }
+            }
+        }
+
+        // 2) Fetch over ProxyRouter with short timeouts & redirect cap
+        val bytes = downloadBytes(url, referer, useProxy) ?: return null
+        val decoded = decodeDownsampled(bytes, maxDimPx) ?: return null
+
+        // Write validated image bytes to disk atomically
+        try {
+            val tmp = File(diskDir, "$fileName.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(diskFile)) {
+                diskFile.writeBytes(bytes)
+                tmp.delete()
+            }
+            if (writeCounter.incrementAndGet() % 24 == 0) {
+                trimDiskCacheIfNeeded(diskDir)
+            }
+        } catch (_: Throwable) {
+            // Disk cache failure should never block rendering
+        }
+
+        return decoded.asImageBitmap()
+    }
+
+    private fun downloadBytes(startUrl: String, referer: String, useProxy: Boolean): ByteArray? {
+        var currentUrl = startUrl
+        var redirects = 0
+        while (redirects <= MAX_REDIRECTS) {
+            if (!isAllowedHttpUrl(currentUrl)) return null
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = READ_TIMEOUT_MS
+                conn.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5")
+                conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                if (referer.isNotEmpty() && isAllowedHttpUrl(referer)) {
+                    conn.setRequestProperty("Referer", referer)
+                }
+
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val loc = conn.getHeaderField("Location")?.trim() ?: return null
+                    if (loc.isEmpty()) return null
+                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) return null
+
+                val declaredLen = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                if (declaredLen > MAX_DOWNLOAD_BYTES.toLong()) return null
+
+                val ct = (conn.getHeaderField("Content-Type") ?: "").lowercase(Locale.US)
+                if (ct.startsWith("text/") || ct.contains("json") || ct.contains("html")) {
+                    return null
+                }
+
+                conn.inputStream.use { input ->
+                    val bos = ByteArrayOutputStream(minOf(32768, if (declaredLen > 0) declaredLen.toInt() else 16384))
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        total += n
+                        if (total > MAX_DOWNLOAD_BYTES) {
+                            return null
+                        }
+                        bos.write(buf, 0, n)
+                    }
+                    return if (total >= 64) bos.toByteArray() else null
+                }
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                    // ignore
+                }
+            }
+        }
+        return null
+    }
+
+    private fun decodeDownsampled(bytes: ByteArray, maxDimPx: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return null
+
+            var sampleSize = 1
+            while ((srcW / sampleSize) > maxDimPx * 2 || (srcH / sampleSize) > maxDimPx * 2) {
+                sampleSize *= 2
+            }
+
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun trimDiskCacheIfNeeded(diskDir: File) {
+        try {
+            val files = diskDir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return
+            if (files.size <= MAX_DISK_FILES) return
+            val sorted = files.sortedBy { it.lastModified() }
+            val toDelete = sorted.size - MAX_DISK_FILES
+            for (i in 0 until toDelete) {
+                sorted[i].delete()
+            }
+        } catch (_: Throwable) {
+            // ignore cleanup failures
+        }
+    }
+
+    private fun isAllowedHttpUrl(url: String): Boolean {
+        val trimmed = url.trim().lowercase(Locale.US)
+        return trimmed.startsWith("http://") || trimmed.startsWith("https://")
+    }
+
+    private fun sha256Hex(input: String): String {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val hex = (b.toInt() and 0xFF)
+                sb.append("0123456789abcdef"[hex ushr 4])
+                sb.append("0123456789abcdef"[hex and 0x0F])
+            }
+            sb.toString()
+        } catch (_: Throwable) {
+            input.hashCode().toUInt().toString(16)
+        }
+    }
+}
+
+/**
+ * Remembers an asynchronously loaded, downsampled poster thumbnail.
+ * Returns any RAM-cached ImageBitmap synchronously on frame 1 to avoid scroll flicker.
+ */
+@Composable
+fun rememberRemotePoster(
+    url: String,
+    referer: String = "",
+    useProxy: Boolean = false,
+    maxDimPx: Int = 280,
+): ImageBitmap? {
+    val context = LocalContext.current
+    val cleanUrl = url.trim()
+    val cached = NativePosterLoader.getMemoryCached(cleanUrl, maxDimPx)
+    val state by produceState<ImageBitmap?>(
+        initialValue = cached,
+        key1 = cleanUrl,
+        key2 = useProxy,
+        key3 = maxDimPx,
+    ) {
+        if (cleanUrl.isEmpty()) {
+            value = null
+        } else if (cached != null) {
+            value = cached
+        } else {
+            value = NativePosterLoader.load(
+                context = context,
+                rawUrl = cleanUrl,
+                referer = referer,
+                useProxy = useProxy,
+                maxDimPx = maxDimPx,
+            )
+        }
+    }
+    return state
+}

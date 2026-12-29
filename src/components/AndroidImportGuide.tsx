@@ -62,6 +62,7 @@ import {
   isNativeMainShellAvailable,
   openNativeMainShell,
   proxyAwareFetch,
+  syncNativeStoreSnapshot,
 } from '../lib/nativeBrowser';
 import type { RepoWorkspace, SiteMemoryRecord } from '../types/cloudstream';
 import type { WatchHistoryItem } from '../lib/watchHistory';
@@ -2732,16 +2733,30 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 1）</span>
+              <span>纯原生无 WebView 界面（Phase 2）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              对照原版顶栏、图标、配色与四栏导航重绘的 Jetpack Compose 原生外壳，可在不影响当前界面的前提下先体验和对比。
+              打开时自动同步全部仓库、观看历史、彩色标签与站点记忆，支持双层海报缓存、实时搜索筛选与播放器进度回写。
             </p>
           </div>
           <button
             type="button"
             onClick={() => {
-              void openNativeMainShell();
+              void (async () => {
+                try {
+                  await syncNativeStoreSnapshot({
+                    workspacesJson: localStorage.getItem('cloudstream_forge_workspaces_v1') || '',
+                    activeWorkspaceId: localStorage.getItem('cloudstream_forge_active_workspace_v1') || '',
+                    watchHistoryJson: localStorage.getItem('cloudstream_forge_watch_history_v1') || '',
+                    tagColorsJson: localStorage.getItem('cloudstream_forge_watch_history_tag_colors_v1') || '',
+                    siteMemoryJson: localStorage.getItem('cloudstream_forge_site_memory_v1') || '',
+                    updateRepo: localStorage.getItem('cloudstream_forge_update_repo_v1') || '',
+                  });
+                } catch {
+                  // Continue launching native shell even if snapshot sync is unavailable
+                }
+                await openNativeMainShell();
+              })();
             }}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
           >

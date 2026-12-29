@@ -404,6 +404,20 @@ interface NativeBrowserPluginInterface {
     karaokeEnabled?: boolean;
     openWebPanel?: boolean;
   } | null>;
+  syncNativeStoreSnapshot?: (options: {
+    workspacesJson?: string;
+    activeWorkspaceId?: string;
+    watchHistoryJson?: string;
+    tagColorsJson?: string;
+    siteMemoryJson?: string;
+    updateRepo?: string;
+  }) => Promise<{
+    synced?: boolean;
+    workspaceCount?: number;
+    siteCount?: number;
+    historyCount?: number;
+    memoryCount?: number;
+  } | null>;
   openNativeMainShell?: () => Promise<{ opened?: boolean } | null>;
   openNativeComposePlayer?: (options: {
     url: string;
@@ -2340,6 +2354,41 @@ export interface NativeComposePlayerResult {
   vadMode?: AsrVadMode;
   syncStrategy?: AsrSyncStrategy;
   syncOffsetMs?: number;
+}
+
+export interface NativeStoreSyncResult {
+  synced: boolean;
+  workspaceCount: number;
+  siteCount: number;
+  historyCount: number;
+  memoryCount: number;
+}
+
+export async function syncNativeStoreSnapshot(options: {
+  workspacesJson?: string;
+  activeWorkspaceId?: string;
+  watchHistoryJson?: string;
+  tagColorsJson?: string;
+  siteMemoryJson?: string;
+  updateRepo?: string;
+}): Promise<NativeStoreSyncResult | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.syncNativeStoreSnapshot !== 'function') {
+    return null;
+  }
+  try {
+    const res = await plugin.syncNativeStoreSnapshot(options);
+    if (!res?.synced) return null;
+    return {
+      synced: true,
+      workspaceCount: typeof res.workspaceCount === 'number' ? res.workspaceCount : 0,
+      siteCount: typeof res.siteCount === 'number' ? res.siteCount : 0,
+      historyCount: typeof res.historyCount === 'number' ? res.historyCount : 0,
+      memoryCount: typeof res.memoryCount === 'number' ? res.memoryCount : 0,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function isNativeMainShellAvailable(): boolean {

@@ -4301,6 +4301,55 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void syncNativeStoreSnapshot(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        final String workspacesJson = call.getString("workspacesJson", "");
+        final String activeWorkspaceId = call.getString("activeWorkspaceId", "");
+        final String watchHistoryJson = call.getString("watchHistoryJson", "");
+        final String tagColorsJson = call.getString("tagColorsJson", "");
+        final String siteMemoryJson = call.getString("siteMemoryJson", "");
+        final String updateRepo = call.getString("updateRepo", "");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    NativeSyncResult result = NativeStore.syncFromWebJson(
+                            ctx.getApplicationContext(),
+                            workspacesJson,
+                            activeWorkspaceId,
+                            watchHistoryJson,
+                            tagColorsJson,
+                            siteMemoryJson,
+                            updateRepo
+                    );
+                    JSObject ret = new JSObject();
+                    ret.put("synced", true);
+                    ret.put("workspaceCount", result.getWorkspaceCount());
+                    ret.put("siteCount", result.getSiteCount());
+                    ret.put("historyCount", result.getHistoryCount());
+                    ret.put("memoryCount", result.getMemoryCount());
+                    call.resolve(ret);
+                } catch (Throwable t) {
+                    CrashLogManager.recordThrowable(
+                            ctx,
+                            "plugin_bridge",
+                            "error",
+                            "syncNativeStoreSnapshot",
+                            t,
+                            Thread.currentThread().getName()
+                    );
+                    call.reject("同步原生数据失败：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                }
+            }
+        }, "sf-native-sync").start();
+    }
+
+    @PluginMethod
     public void openNativeMainShell(PluginCall call) {
         Context ctx = getContext();
         if (ctx == null) {
