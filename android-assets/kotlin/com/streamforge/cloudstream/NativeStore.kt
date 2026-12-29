@@ -239,7 +239,16 @@ object NativeStore {
     )
 
     fun resolveTagColorPalette(tag: String, colorMap: Map<String, Int>): NativeTagColorToken {
-        val key = normalizeTagName(tag).lowercase(Locale.US)
+        val normalized = normalizeTagName(tag)
+        var hasUpper = false
+        for (i in normalized.indices) {
+            val c = normalized[i]
+            if (c in 'A'..'Z') {
+                hasUpper = true
+                break
+            }
+        }
+        val key = if (hasUpper) normalized.lowercase(Locale.US) else normalized
         val mapped = colorMap[key]
         val idx = if (mapped != null && mapped in TAG_PALETTE.indices) {
             mapped
@@ -258,6 +267,24 @@ object NativeStore {
     }
 
     fun normalizeTagName(tag: String): String {
+        val len = tag.length
+        if (len in 1..16 && tag[0] > ' ' && tag[len - 1] > ' ') {
+            var clean = true
+            var prevSpace = false
+            for (i in 0 until len) {
+                val c = tag[i]
+                if (c.isWhitespace()) {
+                    if (c != ' ' || prevSpace) {
+                        clean = false
+                        break
+                    }
+                    prevSpace = true
+                } else {
+                    prevSpace = false
+                }
+            }
+            if (clean) return tag
+        }
         return tag.trim().replace(WHITESPACE_REGEX, " ").take(16)
     }
 
@@ -1477,9 +1504,30 @@ object NativeStore {
         clean.toLongOrNull()?.let { num ->
             return if (num > 0L) num else 0L
         }
-        val fmts = arrayOf(utcIsoMillisFmt.get(), utcIsoSecFmt.get(), utcPlainFmt.get())
-        for (fmt in fmts) {
-            if (fmt == null) continue
+        // Shape-dispatch straight to the matching ThreadLocal SimpleDateFormat (zero array alloc)
+        val hasT = clean.indexOf('T') >= 0
+        val hasDot = clean.indexOf('.') >= 0
+        val hasZ = clean.endsWith('Z')
+        val primaryFmt = when {
+            hasT && hasDot && hasZ -> utcIsoMillisFmt.get()
+            hasT && hasZ -> utcIsoSecFmt.get()
+            else -> utcPlainFmt.get()
+        }
+        if (primaryFmt != null) {
+            try {
+                val parsed = primaryFmt.parse(clean)
+                if (parsed != null) return parsed.time
+            } catch (_: Throwable) {
+                // fall through to backup formatters
+            }
+        }
+        for (i in 0..2) {
+            val fmt = when (i) {
+                0 -> utcIsoMillisFmt.get()
+                1 -> utcIsoSecFmt.get()
+                else -> utcPlainFmt.get()
+            }
+            if (fmt == null || fmt === primaryFmt) continue
             try {
                 val parsed = fmt.parse(clean)
                 if (parsed != null) return parsed.time

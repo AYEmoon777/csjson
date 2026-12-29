@@ -23,7 +23,6 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -52,6 +51,17 @@ object NativePosterLoader {
     // Negative cache for broken/404 poster URLs so scrolling never re-fetches dead links
     private const val FAILED_TTL_MS = 60_000L
     private val failedCache = LruCache<String, Long>(240)
+    private val hashCache = LruCache<String, String>(512)
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val sha256Local = object : ThreadLocal<MessageDigest?>() {
+        override fun initialValue(): MessageDigest? {
+            return try {
+                MessageDigest.getInstance("SHA-256")
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
 
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
@@ -107,6 +117,7 @@ object NativePosterLoader {
     fun clearAllCaches(context: Context): Int {
         memoryCache.evictAll()
         failedCache.evictAll()
+        hashCache.evictAll()
         diskDirReady = false
         var deleted = 0
         try {
@@ -163,8 +174,10 @@ object NativePosterLoader {
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
         ) {
             memoryCache.evictAll()
+            hashCache.evictAll()
         } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             memoryCache.trimToSize(MAX_RAM_BYTES / 2)
+            hashCache.trimToSize(256)
         }
     }
 
@@ -247,8 +260,9 @@ object NativePosterLoader {
         val fileName = sha256Hex(url) + ".img"
         val diskFile = File(diskDir, fileName)
 
-        // 1) Try disk cache first
-        if (diskFile.exists() && diskFile.length() in 64..MAX_DOWNLOAD_BYTES.toLong()) {
+        // 1) Try disk cache first (single stat syscall via length())
+        val diskLen = diskFile.length()
+        if (diskLen in 64..MAX_DOWNLOAD_BYTES.toLong()) {
             val bytes = try {
                 diskFile.readBytes()
             } catch (_: Throwable) {
@@ -332,14 +346,22 @@ object NativePosterLoader {
                 val declaredLen = conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull() ?: -1L
                 if (declaredLen > MAX_DOWNLOAD_BYTES.toLong()) return null
 
-                val ct = (conn.getHeaderField("Content-Type") ?: "").lowercase(Locale.US)
-                if (ct.startsWith("text/") || ct.contains("json") || ct.contains("html")) {
+                val ct = conn.getHeaderField("Content-Type") ?: ""
+                if (ct.startsWith("text/", ignoreCase = true) ||
+                    ct.contains("json", ignoreCase = true) ||
+                    ct.contains("html", ignoreCase = true)
+                ) {
                     return null
                 }
 
                 conn.inputStream.use { input ->
-                    val bos = ByteArrayOutputStream(minOf(32768, if (declaredLen > 0) declaredLen.toInt() else 16384))
-                    val buf = ByteArray(8192)
+                    val initialCap = if (declaredLen > 0L) {
+                        minOf(256 * 1024, declaredLen.toInt()).coerceAtLeast(4096)
+                    } else {
+                        16384
+                    }
+                    val bos = ByteArrayOutputStream(initialCap)
+                    val buf = ByteArray(16384)
                     var total = 0
                     while (true) {
                         val n = input.read(buf)
@@ -394,10 +416,11 @@ object NativePosterLoader {
         try {
             val files = diskDir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return
             if (files.size <= MAX_DISK_FILES) return
-            val sorted = files.sortedBy { it.lastModified() }
+            // Snapshot mtime once per file (O(N) stat syscalls instead of O(N log N))
+            val sorted = files.map { it to it.lastModified() }.sortedBy { it.second }
             val toDelete = sorted.size - MAX_DISK_FILES
             for (i in 0 until toDelete) {
-                sorted[i].delete()
+                sorted[i].first.delete()
             }
         } catch (_: Throwable) {
             // ignore cleanup failures
@@ -405,23 +428,32 @@ object NativePosterLoader {
     }
 
     private fun isAllowedHttpUrl(url: String): Boolean {
-        val trimmed = url.trim().lowercase(Locale.US)
-        return trimmed.startsWith("http://") || trimmed.startsWith("https://")
+        val len = url.length
+        var start = 0
+        while (start < len && url[start] <= ' ') start++
+        if (len - start < 8) return false
+        return url.regionMatches(start, "https://", 0, 8, ignoreCase = true) ||
+            url.regionMatches(start, "http://", 0, 7, ignoreCase = true)
     }
 
     private fun sha256Hex(input: String): String {
-        return try {
-            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-            val sb = StringBuilder(digest.size * 2)
-            for (b in digest) {
-                val hex = (b.toInt() and 0xFF)
-                sb.append("0123456789abcdef"[hex ushr 4])
-                sb.append("0123456789abcdef"[hex and 0x0F])
+        hashCache.get(input)?.let { return it }
+        val result = try {
+            val md = sha256Local.get() ?: MessageDigest.getInstance("SHA-256")
+            md.reset()
+            val digest = md.digest(input.toByteArray(Charsets.UTF_8))
+            val chars = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val hex = digest[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[hex ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[hex and 0x0F]
             }
-            sb.toString()
+            String(chars)
         } catch (_: Throwable) {
             input.hashCode().toUInt().toString(16)
         }
+        hashCache.put(input, result)
+        return result
     }
 }
 

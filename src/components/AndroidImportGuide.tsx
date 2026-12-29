@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 7）</span>
+              <span>纯原生无 WebView 界面（Phase 8）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              打开时自动同步全部数据；海报缓存查找记忆化、256KB 更新响应防护、分享/复制防超限崩溃及全端色板记忆化，保持原版布局与图标。
+              打开时自动同步全部数据；海报哈希 LRU 与 ThreadLocal 零分配解码、标签与时间解析快路径及列表滚动零多余分配优化，保持原版布局与图标。
             </p>
           </div>
           <button

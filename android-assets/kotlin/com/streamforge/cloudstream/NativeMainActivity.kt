@@ -1930,12 +1930,20 @@ private fun WatchHistoryRowCard(
                     }
 
                     if (item.tags.isNotEmpty()) {
+                        val displayTags = remember(item.tags) {
+                            if (item.tags.size <= 4) item.tags else item.tags.take(4)
+                        }
+                        val tagsModifier = if (displayTags.size > 2) {
+                            Modifier.horizontalScroll(rememberScrollState())
+                        } else {
+                            Modifier
+                        }
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            modifier = tagsModifier,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            item.tags.take(4).forEach { tag ->
+                            displayTags.forEach { tag ->
                                 val palette = remember(tag, tagColorMap) {
                                     NativeStore.resolveTagColorPalette(tag, tagColorMap)
                                 }
