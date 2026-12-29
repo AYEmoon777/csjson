@@ -708,18 +708,22 @@ private fun NativeComposePlayerScreen(
     // 250ms transport position + audio-clock anchor sync loop
     LaunchedEffect(player, subtitleEngine) {
         while (true) {
+            var playing = false
             try {
+                playing = player.isPlaying
                 val pos = max(0L, player.currentPosition)
                 val dur = if (player.duration > 0L) player.duration else durationMs
-                if (!isScrubbing) {
+                if (!isScrubbing && positionMs != pos) {
                     positionMs = pos
                 }
-                durationMs = dur
-                subtitleEngine.audioProcessor.updateMediaClockAnchor(pos, player.isPlaying)
+                if (durationMs != dur) {
+                    durationMs = dur
+                }
+                subtitleEngine.audioProcessor.updateMediaClockAnchor(pos, playing)
             } catch (_: Throwable) {
                 // Ignore transient player teardown races
             }
-            delay(250L)
+            delay(if (playing) 250L else 500L)
         }
     }
 
@@ -730,13 +734,19 @@ private fun NativeComposePlayerScreen(
             return@LaunchedEffect
         }
         while (true) {
+            var playing = false
             try {
+                playing = player.isPlaying
                 val pos = max(0L, player.currentPosition)
-                activeSubtitle = subtitleEngine.sampleActiveCue(pos)
+                val next = subtitleEngine.sampleActiveCue(pos)
+                val prev = activeSubtitle
+                if (prev == null || !isSameSubtitleFrame(prev, next)) {
+                    activeSubtitle = next
+                }
             } catch (_: Throwable) {
                 // Keep playback running if subtitle engine resets
             }
-            delay(16L)
+            delay(if (playing) 16L else 120L)
         }
     }
 
@@ -1380,6 +1390,33 @@ private fun NativeComposePlayerScreen(
     }
 }
 
+private val KARAOKE_LIT_STYLE = SpanStyle(
+    color = StreamForgeColors.KaraokeLit,
+    fontWeight = FontWeight.SemiBold,
+)
+private val KARAOKE_ACTIVE_STYLE = SpanStyle(
+    color = StreamForgeColors.KaraokeActive,
+    fontWeight = FontWeight.SemiBold,
+)
+private val KARAOKE_UNLIT_STYLE = SpanStyle(
+    color = StreamForgeColors.KaraokeUnlit,
+    fontWeight = FontWeight.Normal,
+)
+
+private fun isSameSubtitleFrame(
+    a: LiveSubtitleEngine.ActiveSubtitleFrame,
+    b: LiveSubtitleEngine.ActiveSubtitleFrame,
+): Boolean {
+    return a.hasCue == b.hasCue &&
+        a.litCount == b.litCount &&
+        a.activeCharIndex == b.activeCharIndex &&
+        a.isLookAheadCue == b.isLookAheadCue &&
+        a.ja == b.ja &&
+        a.zh == b.zh &&
+        a.statusText == b.statusText &&
+        a.engineLabel == b.engineLabel
+}
+
 @Composable
 private fun NativeKtvSubtitleOverlay(
     frame: LiveSubtitleEngine.ActiveSubtitleFrame,
@@ -1433,21 +1470,22 @@ private fun NativeKtvSubtitleOverlay(
                     val litCount = frame.litCount.coerceIn(0, jaText.length)
                     val activeIdx = frame.activeCharIndex.coerceIn(-1, jaText.length - 1)
                     val annotated = remember(jaText, litCount, activeIdx) {
+                        val len = jaText.length
                         buildAnnotatedString {
-                            for (i in jaText.indices) {
-                                val color = when {
-                                    i < litCount -> StreamForgeColors.KaraokeLit
-                                    i == activeIdx -> StreamForgeColors.KaraokeActive
-                                    else -> StreamForgeColors.KaraokeUnlit
+                            append(jaText)
+                            if (litCount > 0) {
+                                addStyle(KARAOKE_LIT_STYLE, 0, litCount)
+                            }
+                            if (activeIdx in litCount until len) {
+                                if (activeIdx > litCount) {
+                                    addStyle(KARAOKE_UNLIT_STYLE, litCount, activeIdx)
                                 }
-                                val weight = if (i <= activeIdx || i < litCount) {
-                                    FontWeight.SemiBold
-                                } else {
-                                    FontWeight.Normal
+                                addStyle(KARAOKE_ACTIVE_STYLE, activeIdx, activeIdx + 1)
+                                if (activeIdx + 1 < len) {
+                                    addStyle(KARAOKE_UNLIT_STYLE, activeIdx + 1, len)
                                 }
-                                withStyle(SpanStyle(color = color, fontWeight = weight)) {
-                                    append(jaText[i])
-                                }
+                            } else if (litCount < len) {
+                                addStyle(KARAOKE_UNLIT_STYLE, litCount, len)
                             }
                         }
                     }

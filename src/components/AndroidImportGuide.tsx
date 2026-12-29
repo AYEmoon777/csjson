@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 9）</span>
+              <span>纯原生无 WebView 界面（Phase 10）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              打开时自动同步全部数据；无筛选零拷贝直出、标签过滤零小写分配、徽章行按需滚动、语音面板空闲降频轮询与状态相等跳过重绘，保持原版布局与图标。
+              打开时自动同步全部数据；播放器 60fps 卡拉OK字幕帧等值去重、暂停自动降频与 3 段式零分配高亮渲染，保持原版布局、播放器与动效。
             </p>
           </div>
           <button
