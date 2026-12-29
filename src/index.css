@@ -142,30 +142,45 @@
 
 @keyframes sf-skeleton-sweep {
   0% {
-    transform: translate3d(-115%, 0, 0) skewX(-18deg);
+    transform: translate3d(-120%, 0, 0) skewX(-18deg);
   }
   100% {
-    transform: translate3d(215%, 0, 0) skewX(-18deg);
+    transform: translate3d(335%, 0, 0) skewX(-18deg);
   }
 }
 
 .animate-sf-skeleton-sweep {
-  animation: sf-skeleton-sweep 1.95s cubic-bezier(0.36, 0.08, 0.24, 1) infinite;
+  animation: sf-skeleton-sweep 1.85s cubic-bezier(0.36, 0.08, 0.24, 1) infinite;
 }
 
 @keyframes sf-ambient-breathe {
   0%, 100% {
-    opacity: 0.42;
+    opacity: 0.48;
     transform: scale(0.96);
   }
   50% {
-    opacity: 0.78;
+    opacity: 0.85;
     transform: scale(1.06);
   }
 }
 
 .animate-sf-ambient-breathe {
-  animation: sf-ambient-breathe 3.2s ease-in-out infinite;
+  animation: sf-ambient-breathe 3s ease-in-out infinite;
+}
+
+@keyframes sf-spinner-halo {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.8;
+    transform: scale(1.16);
+  }
+}
+
+.animate-sf-spinner-halo {
+  animation: sf-spinner-halo 2.1s ease-in-out infinite;
 }
 
 @keyframes sf-eq-pulse {

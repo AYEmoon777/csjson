@@ -454,6 +454,10 @@ jobs:
               const composePlayerTag = "        <activity android:name=\".NativeComposePlayerActivity\" android:configChanges=\"orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden\" android:exported=\"false\" android:supportsPictureInPicture=\"true\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
               xml = xml.replace("</application>", `${composePlayerTag}    </application>`);
             }
+            if (!xml.includes(".NativeMainActivity")) {
+              const nativeMainTag = "        <activity android:name=\".NativeMainActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${nativeMainTag}    </application>`);
+            }
             if (!xml.includes(".FloatingPipService")) {
               const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
               xml = xml.replace("</application>", `${serviceTag}    </application>`);

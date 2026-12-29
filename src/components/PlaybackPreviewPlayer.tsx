@@ -336,6 +336,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [webDurSec, setWebDurSec] = useState(0);
   const [webIsLive, setWebIsLive] = useState(false);
   const [isWebBuffering, setIsWebBuffering] = useState(false);
+  const [webFirstFrameReady, setWebFirstFrameReady] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(false);
   const [seekFeedback, setSeekFeedback] = useState<{
     side: 'left' | 'right';
@@ -2346,6 +2347,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     setWebDurSec(0);
     setWebIsLive(false);
     setIsWebBuffering(false);
+    setWebFirstFrameReady(false);
     setVideoDims({ w: 0, h: 0 });
     lastReportedDurSecRef.current = 0;
     lastReportedPosSecRef.current = seedSeekSec;
@@ -2828,6 +2830,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       });
     };
     const onTimeUpdate = () => {
+      if (video.readyState >= 2) {
+        setWebFirstFrameReady(true);
+      }
       setIsWebBuffering(false);
       reportProgress(false);
     };
@@ -2862,11 +2867,19 @@ export const PlaybackPreviewPlayer = forwardRef<
         ) {
           setIsWebBuffering(true);
         }
-      }, 900);
+      }, 480);
+    };
+    const onFirstFrameReady = () => {
+      if (video.readyState >= 2 || video.videoWidth > 0) {
+        setWebFirstFrameReady(true);
+      }
     };
     const onBufferingClear = () => {
       clearRebufferTimer();
       setIsWebBuffering(false);
+      if (video.readyState >= 2) {
+        setWebFirstFrameReady(true);
+      }
     };
     const onVisFlush = () => {
       if (document.visibilityState === 'hidden') reportProgress(true);
@@ -2879,6 +2892,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
     video.addEventListener('loadedmetadata', syncDims);
     video.addEventListener('loadedmetadata', syncDuration);
+    video.addEventListener('loadeddata', onFirstFrameReady);
     video.addEventListener('durationchange', syncDuration);
     video.addEventListener('resize', syncDims);
     video.addEventListener('volumechange', syncMute);
@@ -2903,6 +2917,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       reportProgress(true);
       video.removeEventListener('loadedmetadata', syncDims);
       video.removeEventListener('loadedmetadata', syncDuration);
+      video.removeEventListener('loadeddata', onFirstFrameReady);
       video.removeEventListener('durationchange', syncDuration);
       video.removeEventListener('resize', syncDims);
       video.removeEventListener('volumechange', syncMute);
@@ -6503,22 +6518,51 @@ export const PlaybackPreviewPlayer = forwardRef<
                   <>
                     <div
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-0 animate-sf-ambient-breathe bg-[radial-gradient(ellipse_at_28%_35%,rgba(59,130,246,0.22),transparent_60%),radial-gradient(ellipse_at_76%_70%,rgba(99,102,241,0.16),transparent_62%)]"
+                      className="pointer-events-none absolute inset-0 animate-sf-ambient-breathe bg-[radial-gradient(ellipse_at_24%_32%,rgba(56,189,248,0.22),transparent_58%),radial-gradient(ellipse_at_78%_72%,rgba(99,102,241,0.18),transparent_60%),radial-gradient(circle_at_52%_50%,rgba(37,99,235,0.12),transparent_48%)]"
                     />
                     <div
                       aria-hidden="true"
-                      className="pointer-events-none absolute inset-y-0 left-0 w-[48%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"
+                      className="pointer-events-none absolute inset-y-[-12%] left-0 w-[44%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent via-sky-100/[0.085] to-transparent"
                     />
-                    <div className="relative z-10 inline-flex items-center gap-2 rounded-full bg-slate-950/65 backdrop-blur-md border border-white/12 px-3.5 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.45)]">
-                      <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                    {!isFloating && !controlsVisible && (
+                      <div aria-hidden="true" className="pointer-events-none absolute inset-0 flex flex-col justify-between p-2.5">
+                        <div className="flex items-center justify-between">
+                          <div className="h-7 w-7 rounded-full bg-white/[0.065] animate-sf-skeleton-bone" />
+                          <div className="flex items-center gap-1.5">
+                            <div className="h-7 w-7 rounded-full bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:120ms]" />
+                            <div className="h-7 w-7 rounded-full bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:240ms]" />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between pb-1">
+                          <div className="flex items-center gap-1.5">
+                            <div className="h-2.5 w-10 rounded-full bg-white/[0.075] animate-sf-skeleton-bone" />
+                            <div className="h-2.5 w-12 rounded-full bg-white/[0.05] animate-sf-skeleton-bone [animation-delay:180ms]" />
+                          </div>
+                          <div className="h-5 w-14 rounded-md bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:300ms]" />
+                        </div>
+                      </div>
+                    )}
+                    <div className="relative z-10 inline-flex items-center gap-2.5 rounded-full bg-slate-950/60 backdrop-blur-md border border-white/14 px-3.5 py-1.5 shadow-[0_8px_30px_rgba(0,0,0,0.48)]">
+                      <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span className="absolute -inset-1 rounded-full bg-sky-400/25 blur-sm animate-sf-spinner-halo" />
                         <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin" />
+                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-indigo-300 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
                       </span>
                       {!isFloating && (
-                        <span className="text-[11px] font-medium tracking-[0.02em] text-white/90 whitespace-nowrap">
-                          正在连接播放内核
-                        </span>
+                        <>
+                          <span className="text-[11.5px] font-medium tracking-[0.02em] text-white/92 whitespace-nowrap">
+                            正在连接播放内核
+                          </span>
+                          <span aria-hidden="true" className="inline-flex items-end gap-[2px] h-2.5">
+                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-sky-300/90 animate-sf-eq-pulse" />
+                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-blue-300/90 animate-sf-eq-pulse [animation-delay:180ms]" />
+                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-indigo-300/90 animate-sf-eq-pulse [animation-delay:360ms]" />
+                          </span>
+                        </>
                       )}
+                    </div>
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] overflow-hidden bg-white/12">
+                      <div className="h-full w-[42%] bg-gradient-to-r from-transparent via-sky-300 to-indigo-300/90 shadow-[0_0_12px_rgba(56,189,248,0.8)] animate-sf-edge-shimmer" />
                     </div>
                   </>
                 )}
@@ -6560,17 +6604,17 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
 
-            {/* Cinema skeleton (initial manifest/stream parse) & frosted indicator (mid-playback rebuffer) for Web <video> */}
+            {/* Cinema skeleton (initial stream parse, history resume & HLS first-frame wait) & luminous frosted indicator (genuine mid-playback rebuffer) */}
             {!isSpeedBoost2x &&
               !pendingMode &&
               !useSingleNativeEngine &&
               !errorMsg &&
-              (status === 'loading' || isWebBuffering) &&
+              (status === 'loading' || (status === 'ready' && !webFirstFrameReady) || isWebBuffering) &&
               (() => {
                 const isInitialParse =
-                  status === 'loading' && videoDims.w === 0 && webPosSec < 0.2;
+                  status === 'loading' || !webFirstFrameReady;
                 const statusLabel = isInitialParse
-                  ? webDurSec > 0
+                  ? webDurSec > 0 || status === 'ready'
                     ? '正在加载首帧画面'
                     : '正在解析视频流'
                   : '';
@@ -6579,31 +6623,43 @@ export const PlaybackPreviewPlayer = forwardRef<
                     data-testid={isInitialParse ? 'player-stream-skeleton' : 'player-rebuffer-overlay'}
                     className={`pointer-events-none absolute inset-0 z-10 overflow-hidden flex items-center justify-center transition-opacity duration-200 ${
                       isInitialParse
-                        ? 'bg-gradient-to-br from-[#070b14] via-[#0c1322] to-[#080d18]'
-                        : 'bg-transparent'
+                        ? 'bg-gradient-to-br from-[#060a13] via-[#0c1424] to-[#070c17]'
+                        : 'bg-slate-950/28 backdrop-blur-[1.5px]'
                     }`}
                   >
-                    {/* Soft breathing ambient aurora glow (initial parse only so paused frames stay legible) */}
+                    {/* Soft breathing ambient aurora glow (rich on initial parse, gentle during genuine rebuffer) */}
+                    <div
+                      aria-hidden="true"
+                      className={`absolute inset-0 animate-sf-ambient-breathe ${
+                        isInitialParse
+                          ? 'bg-[radial-gradient(ellipse_at_22%_28%,rgba(56,189,248,0.22),transparent_58%),radial-gradient(ellipse_at_78%_72%,rgba(99,102,241,0.20),transparent_60%),radial-gradient(circle_at_52%_50%,rgba(37,99,235,0.13),transparent_48%)]'
+                          : 'bg-[radial-gradient(ellipse_at_30%_35%,rgba(56,189,248,0.12),transparent_58%),radial-gradient(ellipse_at_72%_68%,rgba(99,102,241,0.11),transparent_60%)]'
+                      }`}
+                    />
+
+                    {/* Subtle top/bottom vignette for cinema depth on initial parse */}
                     {isInitialParse && (
                       <div
                         aria-hidden="true"
-                        className="absolute inset-0 animate-sf-ambient-breathe bg-[radial-gradient(ellipse_at_24%_30%,rgba(56,189,248,0.20),transparent_58%),radial-gradient(ellipse_at_78%_72%,rgba(99,102,241,0.18),transparent_60%),radial-gradient(circle_at_52%_50%,rgba(37,99,235,0.12),transparent_48%)]"
+                        className="absolute inset-0 bg-gradient-to-b from-black/35 via-transparent to-black/45"
                       />
                     )}
 
-                    {/* Diagonal luminous light sweep (initial parse only so mid-playback never flashes) */}
-                    {isInitialParse && (
-                      <div
-                        aria-hidden="true"
-                        className="absolute inset-y-[-10%] left-0 w-[44%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent via-white/[0.085] to-transparent"
-                      />
-                    )}
+                    {/* Edge-to-edge diagonal luminous light sweep */}
+                    <div
+                      aria-hidden="true"
+                      className={`absolute inset-y-[-12%] left-0 w-[44%] animate-sf-skeleton-sweep bg-gradient-to-r ${
+                        isInitialParse
+                          ? 'from-transparent via-sky-100/[0.095] to-transparent'
+                          : 'from-transparent via-white/[0.06] to-transparent'
+                      }`}
+                    />
 
                     {/* Subtle cinema skeleton chrome hints during initial parse (hidden in mini or when real controls are open) */}
                     {isInitialParse && !isFloating && !controlsVisible && (
                       <div aria-hidden="true" className="absolute inset-0 flex flex-col justify-between p-2.5">
                         <div className="flex items-center justify-between">
-                          <div className="h-7 w-7 rounded-full bg-white/[0.065] animate-sf-skeleton-bone" />
+                          <div className="h-7 w-7 rounded-full bg-white/[0.07] animate-sf-skeleton-bone" />
                           <div className="flex items-center gap-1.5">
                             <div className="h-7 w-7 rounded-full bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:120ms]" />
                             <div className="h-7 w-7 rounded-full bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:240ms]" />
@@ -6611,23 +6667,24 @@ export const PlaybackPreviewPlayer = forwardRef<
                         </div>
                         <div className="flex items-center justify-between pb-1">
                           <div className="flex items-center gap-1.5">
-                            <div className="h-2.5 w-10 rounded-full bg-white/[0.075] animate-sf-skeleton-bone" />
-                            <div className="h-2.5 w-12 rounded-full bg-white/[0.05] animate-sf-skeleton-bone [animation-delay:180ms]" />
+                            <div className="h-2.5 w-10 rounded-full bg-white/[0.08] animate-sf-skeleton-bone" />
+                            <div className="h-2.5 w-12 rounded-full bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:180ms]" />
                           </div>
-                          <div className="h-5 w-14 rounded-md bg-white/[0.055] animate-sf-skeleton-bone [animation-delay:300ms]" />
+                          <div className="h-5 w-14 rounded-md bg-white/[0.06] animate-sf-skeleton-bone [animation-delay:300ms]" />
                         </div>
                       </div>
                     )}
 
-                    {/* Center frosted dual-ring spinner (compact ring only for mid-playback rebuffer; no "缓冲中" flash) */}
+                    {/* Center frosted dual-ring spinner with soft halo (compact ring only for mid-playback rebuffer; no "缓冲中" flash) */}
                     <div
-                      className={`relative z-10 inline-flex items-center rounded-full border border-white/14 bg-slate-950/55 backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.45)] ${
-                        isFloating || !isInitialParse ? 'p-2' : 'gap-2.5 px-3.5 py-1.5'
+                      className={`relative z-10 inline-flex items-center rounded-full border border-white/14 bg-slate-950/58 backdrop-blur-md shadow-[0_8px_32px_rgba(0,0,0,0.48)] ${
+                        isFloating || !isInitialParse ? 'p-2.5' : 'gap-2.5 px-3.5 py-1.5'
                       }`}
                     >
                       <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span className="absolute -inset-1 rounded-full bg-sky-400/25 blur-sm animate-sf-spinner-halo" />
                         <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
+                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-indigo-300 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.7)]" />
                       </span>
                       {isInitialParse && !isFloating && (
                         <>
@@ -6644,8 +6701,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                     </div>
 
                     {/* Luminous multi-stop bottom-edge shimmer beam while parsing/buffering */}
-                    <div className="absolute inset-x-0 bottom-0 h-[2.5px] overflow-hidden bg-white/12">
-                      <div className="h-full w-[42%] bg-gradient-to-r from-transparent via-sky-300 to-indigo-300/90 shadow-[0_0_10px_rgba(56,189,248,0.75)] animate-sf-edge-shimmer" />
+                    <div className="absolute inset-x-0 bottom-0 h-[2.5px] overflow-hidden bg-white/14">
+                      <div className="h-full w-[42%] bg-gradient-to-r from-transparent via-sky-300 to-indigo-300/95 shadow-[0_0_12px_rgba(56,189,248,0.8)] animate-sf-edge-shimmer" />
                     </div>
                   </div>
                 );
@@ -6791,8 +6848,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                   <div className="pointer-events-none relative z-10 flex flex-col items-center gap-2 px-4 text-center">
                     <div className="inline-flex items-center gap-2.5 rounded-full bg-slate-950/64 backdrop-blur-md border border-white/15 px-3.5 py-1.5 text-white/95 shadow-[0_8px_30px_rgba(0,0,0,0.48)]">
                       <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                        <span className="absolute -inset-1 rounded-full bg-sky-400/25 blur-sm animate-sf-spinner-halo" />
                         <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
+                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-indigo-300 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.7)]" />
                       </span>
                       <span className="text-[11.5px] font-medium tracking-[0.015em] whitespace-nowrap">
                         {pendingStatusText ||
@@ -6861,7 +6919,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
-            {/* Quiet frosted spinner only on sustained remote rebuffering (no flashing "缓冲中" text) */}
+            {/* Quiet frosted spinner & subtle shimmer beam on sustained remote rebuffering (no flashing "缓冲中" text) */}
             {useSingleNativeEngine &&
               status === 'ready' &&
               nativeBuffering &&
@@ -6871,10 +6929,17 @@ export const PlaybackPreviewPlayer = forwardRef<
               !seekFeedback && (
                 <div
                   data-testid="native-exo-buffering-badge"
-                  className="pointer-events-none absolute inset-0 z-[24] flex items-center justify-center"
+                  className="pointer-events-none absolute inset-0 z-[24] overflow-hidden flex items-center justify-center"
                 >
-                  <div className="inline-flex items-center justify-center rounded-full bg-black/50 backdrop-blur-sm border border-white/15 p-2 shadow-lg">
-                    <span className="h-4 w-4 rounded-full border-[1.75px] border-white/25 border-t-sky-300 animate-spin" />
+                  <div className="relative inline-flex items-center justify-center rounded-full bg-slate-950/55 backdrop-blur-md border border-white/14 p-2.5 shadow-[0_8px_28px_rgba(0,0,0,0.45)]">
+                    <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                      <span className="absolute -inset-1 rounded-full bg-sky-400/25 blur-sm animate-sf-spinner-halo" />
+                      <span className="absolute inset-0 rounded-full border-[1.75px] border-white/18" />
+                      <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-indigo-300 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
+                    </span>
+                  </div>
+                  <div className="absolute inset-x-0 bottom-0 h-[2.5px] overflow-hidden bg-white/14">
+                    <div className="h-full w-[42%] bg-gradient-to-r from-transparent via-sky-300 to-indigo-300/95 shadow-[0_0_12px_rgba(56,189,248,0.8)] animate-sf-edge-shimmer" />
                   </div>
                 </div>
               )}
@@ -7526,8 +7591,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                   onClick={(e) => e.stopPropagation()}
                   className={`absolute inset-x-0 bottom-0 h-5 z-30 flex items-end touch-none select-none transition-opacity duration-100 group-data-[yt-dragging=true]:opacity-0 group-data-[yt-dragging=true]:pointer-events-none ${
                     isSpeedBoost2x ||
-                    (status === 'loading' && !canEdgeScrub) ||
-                    (isWebBuffering && !edgeScrubbing)
+                    ((status === 'loading' || (status === 'ready' && !webFirstFrameReady)) && !canEdgeScrub) ||
+                    ((isWebBuffering || (status === 'ready' && !webFirstFrameReady && !useSingleNativeEngine)) && !edgeScrubbing)
                       ? 'opacity-0 pointer-events-none'
                       : canEdgeScrub
                         ? 'cursor-pointer opacity-100'

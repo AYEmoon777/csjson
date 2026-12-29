@@ -404,6 +404,7 @@ interface NativeBrowserPluginInterface {
     karaokeEnabled?: boolean;
     openWebPanel?: boolean;
   } | null>;
+  openNativeMainShell?: () => Promise<{ opened?: boolean } | null>;
   openNativeComposePlayer?: (options: {
     url: string;
     title?: string;
@@ -2339,6 +2340,24 @@ export interface NativeComposePlayerResult {
   vadMode?: AsrVadMode;
   syncStrategy?: AsrSyncStrategy;
   syncOffsetMs?: number;
+}
+
+export function isNativeMainShellAvailable(): boolean {
+  const plugin = getNativeBrowserPlugin();
+  return Boolean(plugin && typeof plugin.openNativeMainShell === 'function');
+}
+
+export async function openNativeMainShell(): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.openNativeMainShell !== 'function') {
+    return false;
+  }
+  try {
+    const res = await plugin.openNativeMainShell();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
 }
 
 export function isNativeComposePlayerAvailable(): boolean {

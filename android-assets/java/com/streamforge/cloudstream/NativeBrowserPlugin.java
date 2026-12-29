@@ -4301,6 +4301,26 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openNativeMainShell(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        try {
+            Intent intent = new Intent(ctx, NativeMainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(intent);
+            JSObject ret = new JSObject();
+            ret.put("opened", true);
+            call.resolve(ret);
+        } catch (Throwable t) {
+            CrashLogManager.recordThrowable(ctx, "plugin_bridge", "error", "openNativeMainShell", t, Thread.currentThread().getName());
+            call.reject("无法启动纯原生界面：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+        }
+    }
+
+    @PluginMethod
     public void openNativeComposePlayer(PluginCall call) {
         Context ctx = getContext();
         if (ctx == null) {

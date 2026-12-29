@@ -16,9 +16,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -68,9 +76,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -608,6 +621,7 @@ private fun NativeComposePlayerScreen(
 ) {
     var isPlaying by remember { mutableStateOf(player.isPlaying) }
     var isBuffering by remember { mutableStateOf(true) }
+    var hasFirstFrame by remember { mutableStateOf(false) }
     var playbackError by remember { mutableStateOf("") }
     var positionMs by remember { mutableLongStateOf(max(0L, player.currentPosition)) }
     var durationMs by remember { mutableLongStateOf(max(0L, player.duration)) }
@@ -631,6 +645,11 @@ private fun NativeComposePlayerScreen(
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasFirstFrame = true
+                isBuffering = false
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -792,14 +811,13 @@ private fun NativeComposePlayerScreen(
             )
         }
 
-        // 2. Buffering spinner or error overlay
-        if (isBuffering && playbackError.isEmpty()) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(42.dp),
-                strokeWidth = 3.dp,
+        // 2. Cinema skeleton (initial parse/first-frame) & luminous frosted indicator (mid-playback rebuffer)
+        if ((isBuffering || !hasFirstFrame) && playbackError.isEmpty()) {
+            CinemaLoadingOverlay(
+                isInitialParse = !hasFirstFrame,
+                label = if (durationMs > 0L) "正在加载首帧画面" else "正在解析视频流",
+                compact = inPipMode,
+                modifier = Modifier.fillMaxSize(),
             )
         }
 
@@ -1466,3 +1484,300 @@ private fun formatPlayerOffsetLabel(offsetMs: Int): String {
     val sec = String.format(java.util.Locale.US, "%.1f", offsetMs / 1000f)
     return if (offsetMs > 0) "+${sec}s (提前)" else "${sec}s (延后)"
 }
+
+/**
+ * Pure Jetpack Compose redraw of the original Web player cinema skeleton & buffering shimmer:
+ * deep slate gradient, breathing radial aurora glow, full-width diagonal light sweep,
+ * corner chrome skeleton hints, glowing dual-ring spinner, equalizer bars, and 2.5dp bottom beam.
+ */
+@Composable
+private fun CinemaLoadingOverlay(
+    isInitialParse: Boolean,
+    label: String,
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "cinema_loading")
+    val sweepProgress by transition.animateFloat(
+        initialValue = -0.45f,
+        targetValue = 1.45f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1850, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "sweep",
+    )
+    val breathe by transition.animateFloat(
+        initialValue = 0.48f,
+        targetValue = 0.88f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "breathe",
+    )
+    val spinDeg by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "spin",
+    )
+    val edgeProgress by transition.animateFloat(
+        initialValue = -0.42f,
+        targetValue = 1.42f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "edge",
+    )
+    val eqPhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "eq",
+    )
+
+    Box(modifier = modifier) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            if (isInitialParse) {
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color(0xFF060A13),
+                            Color(0xFF0C1424),
+                            Color(0xFF070C17),
+                        ),
+                        start = Offset.Zero,
+                        end = Offset(w, h),
+                    )
+                )
+            } else {
+                drawRect(color = Color(0x47020617))
+            }
+
+            // Breathing ambient aurora blobs
+            val auraScale = if (isInitialParse) 1f else 0.55f
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFF38BDF8).copy(alpha = 0.22f * breathe * auraScale),
+                        Color.Transparent,
+                    ),
+                    center = Offset(w * 0.22f, h * 0.28f),
+                    radius = max(w, h) * 0.62f,
+                )
+            )
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0xFF6366F1).copy(alpha = 0.20f * breathe * auraScale),
+                        Color.Transparent,
+                    ),
+                    center = Offset(w * 0.78f, h * 0.72f),
+                    radius = max(w, h) * 0.62f,
+                )
+            )
+
+            // Diagonal luminous sweep across the full width
+            val beamW = w * 0.44f
+            val beamStart = w * sweepProgress
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        if (isInitialParse) Color(0x18E0F2FE) else Color(0x0FFFFFFF),
+                        Color.Transparent,
+                    ),
+                    start = Offset(beamStart, 0f),
+                    end = Offset(beamStart + beamW, h * 0.35f),
+                )
+            )
+
+            // Bottom edge luminous shimmer beam (2.5.dp)
+            val edgeH = 2.5.dp.toPx()
+            val edgeY = h - edgeH
+            drawRect(
+                color = Color(0x24FFFFFF),
+                topLeft = Offset(0f, edgeY),
+                size = Size(w, edgeH),
+            )
+            val edgeBeamW = w * 0.42f
+            val edgeStart = w * edgeProgress
+            val clampedStart = edgeStart.coerceAtLeast(0f)
+            val clampedWidth = ((edgeStart + edgeBeamW).coerceAtMost(w) - clampedStart).coerceAtLeast(0f)
+            if (clampedWidth > 0f) {
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            Color(0xFF7DD3FC),
+                            Color(0xFFA5B4FC),
+                            Color.Transparent,
+                        ),
+                        startX = edgeStart,
+                        endX = edgeStart + edgeBeamW,
+                    ),
+                    topLeft = Offset(clampedStart, edgeY),
+                    size = Size(clampedWidth, edgeH),
+                )
+            }
+        }
+
+        // Subtle skeleton chrome placeholders during initial stream parse
+        if (isInitialParse && !compact) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(12.dp)
+                    .alpha(0.35f + (breathe - 0.48f) * 0.75f),
+                verticalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.06f))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.06f))
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .width(40.dp)
+                                .height(10.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(48.dp)
+                                .height(10.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.055f))
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .width(56.dp)
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                    )
+                }
+            }
+        }
+
+        // Center frosted pill with glowing dual-ring spinner
+        Surface(
+            color = Color(0x94020617),
+            shape = CircleShape,
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Row(
+                modifier = if (isInitialParse && !compact) {
+                    Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                } else {
+                    Modifier.padding(9.dp)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Canvas(modifier = Modifier.size(16.dp)) {
+                    val strokePx = 1.75.dp.toPx()
+                    drawCircle(
+                        color = Color(0xFF38BDF8).copy(alpha = 0.22f * breathe),
+                        radius = size.minDimension * 0.62f,
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.16f),
+                        style = Stroke(width = strokePx),
+                    )
+                    drawArc(
+                        brush = Brush.sweepGradient(
+                            colors = listOf(Color(0xFF7DD3FC), Color(0xFFA5B4FC), Color.Transparent)
+                        ),
+                        startAngle = spinDeg,
+                        sweepAngle = 210f,
+                        useCenter = false,
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                    )
+                }
+                if (isInitialParse && !compact) {
+                    Text(
+                        text = label,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(alpha = 0.92f),
+                        maxLines = 1,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        modifier = Modifier.height(10.dp),
+                    ) {
+                        val h1 = (4f + 6f * eqPhase).dp
+                        val h2 = (4f + 6f * (1f - eqPhase)).dp
+                        val h3 = (5f + 5f * eqPhase).dp
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .height(h1)
+                                .clip(CircleShape)
+                                .background(Color(0xE67DD3FC))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .height(h2)
+                                .clip(CircleShape)
+                                .background(Color(0xE693C5FD))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(2.dp)
+                                .height(h3)
+                                .clip(CircleShape)
+                                .background(Color(0xE6A5B4FC))
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

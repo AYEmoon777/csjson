@@ -58,7 +58,11 @@ import { KeystoreGeneratorCard } from './KeystoreGeneratorCard';
 import { AppUpdateCard } from './AppUpdateCard';
 import { GitHubCloudSyncCard } from './GitHubCloudSyncCard';
 import type { AppUpdateCheckResult, AppVersionInfo } from '../lib/appUpdater';
-import { proxyAwareFetch } from '../lib/nativeBrowser';
+import {
+  isNativeMainShellAvailable,
+  openNativeMainShell,
+  proxyAwareFetch,
+} from '../lib/nativeBrowser';
 import type { RepoWorkspace, SiteMemoryRecord } from '../types/cloudstream';
 import type { WatchHistoryItem } from '../lib/watchHistory';
 import type { UnifiedRestoreMode } from '../lib/fullBackup';
@@ -2719,6 +2723,33 @@ export function AndroidImportGuide({
       {appUpdate && <AppUpdateCard {...appUpdate} />}
 
       <KeystoreGeneratorCard />
+
+      {isNativeMainShellAvailable() && (
+        <section
+          data-testid="native-main-shell-card"
+          className="rounded-xl border border-blue-200 bg-blue-50/70 p-4 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
+              <span>纯原生无 WebView 界面（Phase 1）</span>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              对照原版顶栏、图标、配色与四栏导航重绘的 Jetpack Compose 原生外壳，可在不影响当前界面的前提下先体验和对比。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void openNativeMainShell();
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+          >
+            <span>打开原生外壳</span>
+            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </section>
+      )}
     </div>
   );
 }

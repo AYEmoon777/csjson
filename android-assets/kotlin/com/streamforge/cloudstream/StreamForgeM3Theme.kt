@@ -155,3 +155,102 @@ fun StreamForgeM3Theme(
         content = content,
     )
 }
+
+/**
+ * Exact Tailwind color palette from the original Web app (TopBar / Extractor / Memory / Repo / GitHub)
+ * so the zero-WebView Jetpack Compose shell matches the original UI pixel-for-pixel.
+ */
+object StreamForgeLightColors {
+    val White = Color(0xFFFFFFFF)
+    val Slate50 = Color(0xFFF8FAFC)
+    val Slate100 = Color(0xFFF1F5F9)
+    val Slate200 = Color(0xFFE2E8F0)
+    val Slate300 = Color(0xFFCBD5E1)
+    val Slate400 = Color(0xFF94A3B8)
+    val Slate500 = Color(0xFF64748B)
+    val Slate600 = Color(0xFF475569)
+    val Slate700 = Color(0xFF334155)
+    val Slate800 = Color(0xFF1E293B)
+    val Slate900 = Color(0xFF0F172A)
+
+    val Blue50 = Color(0xFFEFF6FF)
+    val Blue100 = Color(0xFFDBEAFE)
+    val Blue200 = Color(0xFFBFDBFE)
+    val Blue600 = Color(0xFF2563EB)
+    val Blue700 = Color(0xFF1D4ED8)
+
+    val Violet50 = Color(0xFFF5F3FF)
+    val Violet100 = Color(0xFFEDE9FE)
+    val Violet300 = Color(0xFFC4B5FD)
+    val Violet600 = Color(0xFF7C3AED)
+    val Violet700 = Color(0xFF6D28D9)
+    val Violet800 = Color(0xFF5B21B6)
+
+    val Emerald50 = Color(0xFFECFDF5)
+    val Emerald200 = Color(0xFFA7F3D0)
+    val Emerald600 = Color(0xFF059669)
+    val Emerald700 = Color(0xFF047857)
+
+    val Amber50 = Color(0xFFFFFBEB)
+    val Amber200 = Color(0xFFFDE68A)
+    val Amber500 = Color(0xFFF59E0B)
+    val Amber700 = Color(0xFFB45309)
+
+    val Rose50 = Color(0xFFFFF1F2)
+    val Rose200 = Color(0xFFFECDD3)
+    val Rose600 = Color(0xFFE11D48)
+    val Rose700 = Color(0xFFBE123C)
+}
+
+private val StreamForgeLightColorScheme = androidx.compose.material3.lightColorScheme(
+    primary = StreamForgeLightColors.Blue600,
+    onPrimary = StreamForgeLightColors.White,
+    primaryContainer = StreamForgeLightColors.Blue50,
+    onPrimaryContainer = StreamForgeLightColors.Blue700,
+    secondary = StreamForgeLightColors.Violet600,
+    onSecondary = StreamForgeLightColors.White,
+    secondaryContainer = StreamForgeLightColors.Violet50,
+    onSecondaryContainer = StreamForgeLightColors.Violet800,
+    tertiary = StreamForgeLightColors.Emerald600,
+    onTertiary = StreamForgeLightColors.White,
+    tertiaryContainer = StreamForgeLightColors.Emerald50,
+    onTertiaryContainer = StreamForgeLightColors.Emerald700,
+    background = StreamForgeLightColors.Slate50,
+    onBackground = StreamForgeLightColors.Slate900,
+    surface = StreamForgeLightColors.White,
+    onSurface = StreamForgeLightColors.Slate900,
+    surfaceVariant = StreamForgeLightColors.Slate100,
+    onSurfaceVariant = StreamForgeLightColors.Slate600,
+    outline = StreamForgeLightColors.Slate300,
+    outlineVariant = StreamForgeLightColors.Slate200,
+    error = StreamForgeLightColors.Rose600,
+    onError = StreamForgeLightColors.White,
+    errorContainer = StreamForgeLightColors.Rose50,
+    onErrorContainer = StreamForgeLightColors.Rose700,
+)
+
+@Suppress("DEPRECATION")
+fun applyLightSystemBars(activity: Activity) {
+    val window = activity.window ?: return
+    WindowCompat.setDecorFitsSystemWindows(window, true)
+    val whiteInt = AndroidColor.parseColor("#FFFFFF")
+    val navInt = AndroidColor.parseColor("#F8FAFC")
+    window.statusBarColor = whiteInt
+    window.navigationBarColor = navInt
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = true
+    controller.isAppearanceLightNavigationBars = true
+    controller.show(WindowInsetsCompat.Type.systemBars())
+}
+
+@Composable
+fun StreamForgeLightTheme(
+    content: @Composable () -> Unit,
+) {
+    MaterialTheme(
+        colorScheme = StreamForgeLightColorScheme,
+        typography = StreamForgeTypography,
+        content = content,
+    )
+}
+
