@@ -16,10 +16,12 @@ import android.provider.Settings
 import android.util.Rational
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -31,8 +33,10 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -97,6 +101,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -462,7 +467,12 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     engineLabel = engineLabelState.value,
                     initialPlaybackSpeed = playbackSpeedState.floatValue,
                     onPlaybackSpeedChange = { next ->
-                        playbackSpeedState.floatValue = if (next.isFinite()) next.coerceIn(0.5f, 2.0f) else 1.0f
+                        val clamped = if (next.isFinite()) next.coerceIn(0.5f, 2.0f) else 1.0f
+                        playbackSpeedState.floatValue = clamped
+                        try {
+                            val h = java.net.URL(currentStreamUrl).host.orEmpty()
+                            if (h.isNotBlank()) NativeStore.recordGestureHostSpeed(this, h, clamped)
+                        } catch (_: Throwable) {}
                     },
                     initialAspectMode = aspectModeState.value,
                     onAspectModeChange = { next ->
@@ -820,28 +830,6 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
-    /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls. */
-    private fun reloadCurrentStream() {
-        val player = exoPlayer ?: return
-        val httpFactory = cachedHttpFactory ?: return
-        val url = currentStreamUrl.trim()
-        if (url.isEmpty()) return
-        val resumePos = max(0L, player.currentPosition)
-        try {
-            player.setSeekParameters(if (currentIsHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            player.setPlaybackSpeed(playbackSpeedState.floatValue)
-            player.setMediaSource(buildMediaSource(url, currentIsHls, httpFactory))
-            if (resumePos > 0L) {
-                player.seekTo(resumePos)
-            }
-            player.playWhenReady = true
-            player.prepare()
-            subtitleEngine?.onSeek()
-        } catch (t: Throwable) {
-            CrashLogManager.recordThrowable(this, "compose_player", "error", "reloadCurrentStream", t, Thread.currentThread().name)
-        }
-    }
-
     private fun parsePlaylistJson(raw: String?): List<PlaylistEpisode> {
         if (raw.isNullOrBlank()) return emptyList()
         return try {
@@ -985,10 +973,15 @@ private fun NativeComposePlayerScreen(
     var seekToast by remember { mutableStateOf("") }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubValueMs by remember { mutableLongStateOf(0L) }
+    val context = LocalContext.current
+    val gestureMemory = remember { NativeStore.getGestureMemory(context) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
+    var showSubtitleHistorySheet by remember { mutableStateOf(false) }
+    var showVideoSlicesSheet by remember { mutableStateOf(false) }
     var showEpisodeSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
+    var subtitleHistory by remember { mutableStateOf<List<NativeSubtitleHistoryEntry>>(emptyList()) }
     var sleepTimerActive by remember { mutableStateOf(false) }
     var sleepRemainingSec by remember { mutableIntStateOf(0) }
     var sleepAfterEpisode by remember { mutableStateOf(false) }
@@ -1072,16 +1065,27 @@ private fun NativeComposePlayerScreen(
         }
     }
 
-    // Auto-reset A-B loop when switching episodes
+    // Auto-reset A-B loop & subtitle history when switching episodes
     LaunchedEffect(episodeIndex) {
         loopStartMs = -1L
         loopEndMs = -1L
+        subtitleHistory = emptyList()
     }
 
-    // Auto-hide transport HUD after 3.5s while playing
-    LaunchedEffect(controlsVisible, isPlaying, hudInteractionTick, showSubtitleSheet, showEpisodeSheet, showSleepSheet, showInfoSheet) {
-        if (controlsVisible && isPlaying && !showSubtitleSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet) {
-            delay(3500L)
+    // Auto-hide transport HUD using gesture memory timeout while playing
+    LaunchedEffect(
+        controlsVisible,
+        isPlaying,
+        hudInteractionTick,
+        showSubtitleSheet,
+        showSubtitleHistorySheet,
+        showVideoSlicesSheet,
+        showEpisodeSheet,
+        showSleepSheet,
+        showInfoSheet,
+    ) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet && !showSubtitleHistorySheet && !showVideoSlicesSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet) {
+            delay((gestureMemory.autoHideControlsSec * 1000L).coerceIn(2000L, 10000L))
             controlsVisible = false
         }
     }
@@ -1154,6 +1158,25 @@ private fun NativeComposePlayerScreen(
                 val prev = activeSubtitle
                 if (prev == null || !isSameSubtitleFrame(prev, next)) {
                     activeSubtitle = next
+                    if (next.hasCue) {
+                        val orig = next.ja.orEmpty().trim()
+                        val trans = next.zh.orEmpty().trim()
+                        if (orig.isNotEmpty() || trans.isNotEmpty()) {
+                            val startAt = if (next.cueStartMs > 0L) next.cueStartMs else pos
+                            val endAt = if (next.cueEndMs > startAt) next.cueEndMs else startAt + 3500L
+                            val last = subtitleHistory.lastOrNull()
+                            if (last == null || (last.original != orig && last.translated != trans)) {
+                                val nextList = if (subtitleHistory.size >= 500) {
+                                    subtitleHistory.drop(1) + NativeSubtitleHistoryEntry(startAt, endAt, orig, trans)
+                                } else {
+                                    subtitleHistory + NativeSubtitleHistoryEntry(startAt, endAt, orig, trans)
+                                }
+                                subtitleHistory = nextList
+                            } else if (last.translated.isEmpty() && trans.isNotEmpty()) {
+                                subtitleHistory = subtitleHistory.dropLast(1) + last.copy(translated = trans, endMs = max(last.endMs, endAt))
+                            }
+                        }
+                    }
                 }
             } catch (_: Throwable) {
                 // Keep playback running if subtitle engine resets
@@ -1171,7 +1194,7 @@ private fun NativeComposePlayerScreen(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(controlsLocked, inPipMode) {
+                .pointerInput(controlsLocked, inPipMode, gestureMemory) {
                     detectTapGestures(
                         onPress = {
                             try {
@@ -1187,7 +1210,9 @@ private fun NativeComposePlayerScreen(
                             if (controlsLocked || inPipMode || !isPlaying) return@detectTapGestures
                             preHoldSpeed = speed
                             isHoldSpeeding = true
-                            player.setPlaybackSpeed(2.0f)
+                            val boost = gestureMemory.longPressSpeed.coerceIn(1.5f, 3.0f)
+                            player.setPlaybackSpeed(boost)
+                            seekToast = "${String.format(java.util.Locale.US, "%.1fx", boost)} 长按倍速中"
                         },
                         onTap = {
                             if (inPipMode) return@detectTapGestures
@@ -1197,21 +1222,23 @@ private fun NativeComposePlayerScreen(
                         onDoubleTap = { offset ->
                             if (controlsLocked || inPipMode) return@detectTapGestures
                             val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                            val seekSec = gestureMemory.doubleTapSeekSec.coerceIn(5, 30)
+                            val seekMs = seekSec * 1000L
                             when {
                                 offset.x < widthPx * 0.35f -> {
-                                    val target = max(0L, player.currentPosition - 10_000L)
+                                    val target = max(0L, player.currentPosition - seekMs)
                                     player.seekTo(target)
                                     subtitleEngine.onSeek()
                                     positionMs = target
-                                    seekToast = "快退 10 秒"
+                                    seekToast = "快退 $seekSec 秒"
                                 }
                                 offset.x > widthPx * 0.65f -> {
                                     val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
-                                    val target = min(maxDur, player.currentPosition + 10_000L)
+                                    val target = min(maxDur, player.currentPosition + seekMs)
                                     player.seekTo(target)
                                     subtitleEngine.onSeek()
                                     positionMs = target
-                                    seekToast = "快进 10 秒"
+                                    seekToast = "快进 $seekSec 秒"
                                 }
                                 else -> {
                                     if (player.isPlaying) player.pause() else player.play()
@@ -1222,7 +1249,7 @@ private fun NativeComposePlayerScreen(
                         },
                     )
                 }
-                .pointerInput(controlsLocked, inPipMode, durationMs) {
+                .pointerInput(controlsLocked, inPipMode, durationMs, gestureMemory) {
                     detectHorizontalDragGestures(
                         onDragStart = {
                             if (controlsLocked || inPipMode || isHoldSpeeding || isVerticalDragging || durationMs <= 0L) return@detectHorizontalDragGestures
@@ -1237,8 +1264,7 @@ private fun NativeComposePlayerScreen(
                             change.consume()
                             dragAccumPx += dragAmount
                             val widthPx = size.width.toFloat().coerceAtLeast(1f)
-                            // Full-width horizontal swipe scales cleanly to +/- 90 seconds (capped to duration)
-                            val deltaMs = ((dragAccumPx / widthPx) * 90_000f).toLong()
+                            val deltaMs = ((dragAccumPx / widthPx) * 90_000f * gestureMemory.swipeSeekSensitivity).toLong()
                             val targetMs = (dragStartPosMs + deltaMs).coerceIn(0L, durationMs)
                             dragSeekTargetMs = targetMs
                             val sec = targetMs / 1000L
@@ -1266,7 +1292,7 @@ private fun NativeComposePlayerScreen(
                         },
                     )
                 }
-                .pointerInput(controlsLocked, inPipMode) {
+                .pointerInput(controlsLocked, inPipMode, gestureMemory) {
                     detectVerticalDragGestures(
                         onDragStart = { startOffset ->
                             if (controlsLocked || inPipMode || isHoldSpeeding || isDragSeeking) return@detectVerticalDragGestures
@@ -1283,9 +1309,9 @@ private fun NativeComposePlayerScreen(
                             change.consume()
                             verticalAccumPx -= dragAmount // upward swipe increases brightness/volume
                             val heightPx = (size.height.toFloat() * 0.7f).coerceAtLeast(120f)
-                            val delta = verticalAccumPx / heightPx
+                            val baseDelta = verticalAccumPx / heightPx
                             if (verticalAdjustMode == 1) {
-                                val nextLevel = (verticalStartLevel + delta).coerceIn(0.05f, 1.0f)
+                                val nextLevel = (verticalStartLevel + baseDelta * gestureMemory.brightnessStep).coerceIn(0.05f, 1.0f)
                                 onSetBrightnessLevel(nextLevel)
                                 val pct = (nextLevel * 100f).roundToInt()
                                 if (pct != lastVerticalPct) {
@@ -1293,7 +1319,7 @@ private fun NativeComposePlayerScreen(
                                     seekToast = "亮度 $pct%"
                                 }
                             } else {
-                                val nextLevel = (verticalStartLevel + delta).coerceIn(0f, 1f)
+                                val nextLevel = (verticalStartLevel + baseDelta * gestureMemory.volumeStep).coerceIn(0f, 1f)
                                 onSetVolumeLevel(nextLevel)
                                 val pct = (nextLevel * 100f).roundToInt()
                                 if (pct != lastVerticalPct) {
@@ -1790,6 +1816,27 @@ private fun NativeComposePlayerScreen(
                         }
                         OutlinedButton(
                             onClick = {
+                                showSubtitleHistorySheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text(
+                                text = if (subtitleHistory.isNotEmpty()) "字幕记录(${subtitleHistory.size})" else "字幕记录",
+                                color = if (subtitleHistory.isNotEmpty()) StreamForgeColors.ReadyGreen else Color.White,
+                            )
+                        }
+                        if (durationMs > 30_000L) {
+                            OutlinedButton(
+                                onClick = {
+                                    showVideoSlicesSheet = true
+                                    hudInteractionTick++
+                                },
+                            ) {
+                                Text("分片预览", color = Color.White)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
                                 showSleepSheet = true
                                 hudInteractionTick++
                             },
@@ -2044,6 +2091,239 @@ private fun NativeComposePlayerScreen(
                             modifier = Modifier.weight(0.75f),
                         ) {
                             Text("完成")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+        }
+
+        // 7B. Subtitle History Transcript & SRT Export ModalBottomSheet (Phase 32)
+        if (showSubtitleHistorySheet && !inPipMode) {
+            val histSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { showSubtitleHistorySheet = false },
+                sheetState = histSheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "实时字幕记录与 SRT 导出（${subtitleHistory.size} 条）",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (subtitleHistory.isNotEmpty()) {
+                            TextButton(onClick = { subtitleHistory = emptyList() }) {
+                                Text("清空")
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = subtitleHistory.isNotEmpty(),
+                            onClick = {
+                                val srt = buildSrtTranscript(subtitleHistory)
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("SRT字幕", srt))
+                                Toast.makeText(context, "已复制 ${subtitleHistory.size} 条 SRT 字幕", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制 SRT")
+                        }
+                        Button(
+                            enabled = subtitleHistory.isNotEmpty(),
+                            onClick = {
+                                try {
+                                    val srt = buildSrtTranscript(subtitleHistory)
+                                    val file = NativeStore.saveSrtTranscriptToFile(context, title, srt)
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, "$title.srt")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "导出并分享 SRT 字幕"))
+                                } catch (t: Throwable) {
+                                    Toast.makeText(context, "导出失败：${t.message ?: t.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("导出 .srt 文件")
+                        }
+                    }
+                    if (subtitleHistory.isEmpty()) {
+                        Text(
+                            text = "开启实时字幕并播放后，识别到的双语台词会自动记录在这里，支持点击时间点回跳与导出标准 SRT。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 12.dp),
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            itemsIndexed(subtitleHistory.asReversed()) { _, entry ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            player.seekTo(entry.startMs)
+                                            subtitleEngine.onSeek()
+                                            positionMs = entry.startMs
+                                            seekToast = "已跳转到 ${formatClockMs(entry.startMs)}"
+                                            showSubtitleHistorySheet = false
+                                        },
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Text(
+                                            text = "${formatClockMs(entry.startMs)} → ${formatClockMs(entry.endMs)}",
+                                            fontSize = 10.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                        if (entry.translated.isNotBlank()) {
+                                            Text(
+                                                text = entry.translated,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                        }
+                                        if (entry.original.isNotBlank()) {
+                                            Text(
+                                                text = entry.original,
+                                                fontSize = 11.5.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+            }
+        }
+
+        // 7C. Video Slices / Chapter Preview Reel ModalBottomSheet (Phase 32)
+        if (showVideoSlicesSheet && !inPipMode && durationMs > 30_000L) {
+            val sliceSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val sliceCount = 12
+            val sliceStepMs = (durationMs / sliceCount).coerceAtLeast(1000L)
+            val activeSliceIdx = ((positionMs / sliceStepMs).toInt()).coerceIn(0, sliceCount - 1)
+            val sliceRows = remember(durationMs) {
+                (0 until sliceCount).map { idx ->
+                    val ts = if (idx == 0) 0L else min(durationMs - 1000L, idx * sliceStepMs)
+                    val pct = ((ts.toDouble() / durationMs.toDouble()) * 100.0).roundToInt()
+                    Triple(idx, ts, pct)
+                }.chunked(3)
+            }
+            ModalBottomSheet(
+                onDismissRequest = { showVideoSlicesSheet = false },
+                sheetState = sliceSheetState,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "视频时间分片快览（12 段 · 总长 ${formatClockMs(durationMs)}）",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        TextButton(onClick = { showVideoSlicesSheet = false }) {
+                            Text("关闭")
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        sliceRows.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowItems.forEach { (idx, tsMs, pct) ->
+                                    val isCurrent = idx == activeSliceIdx
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (isCurrent) {
+                                            MaterialTheme.colorScheme.primaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                        },
+                                        border = BorderStroke(
+                                            width = if (isCurrent) 1.5.dp else 1.dp,
+                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable {
+                                                player.seekTo(tsMs)
+                                                subtitleEngine.onSeek()
+                                                positionMs = tsMs
+                                                seekToast = "已跳至分片 #${idx + 1} (${formatClockMs(tsMs)})"
+                                                showVideoSlicesSheet = false
+                                            },
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Text(
+                                                text = "分片 ${idx + 1}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                text = formatClockMs(tsMs),
+                                                fontSize = 13.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Text(
+                                                text = "$pct%",
+                                                fontSize = 10.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(10.dp))
@@ -3100,4 +3380,36 @@ private fun CinemaLoadingOverlay(
         }
     }
 }
+
+private data class NativeSubtitleHistoryEntry(
+    val startMs: Long,
+    val endMs: Long,
+    val original: String,
+    val translated: String,
+)
+
+private fun formatSrtTimestamp(rawMs: Long): String {
+    val ms = max(0L, rawMs)
+    val hours = ms / 3_600_000L
+    val mins = (ms % 3_600_000L) / 60_000L
+    val secs = (ms % 60_000L) / 1000L
+    val remMs = ms % 1000L
+    return String.format(java.util.Locale.US, "%02d:%02d:%02d,%03d", hours, mins, secs, remMs)
+}
+
+private fun buildSrtTranscript(entries: List<NativeSubtitleHistoryEntry>): String {
+    return buildString {
+        entries.forEachIndexed { idx, e ->
+            append(idx + 1).append('\n')
+            append(formatSrtTimestamp(e.startMs))
+            append(" --> ")
+            append(formatSrtTimestamp(max(e.endMs, e.startMs + 1000L)))
+            append('\n')
+            if (e.translated.isNotBlank()) append(e.translated).append('\n')
+            if (e.original.isNotBlank()) append(e.original).append('\n')
+            append('\n')
+        }
+    }.trimEnd()
+}
+
 

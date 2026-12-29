@@ -537,9 +537,13 @@ jobs:
               let fp = fs.readFileSync(filePathsPath, "utf8");
               if (!fp.includes("path=\"updates/\"")) {
                 fp = fp.replace("</paths>", "    <cache-path name=\"apk_updates\" path=\"updates/\" />\n</paths>");
-                fs.writeFileSync(filePathsPath, fp, "utf8");
                 console.log("Added apk_updates cache-path to file_paths.xml");
               }
+              if (!fp.includes("path=\"subtitle_exports/\"")) {
+                fp = fp.replace("</paths>", "    <cache-path name=\"subtitle_exports\" path=\"subtitle_exports/\" />\n</paths>");
+                console.log("Added subtitle_exports cache-path to file_paths.xml");
+              }
+              fs.writeFileSync(filePathsPath, fp, "utf8");
             }
             if (!xml.includes("<queries>")) {
               const queriesXml = [

@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 31）</span>
+              <span>纯原生无 WebView 界面（Phase 32 · 全功能迁移完成）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              新增影片完整详情页与单集流校验、并发真流播校验队列（HLS/分片/容器魔数/分辨率检测），以及非 CMS 站点 SSR 水合/HTML 规则搜片与加密播放地址自动解密。
+              已完整迁移全部核心与进阶功能：影片完整详情页、并发真播校验队列、SSR/HTML 搜片与自动解密、CloudStream 一键导入、启动自动更新、按模块备份恢复、记忆规则编辑、字幕 SRT 导出与分片快览、Keystore 生成器、手势记忆与智能引擎诊断。
             </p>
           </div>
           <button

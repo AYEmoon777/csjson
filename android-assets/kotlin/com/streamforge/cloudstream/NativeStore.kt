@@ -16,6 +16,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -379,6 +380,60 @@ data class NativeSiteVerifyQueueSummary(
     val snapshot: NativeAppSnapshot? = null,
 )
 
+data class NativeBackupModuleSelection(
+    val workspaces: Boolean = true,
+    val history: Boolean = true,
+    val favorites: Boolean = true,
+    val memory: Boolean = true,
+    val proxy: Boolean = true,
+    val playerPrefs: Boolean = true,
+)
+
+data class NativeKeystoreConfig(
+    val alias: String = "streamforge_release",
+    val storePassword: String = "",
+    val keyPassword: String = "",
+    val cn: String = "CloudStreamForge",
+    val ou: String = "Mobile",
+    val org: String = "StreamForge",
+    val city: String = "Shanghai",
+    val state: String = "Shanghai",
+    val country: String = "CN",
+    val validityDays: Int = 10000,
+)
+
+data class NativeGestureMemory(
+    val swipeSeekSensitivity: Float = 1.0f,
+    val volumeStep: Float = 1.0f,
+    val brightnessStep: Float = 1.0f,
+    val doubleTapSeekSec: Int = 10,
+    val longPressSpeed: Float = 2.0f,
+    val autoHideControlsSec: Int = 4,
+    val rememberPerSiteSpeed: Boolean = true,
+    val preferredSpeedByHost: Map<String, Float> = emptyMap(),
+)
+
+data class NativeSmartBrainRecommendation(
+    val id: String,
+    val title: String,
+    val detail: String,
+    val severity: String, // "good" | "warn" | "tip"
+)
+
+data class NativeSmartBrainReport(
+    val healthScore: Int,
+    val totalSites: Int,
+    val enabledSites: Int,
+    val verifiedPlayableSites: Int,
+    val cmsCachedSites: Int,
+    val memoryCount: Int,
+    val memoryVerifiedCount: Int,
+    val historyCount: Int,
+    val completedHistoryCount: Int,
+    val proxyEnabled: Boolean,
+    val recommendations: List<NativeSmartBrainRecommendation>,
+)
+
 data class NativeAggregateSearchResult(
     val ok: Boolean,
     val message: String,
@@ -428,6 +483,8 @@ object NativeStore {
     private const val KEY_PREFER_NATIVE_START = "prefer_native_start"
     private const val KEY_RECENT_SEARCHES = "recent_vod_searches"
     private const val KEY_PLAYER_SUBTITLE_PREFS = "native_player_subtitle_prefs_v1"
+    private const val KEY_DISMISSED_UPDATE_TAG = "dismissed_update_tag_v1"
+    private const val KEY_GESTURE_MEMORY = "native_gesture_memory_v1"
     private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
@@ -2319,7 +2376,7 @@ object NativeStore {
         if (keys.isEmpty()) return loadSnapshot(context)
         synchronized(ioLock) {
             val snap = loadSnapshot(context)
-            val nextHistory = snap.watchHistory.map { item ->
+            val nextHistory = snap.watchHistory.mapIndexed { idx, item ->
                 if (!keys.contains(item.key)) {
                     item
                 } else {
@@ -2328,7 +2385,7 @@ object NativeStore {
                     if (completed && item.durationSeconds > 0.0) {
                         copy.put("progressRatio", 1.0)
                     }
-                    parseSingleWatchHistoryItem(copy) ?: item
+                    parseSingleWatchHistoryItem(copy, idx) ?: item
                 }
             }
             persistHistoryFromSnapshot(context, nextHistory)
@@ -2348,7 +2405,7 @@ object NativeStore {
         if (keys.isEmpty() || cleanTag.isEmpty()) return loadSnapshot(context)
         synchronized(ioLock) {
             val snap = loadSnapshot(context)
-            val nextHistory = snap.watchHistory.map { item ->
+            val nextHistory = snap.watchHistory.mapIndexed { idx, item ->
                 if (!keys.contains(item.key)) {
                     item
                 } else {
@@ -2364,7 +2421,7 @@ object NativeStore {
                     val arr = JSONArray()
                     merged.take(12).forEach { arr.put(it) }
                     copy.put("tags", arr)
-                    parseSingleWatchHistoryItem(copy) ?: item
+                    parseSingleWatchHistoryItem(copy, idx) ?: item
                 }
             }
             persistHistoryFromSnapshot(context, nextHistory)
@@ -2395,7 +2452,7 @@ object NativeStore {
         val map = LinkedHashMap<String, NativeSavedPlaylist>()
         try {
             val raw = readText(File(dir(context), FILE_PLAYLISTS))
-            if (raw.isNotBlank()) {
+            if (!raw.isNullOrBlank()) {
                 val root = JSONObject(raw)
                 val keys = root.keys()
                 while (keys.hasNext()) {
@@ -3855,7 +3912,8 @@ class $className : MainAPI() {
 
                 // 2) Optionally save extracted sites into target workspace (host-deduped)
                 if (autoSaveToWorkspace && workspaceId.isNotBlank()) {
-                    val targetWs = snap.workspaces.firstOrNull { it.id == workspaceId }
+                    val targetWsIdx = snap.workspaces.indexOfFirst { it.id == workspaceId }
+                    val targetWs = if (targetWsIdx >= 0) snap.workspaces[targetWsIdx] else null
                     if (targetWs != null) {
                         val existingHosts = HashSet<String>(targetWs.sites.size)
                         targetWs.sites.forEach { s ->
@@ -3868,10 +3926,8 @@ class $className : MainAPI() {
                             val h = r.host.lowercase(Locale.US)
                             if (targetWs.sites.size + addedItems.size >= MAX_SITES_PER_WORKSPACE) break
                             if (h.isNotEmpty() && !existingHosts.add(h)) continue
-                            parseSingleSiteItem(sj)?.let {
-                                addedItems.add(it)
-                                addedCount++
-                            }
+                            addedItems.add(parseSingleSiteItem(sj, targetWsIdx, targetWs.sites.size + addedItems.size))
+                            addedCount++
                         }
                         if (addedItems.isNotEmpty()) {
                             val nextWorkspaces = snap.workspaces.map { ws ->
@@ -4730,7 +4786,7 @@ class $className : MainAPI() {
         synchronized(ioLock) {
             cachedFavorites?.let { return it }
             val raw = readText(File(dir(context), FILE_FAVORITES))
-            if (raw.isBlank()) {
+            if (raw.isNullOrBlank()) {
                 cachedFavorites = emptyList()
                 return emptyList()
             }
@@ -4860,38 +4916,6 @@ class $className : MainAPI() {
             appendLog("INFO", "FAV", "已清空全部收藏")
             return emptyList()
         }
-    }
-
-    /** Formats favorites into a clean shareable plain-text list. */
-    fun buildFavoritesShareText(favorites: List<NativeFavoriteItem>): String {
-        if (favorites.isEmpty()) return ""
-        return buildString {
-            append("【云流源工坊 · 我的收藏片单（共 ")
-            append(favorites.size)
-            append(" 部）】\n")
-            favorites.forEachIndexed { idx, fav ->
-                append(idx + 1)
-                append(". ")
-                append(fav.title)
-                val meta = listOfNotNull(
-                    fav.siteName.takeIf { it.isNotBlank() },
-                    fav.typeName.takeIf { it.isNotBlank() },
-                    fav.year.takeIf { it.isNotBlank() },
-                    if (fav.episodeCount > 1) "${fav.episodeCount}集" else null,
-                ).joinToString(" · ")
-                if (meta.isNotEmpty()) {
-                    append(" [")
-                    append(meta)
-                    append("]")
-                }
-                val link = fav.streamUrl.ifBlank { fav.baseUrl }
-                if (link.isNotBlank()) {
-                    append("\n   ")
-                    append(link)
-                }
-                append('\n')
-            }
-        }.trimEnd()
     }
 
     /** Formats favorites into a clean shareable plain-text list. */
@@ -6736,5 +6760,473 @@ class $className : MainAPI() {
             snapshot = updatedSnap,
         )
     }
+
+    // =========================================================================
+    // Phase 32: CloudStream One-Tap Repo Import, Startup Auto-Update Modal,
+    // Selective Backup/Restore, Memory Rule Editor, SRT Export,
+    // Keystore Generator, Gesture Memory & Smart Brain Diagnostics
+    // =========================================================================
+
+    fun resolveWorkspaceRepoJsonUrl(workspace: NativeWorkspaceItem): String {
+        val rawBase = workspace.config.optString(
+            "baseRawUrl",
+            "https://raw.githubusercontent.com/your-username/${workspace.githubRepoName}/builds",
+        ).trim().trimEnd('/')
+        return if (rawBase.endsWith("/repo.json", ignoreCase = true)) rawBase else "$rawBase/repo.json"
+    }
+
+    fun buildCloudStreamInstallUri(repoJsonUrl: String): String {
+        val clean = repoJsonUrl.trim()
+        val stripped = clean
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("cloudstreamrepo://")
+        return if (stripped.isBlank()) "" else "cloudstreamrepo://$stripped"
+    }
+
+    fun launchCloudStreamRepoInstall(context: Context, repoJsonUrl: String): Boolean {
+        val deepLink = buildCloudStreamInstallUri(repoJsonUrl)
+        if (deepLink.isBlank()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            appendLog("INFO", "CS_REPO", "已唤起 CloudStream 订阅导入：$deepLink")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun getDismissedUpdateTag(context: Context): String {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getString(KEY_DISMISSED_UPDATE_TAG, "") ?: ""
+    }
+
+    fun setDismissedUpdateTag(context: Context, tag: String) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DISMISSED_UPDATE_TAG, tag.trim())
+            .apply()
+    }
+
+    fun exportSelectiveBackupJson(context: Context, sel: NativeBackupModuleSelection): String {
+        val snap = loadSnapshot(context)
+        val root = JSONObject().apply {
+            put("schemaVersion", 2)
+            put("app", "CloudStreamForge")
+            put("format", "selective-backup")
+            put("exportedAt", formatIsoUtc(System.currentTimeMillis()))
+        }
+        if (sel.workspaces) {
+            val wsArr = JSONArray()
+            for (ws in snap.workspaces) {
+                val sitesArr = JSONArray()
+                for (s in ws.sites) sitesArr.put(s.rawJson)
+                wsArr.put(
+                    JSONObject().apply {
+                        put("id", ws.id)
+                        put("label", ws.label)
+                        put("category", ws.category)
+                        put("githubRepoName", ws.githubRepoName)
+                        put("config", ws.config)
+                        put("sites", sitesArr)
+                    }
+                )
+            }
+            root.put("workspaces", wsArr)
+        }
+        if (sel.history) {
+            val histArr = JSONArray()
+            for (h in snap.watchHistory) histArr.put(h.rawJson)
+            root.put("watchHistory", histArr)
+        }
+        if (sel.memory) {
+            val memArr = JSONArray()
+            for (m in snap.memoryRecords) memArr.put(m.rawJson)
+            root.put("memoryRecords", memArr)
+        }
+        if (sel.favorites) {
+            val favs = getFavorites(context)
+            val favArr = JSONArray()
+            for (f in favs) {
+                favArr.put(
+                    JSONObject().apply {
+                        put("key", f.key)
+                        put("title", f.title)
+                        put("posterUrl", f.posterUrl)
+                        put("siteName", f.siteName)
+                        put("baseUrl", f.baseUrl)
+                        put("vodId", f.vodId)
+                        put("remarks", f.remarks)
+                        put("typeName", f.typeName)
+                        put("year", f.year)
+                        put("streamUrl", f.streamUrl)
+                        put("episodeLabel", f.episodeLabel)
+                        put("isHls", f.isHls)
+                        put("useProxy", f.useProxy)
+                        put("playlistJson", f.playlistJson)
+                        put("episodeCount", f.episodeCount)
+                        put("addedAtMs", f.addedAtMs)
+                    }
+                )
+            }
+            root.put("nativeFavorites", favArr)
+        }
+        if (sel.proxy) {
+            val p = snap.proxyConfig
+            root.put(
+                "proxyConfig",
+                JSONObject().apply {
+                    put("enabled", p.enabled)
+                    put("host", p.host)
+                    put("port", p.port)
+                    put("username", p.username)
+                }
+            )
+        }
+        if (sel.playerPrefs) {
+            val pp = getPlayerPrefs(context)
+            root.put(
+                "nativePlayerPrefs",
+                JSONObject().apply {
+                    put("subtitleEnabled", pp.subtitleEnabled)
+                    put("subtitleMode", pp.subtitleMode)
+                    put("subtitleFontSize", pp.subtitleFontSize)
+                    put("karaokeEnabled", pp.karaokeEnabled)
+                    put("localModel", pp.localModel)
+                    put("asrLanguage", pp.asrLanguage)
+                    put("vadMode", pp.vadMode)
+                    put("syncOffsetMs", pp.syncOffsetMs)
+                    put("playbackSpeed", pp.playbackSpeed.toDouble())
+                    put("aspectMode", pp.aspectMode)
+                    put("introSkipSec", pp.introSkipSec)
+                }
+            )
+        }
+        return root.toString(2)
+    }
+
+    fun importSelectiveBackupJson(
+        context: Context,
+        rawText: String,
+        sel: NativeBackupModuleSelection,
+    ): Result<String> {
+        return try {
+            val src = JSONObject(rawText)
+            val filtered = JSONObject().apply {
+                put("schemaVersion", src.optInt("schemaVersion", 2))
+                put("app", src.optString("app", "CloudStreamForge"))
+                if (sel.workspaces && src.has("workspaces")) put("workspaces", src.opt("workspaces"))
+                if (sel.history) {
+                    if (src.has("watchHistory")) put("watchHistory", src.opt("watchHistory"))
+                    else if (src.has("items")) put("watchHistory", src.opt("items"))
+                }
+                if (sel.memory) {
+                    if (src.has("memoryRecords")) put("memoryRecords", src.opt("memoryRecords"))
+                    else if (src.has("records")) put("memoryRecords", src.opt("records"))
+                }
+                if (sel.favorites && src.has("nativeFavorites")) put("nativeFavorites", src.opt("nativeFavorites"))
+                if (sel.playerPrefs && src.has("nativePlayerPrefs")) put("nativePlayerPrefs", src.opt("nativePlayerPrefs"))
+            }
+            var proxyRestored = false
+            if (sel.proxy) {
+                val pObj = src.optJSONObject("proxyConfig")
+                if (pObj != null) {
+                    val cur = loadSnapshot(context).proxyConfig
+                    saveProxyConfig(
+                        context = context,
+                        config = NativeProxyConfig(
+                            enabled = pObj.optBoolean("enabled", cur.enabled),
+                            host = pObj.optString("host", cur.host),
+                            port = pObj.optInt("port", cur.port).coerceIn(1, 65535),
+                            username = pObj.optString("username", cur.username),
+                            password = cur.password,
+                        ),
+                    )
+                    proxyRestored = true
+                }
+            }
+            val baseRes = importBackupJson(context, filtered.toString())
+            if (baseRes.isSuccess) {
+                val msg = baseRes.getOrNull().orEmpty()
+                Result.success(if (proxyRestored) "$msg、代理配置" else msg)
+            } else if (proxyRestored) {
+                Result.success("已恢复代理配置")
+            } else {
+                baseRes
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    fun updateMemoryRecord(
+        context: Context,
+        host: String,
+        siteName: String,
+        category: String,
+        cmsApiUrl: String,
+        searchTemplate: String,
+        notes: String,
+        rulesJson: String,
+        useProxy: Boolean,
+        playableVerified: Boolean,
+        searchVerified: Boolean,
+    ): Result<NativeAppSnapshot> {
+        val cleanHost = host.trim().lowercase(Locale.US)
+        if (cleanHost.isEmpty()) return Result.failure(IllegalArgumentException("无效域名"))
+        val parsedRulesObj: Any? = if (rulesJson.isBlank()) {
+            null
+        } else {
+            val trimmed = rulesJson.trim()
+            try {
+                if (trimmed.startsWith("[")) JSONArray(trimmed)
+                else JSONObject(trimmed)
+            } catch (t: Throwable) {
+                return Result.failure(IllegalArgumentException("规则 JSON 语法有误：${t.message?.take(60) ?: "解析失败"}"))
+            }
+        }
+        return synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var found = false
+            val outArr = JSONArray()
+            for (rec in snap.memoryRecords) {
+                if (rec.host.equals(cleanHost, ignoreCase = true)) {
+                    found = true
+                    val copy = copyJsonObject(rec.rawJson)
+                    copy.put("siteName", siteName.trim().ifBlank { rec.siteName })
+                    copy.put("category", category.trim().ifBlank { rec.category })
+                    copy.put("useProxy", useProxy)
+                    copy.put("playableVerified", playableVerified)
+                    copy.put("searchVerified", searchVerified)
+                    copy.put("cmsApiUrl", cmsApiUrl.trim())
+                    copy.put("searchUrlTemplate", searchTemplate.trim())
+                    copy.put("notes", notes.trim())
+                    if (parsedRulesObj != null) {
+                        copy.put("rules", parsedRulesObj)
+                    } else if (rulesJson.isBlank()) {
+                        copy.remove("rules")
+                    }
+                    copy.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+                    outArr.put(copy)
+                } else {
+                    outArr.put(rec.rawJson)
+                }
+            }
+            if (!found) {
+                return@synchronized Result.failure(IllegalArgumentException("未找到该站点记忆记录"))
+            }
+            writeText(File(dir(context), FILE_MEMORY), outArr.toString())
+            cachedSnapshot = null
+            val updated = loadSnapshot(context, forceReload = true)
+            appendLog("INFO", "MEM", "已更新记忆规则：$cleanHost")
+            Result.success(updated)
+        }
+    }
+
+    fun generateSecurePassword(length: Int = 20): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%-_"
+        val rng = SecureRandom()
+        val sb = StringBuilder(length)
+        for (i in 0 until length.coerceIn(12, 48)) {
+            sb.append(alphabet[rng.nextInt(alphabet.length)])
+        }
+        return sb.toString()
+    }
+
+    fun buildKeystoreCommandsAndSecrets(cfg: NativeKeystoreConfig): Pair<String, String> {
+        val alias = cfg.alias.trim().ifBlank { "streamforge_release" }
+        val storePass = cfg.storePassword.trim().ifBlank { generateSecurePassword(20) }
+        val keyPass = cfg.keyPassword.trim().ifBlank { storePass }
+        val dname = "CN=${cfg.cn.ifBlank { "CloudStreamForge" }}, OU=${cfg.ou.ifBlank { "Mobile" }}, O=${cfg.org.ifBlank { "StreamForge" }}, L=${cfg.city.ifBlank { "Shanghai" }}, ST=${cfg.state.ifBlank { "Shanghai" }}, C=${cfg.country.ifBlank { "CN" }}"
+        val cmd = buildString {
+            append("# 1. 生成正式发布版 Android Keystore（有效期 ${cfg.validityDays} 天）\n")
+            append("keytool -genkeypair -v -keystore release.keystore \\\n")
+            append("  -storetype PKCS12 -keyalg RSA -keysize 2048 -validity ${cfg.validityDays} \\\n")
+            append("  -alias \"$alias\" \\\n")
+            append("  -storepass \"$storePass\" -keypass \"$keyPass\" \\\n")
+            append("  -dname \"$dname\"\n\n")
+            append("# 2. 导出单行 Base64（粘贴到 GitHub Secrets -> ANDROID_KEYSTORE_BASE64）\n")
+            append("base64 -w 0 release.keystore > release.keystore.b64\n")
+            append("# macOS 请使用：base64 -i release.keystore | tr -d '\\n' > release.keystore.b64")
+        }
+        val secrets = buildString {
+            append("GitHub Repository Secrets 配置清单：\n")
+            append("ANDROID_KEY_ALIAS = $alias\n")
+            append("ANDROID_KEYSTORE_PASSWORD = $storePass\n")
+            append("ANDROID_KEY_PASSWORD = $keyPass\n")
+            append("ANDROID_KEYSTORE_BASE64 = <粘贴 release.keystore.b64 全文>")
+        }
+        return cmd to secrets
+    }
+
+    fun getGestureMemory(context: Context): NativeGestureMemory {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getString(KEY_GESTURE_MEMORY, "") ?: ""
+        if (raw.isBlank()) return NativeGestureMemory()
+        return try {
+            val obj = JSONObject(raw)
+            val hostMap = LinkedHashMap<String, Float>()
+            val speedObj = obj.optJSONObject("preferredSpeedByHost")
+            if (speedObj != null) {
+                val keys = speedObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = speedObj.optDouble(k, 1.0).toFloat()
+                    if (v in 0.5f..3.0f) hostMap[k] = v
+                }
+            }
+            NativeGestureMemory(
+                swipeSeekSensitivity = obj.optDouble("swipeSeekSensitivity", 1.0).toFloat().coerceIn(0.5f, 2.0f),
+                volumeStep = obj.optDouble("volumeStep", 1.0).toFloat().coerceIn(0.5f, 2.0f),
+                brightnessStep = obj.optDouble("brightnessStep", 1.0).toFloat().coerceIn(0.5f, 2.0f),
+                doubleTapSeekSec = obj.optInt("doubleTapSeekSec", 10).coerceIn(5, 30),
+                longPressSpeed = obj.optDouble("longPressSpeed", 2.0).toFloat().coerceIn(1.5f, 3.0f),
+                autoHideControlsSec = obj.optInt("autoHideControlsSec", 4).coerceIn(2, 10),
+                rememberPerSiteSpeed = obj.optBoolean("rememberPerSiteSpeed", true),
+                preferredSpeedByHost = hostMap,
+            )
+        } catch (_: Throwable) {
+            NativeGestureMemory()
+        }
+    }
+
+    fun saveGestureMemory(context: Context, mem: NativeGestureMemory) {
+        val obj = JSONObject().apply {
+            put("swipeSeekSensitivity", mem.swipeSeekSensitivity.coerceIn(0.5f, 2.0f).toDouble())
+            put("volumeStep", mem.volumeStep.coerceIn(0.5f, 2.0f).toDouble())
+            put("brightnessStep", mem.brightnessStep.coerceIn(0.5f, 2.0f).toDouble())
+            put("doubleTapSeekSec", mem.doubleTapSeekSec.coerceIn(5, 30))
+            put("longPressSpeed", mem.longPressSpeed.coerceIn(1.5f, 3.0f).toDouble())
+            put("autoHideControlsSec", mem.autoHideControlsSec.coerceIn(2, 10))
+            put("rememberPerSiteSpeed", mem.rememberPerSiteSpeed)
+            val sm = JSONObject()
+            mem.preferredSpeedByHost.entries.take(40).forEach { (k, v) ->
+                sm.put(k, v.toDouble())
+            }
+            put("preferredSpeedByHost", sm)
+        }
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GESTURE_MEMORY, obj.toString())
+            .apply()
+    }
+
+    fun recordGestureHostSpeed(context: Context, host: String, speed: Float) {
+        val cleanHost = host.trim().lowercase(Locale.US)
+        if (cleanHost.isEmpty()) return
+        val cur = getGestureMemory(context)
+        if (!cur.rememberPerSiteSpeed) return
+        val nextMap = LinkedHashMap(cur.preferredSpeedByHost)
+        nextMap[cleanHost] = speed.coerceIn(0.5f, 2.5f)
+        saveGestureMemory(context, cur.copy(preferredSpeedByHost = nextMap))
+    }
+
+    fun saveSrtTranscriptToFile(context: Context, baseTitle: String, srtContent: String): File {
+        val exportDir = File(context.applicationContext.cacheDir, "subtitle_exports")
+        if (!exportDir.exists()) exportDir.mkdirs()
+        val safeName = baseTitle.replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]+"), "_").take(36).ifBlank { "subtitles" }
+        val out = File(exportDir, "${safeName}_${System.currentTimeMillis()}.srt")
+        out.writeText(srtContent, Charsets.UTF_8)
+        return out
+    }
+
+    fun analyzeSmartBrain(context: Context): NativeSmartBrainReport {
+        val snap = loadSnapshot(context)
+        val allSites = snap.workspaces.flatMap { it.sites }
+        val enabledSites = allSites.count { it.enabled }
+        val verifiedSites = allSites.count { it.playableVerified }
+        val cmsCached = allSites.count { it.cmsApiUrl.isNotBlank() }
+        val memVerified = snap.memoryRecords.count { it.playableVerified || it.searchVerified }
+        val completedHist = snap.watchHistory.count { it.completed }
+        val recs = ArrayList<NativeSmartBrainRecommendation>()
+
+        var score = 50
+        if (allSites.isEmpty()) {
+            recs.add(NativeSmartBrainRecommendation("no_sites", "尚未导入视频源站点", "可使用「自动提取」或「导入」快速批量入库，系统会自动探测 CMS/SSR/HTML 引擎。", "warn"))
+        } else {
+            val verifiedRatio = verifiedSites.toFloat() / allSites.size.toFloat()
+            val cmsRatio = cmsCached.toFloat() / allSites.size.toFloat()
+            score += (verifiedRatio * 30f).toInt() + (cmsRatio * 15f).toInt()
+            if (verifiedSites == 0) {
+                recs.add(NativeSmartBrainRecommendation("run_verify", "尚未运行真流播校验队列", "建议在提取工坊点击「真播验证」，自动实测 HLS 首分片与容器魔数并写回「实测可播」。", "warn"))
+            } else {
+                recs.add(NativeSmartBrainRecommendation("verified_ok", "已有 $verifiedSites/${allSites.size} 站实测可播", "CMS 缓存命中 $cmsCached 站，搜片可零探测毫秒级响应。", "good"))
+            }
+            val disabledCnt = allSites.size - enabledSites
+            if (disabledCnt >= 5) {
+                recs.add(NativeSmartBrainRecommendation("many_disabled", "发现 $disabledCnt 个已禁用站点", "可一键自动清理长期停用站点，减少聚合搜索和仓库构建耗时。", "tip"))
+            }
+        }
+        if (snap.memoryRecords.isNotEmpty()) {
+            score += 5
+            recs.add(NativeSmartBrainRecommendation("mem_ready", "记忆库已沉淀 ${snap.memoryRecords.size} 条站点指纹", "其中 $memVerified 条带可播/可搜验证标记，支持在记忆库内直接编辑自定义规则。", "good"))
+        }
+        if (!snap.proxyConfig.enabled) {
+            recs.add(NativeSmartBrainRecommendation("proxy_tip", "SOCKS5 全局代理当前关闭", "如需访问海外资源站或加速 GitHub Release 检查，可开启代理并按站单独勾选。", "tip"))
+        }
+        return NativeSmartBrainReport(
+            healthScore = score.coerceIn(0, 100),
+            totalSites = allSites.size,
+            enabledSites = enabledSites,
+            verifiedPlayableSites = verifiedSites,
+            cmsCachedSites = cmsCached,
+            memoryCount = snap.memoryRecords.size,
+            memoryVerifiedCount = memVerified,
+            historyCount = snap.watchHistory.size,
+            completedHistoryCount = completedHist,
+            proxyEnabled = snap.proxyConfig.enabled,
+            recommendations = recs,
+        )
+    }
+
+    fun applySmartBrainAutoOptimize(context: Context, workspaceId: String): Pair<String, NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val memByHost = HashMap<String, NativeMemoryItem>(snap.memoryRecords.size)
+            for (m in snap.memoryRecords) memByHost[m.host.lowercase(Locale.US)] = m
+            var enrichedCount = 0
+            var dedupedCount = 0
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (workspaceId.isNotBlank() && ws.id != workspaceId) return@mapIndexed ws
+                val seenHosts = HashSet<String>()
+                val kept = ArrayList<NativeSiteItem>(ws.sites.size)
+                for (site in ws.sites) {
+                    val h = site.host.lowercase(Locale.US)
+                    if (h.isNotEmpty() && !seenHosts.add(h)) {
+                        dedupedCount++
+                        continue
+                    }
+                    val mem = memByHost[h]
+                    if (mem != null && (!site.playableVerified && mem.playableVerified || site.cmsApiUrl.isBlank() && mem.rawJson.optString("cmsApiUrl", "").isNotBlank())) {
+                        val copy = copyJsonObject(site.rawJson)
+                        if (mem.playableVerified) copy.put("playableVerified", true)
+                        val memCms = mem.rawJson.optString("cmsApiUrl", "").trim()
+                        if (site.cmsApiUrl.isBlank() && memCms.isNotBlank()) copy.put("cmsApiUrl", memCms)
+                        enrichedCount++
+                        kept.add(parseSingleSiteItem(copy, wsIdx, kept.size))
+                    } else {
+                        kept.add(site)
+                    }
+                }
+                ws.copy(sites = kept)
+            }
+            if (enrichedCount > 0 || dedupedCount > 0) {
+                persistWorkspacesFromSnapshot(context, nextWorkspaces)
+                val updated = patchWorkspacesSnapshot(context, nextWorkspaces)
+                val msg = "智能优化完成：记忆补全 $enrichedCount 站，自动去重 $dedupedCount 站"
+                appendLog("INFO", "BRAIN", msg)
+                return msg to updated
+            }
+            return "当前源库已处于最优状态，无需调整" to snap
+        }
+    }
 }
+
 
