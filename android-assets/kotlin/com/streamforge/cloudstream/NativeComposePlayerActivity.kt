@@ -72,6 +72,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -88,6 +89,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -132,7 +134,10 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -489,6 +494,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     onCopyStreamUrl = { copyCurrentStreamUrl() },
                     onReloadStream = { reloadCurrentStream() },
                     streamUrl = currentStreamUrl,
+                    streamHeaders = buildMap {
+                        if (currentReferer.isNotBlank()) put("Referer", currentReferer)
+                        if (currentUserAgent.isNotBlank()) put("User-Agent", currentUserAgent)
+                        if (currentCookie.isNotBlank()) put("Cookie", currentCookie)
+                    },
                     isHlsStream = currentIsHls,
                     onOpenExternalPlayer = { openInExternalPlayer() },
                     onLaunchFloatingOverlay = { launchFloatingOverlayPip() },
@@ -555,6 +565,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
 
     private fun pushSubtitleConfigToEngine() {
         try {
+            NativeKeystoreAndBrainEngine.applySubtitleTranslationConfig(this)
             subtitleEngine?.setEngineConfig(
                 enginePref,
                 cloudProvider,
@@ -938,6 +949,7 @@ private fun NativeComposePlayerScreen(
     onCopyStreamUrl: () -> Boolean = { false },
     onReloadStream: () -> Unit = {},
     streamUrl: String = "",
+    streamHeaders: Map<String, String> = emptyMap(),
     isHlsStream: Boolean = false,
     onOpenExternalPlayer: () -> Boolean = { false },
     onLaunchFloatingOverlay: () -> Boolean = { false },
@@ -974,7 +986,15 @@ private fun NativeComposePlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubValueMs by remember { mutableLongStateOf(0L) }
     val context = LocalContext.current
+    val playerScope = rememberCoroutineScope()
     val gestureMemory = remember { NativeStore.getGestureMemory(context) }
+    var subtitleStyle by remember { mutableStateOf(NativeKeystoreAndBrainEngine.getSubtitleStylePrefs(context)) }
+    var videoSlices by remember(streamUrl) { mutableStateOf<List<NativeVideoMediaTools.NativeVideoSliceItem>>(emptyList()) }
+    var previewReel by remember(streamUrl) { mutableStateOf<NativeVideoMediaTools.NativeGeneratedPreviewReel?>(null) }
+    var reelPlaying by remember(streamUrl) { mutableStateOf(false) }
+    var reelMuted by remember { mutableStateOf(false) }
+    var reelSegmentIndex by remember(streamUrl) { mutableIntStateOf(0) }
+    var reelSavedVolume by remember { mutableFloatStateOf(1f) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showSubtitleHistorySheet by remember { mutableStateOf(false) }
     var showVideoSlicesSheet by remember { mutableStateOf(false) }
@@ -982,6 +1002,44 @@ private fun NativeComposePlayerScreen(
     var showSleepSheet by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
     var subtitleHistory by remember { mutableStateOf<List<NativeSubtitleHistoryEntry>>(emptyList()) }
+
+    LaunchedEffect(Unit) {
+        NativeKeystoreAndBrainEngine.applySubtitleTranslationConfig(context)
+    }
+
+    // Multi-segment audio-enabled Highlight Preview Reel loop
+    LaunchedEffect(reelPlaying, previewReel, reelSegmentIndex, reelMuted) {
+        val reel = previewReel
+        if (!reelPlaying || reel == null || reel.segments.isEmpty()) return@LaunchedEffect
+        val seg = reel.segments.getOrNull(reelSegmentIndex)
+        if (seg == null) {
+            reelPlaying = false
+            player.volume = reelSavedVolume
+            return@LaunchedEffect
+        }
+        player.volume = if (reelMuted) 0f else reelSavedVolume
+        val startMs = (seg.startSeconds * 1000.0).toLong().coerceAtLeast(0L)
+        val endMs = (seg.endSeconds * 1000.0).toLong().coerceAtLeast(startMs + 1500L)
+        if (player.currentPosition < startMs - 400L || player.currentPosition > endMs) {
+            player.seekTo(startMs)
+            subtitleEngine.onSeek()
+        }
+        if (!player.isPlaying) player.play()
+        while (reelPlaying) {
+            delay(180L)
+            val curPos = player.currentPosition
+            if (curPos >= endMs - 120L) {
+                if (reelSegmentIndex + 1 < reel.segments.size) {
+                    reelSegmentIndex += 1
+                } else {
+                    reelPlaying = false
+                    player.volume = reelSavedVolume
+                    seekToast = "精华预览连播完成"
+                }
+                break
+            }
+        }
+    }
     var sleepTimerActive by remember { mutableStateOf(false) }
     var sleepRemainingSec by remember { mutableIntStateOf(0) }
     var sleepAfterEpisode by remember { mutableStateOf(false) }
@@ -1487,12 +1545,62 @@ private fun NativeComposePlayerScreen(
             }
         }
 
+        // 3.5 Active Highlight Preview Reel Banner
+        if (reelPlaying && !inPipMode && previewReel != null) {
+            val segs = previewReel!!.segments
+            val activeSeg = segs.getOrNull(reelSegmentIndex)
+            if (activeSeg != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 56.dp, start = 14.dp, end = 14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "精华连播 ${activeSeg.index}/${segs.size} · ${activeSeg.tag} (${activeSeg.startLabel})",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = if (reelMuted) "静音" else "有声",
+                            color = Color(0xFF93C5FD),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                reelMuted = !reelMuted
+                                player.volume = if (reelMuted) 0f else reelSavedVolume
+                            },
+                        )
+                        Text(
+                            text = "退出",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable {
+                                reelPlaying = false
+                                player.volume = reelSavedVolume
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
         // 4. 60fps Native Jetpack Compose KTV Bilingual Subtitle Overlay
         val sub = activeSubtitle
         val targetBottomOffset = when {
             inPipMode -> 8.dp
-            controlsVisible && !controlsLocked -> 122.dp
-            else -> 24.dp
+            controlsVisible && !controlsLocked -> (subtitleStyle.bottomMarginDp + 96).coerceAtMost(210).dp
+            else -> subtitleStyle.bottomMarginDp.dp
         }
         val bottomOffset by animateDpAsState(targetValue = targetBottomOffset, label = "subBottomOffset")
         if (subtitleEnabled && sub != null && sub.hasCue && (sub.ja.isNotBlank() || sub.zh.isNotBlank())) {
@@ -1500,6 +1608,8 @@ private fun NativeComposePlayerScreen(
                 frame = sub,
                 mode = subtitleMode,
                 fontSize = subtitleFontSize,
+                customFontSizeSp = subtitleStyle.fontSizeSp,
+                bgOpacity = subtitleStyle.bgOpacity,
                 karaokeEnabled = karaokeEnabled,
                 compact = inPipMode,
                 modifier = Modifier
@@ -1969,11 +2079,16 @@ private fun NativeComposePlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        listOf("sm" to "小字", "md" to "中字", "lg" to "大字").forEach { (id, label) ->
+                        listOf("sm" to ("小字" to 13.5f), "md" to ("中字" to 16f), "lg" to ("大字" to 20f)).forEach { (id, pair) ->
                             FilterChip(
                                 selected = subtitleFontSize == id,
-                                onClick = { onSubtitleFontSizeChange(id) },
-                                label = { Text(label, maxLines = 1) },
+                                onClick = {
+                                    onSubtitleFontSizeChange(id)
+                                    val nextStyle = subtitleStyle.copy(fontSizeSp = pair.second)
+                                    subtitleStyle = nextStyle
+                                    NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                                },
+                                label = { Text(pair.first, maxLines = 1) },
                                 modifier = Modifier.weight(1f),
                             )
                         }
@@ -1983,6 +2098,59 @@ private fun NativeComposePlayerScreen(
                             label = { Text("KTV", maxLines = 1) },
                         )
                     }
+
+                    // Advanced Subtitle Style Controls (Item 11: Font Size, Vertical Margin, Bg Opacity)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("字号大小", style = MaterialTheme.typography.bodySmall)
+                        Text("${subtitleStyle.fontSizeSp.roundToInt()} sp", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                    }
+                    Slider(
+                        value = subtitleStyle.fontSizeSp,
+                        onValueChange = { v ->
+                            val nextStyle = subtitleStyle.copy(fontSizeSp = v.coerceIn(12f, 28f))
+                            subtitleStyle = nextStyle
+                            NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                        },
+                        valueRange = 12f..28f,
+                        steps = 15,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("字幕垂直位置（距底部）", style = MaterialTheme.typography.bodySmall)
+                        Text("${subtitleStyle.bottomMarginDp} dp", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                    }
+                    Slider(
+                        value = subtitleStyle.bottomMarginDp.toFloat(),
+                        onValueChange = { v ->
+                            val nextStyle = subtitleStyle.copy(bottomMarginDp = v.roundToInt().coerceIn(4, 140))
+                            subtitleStyle = nextStyle
+                            NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                        },
+                        valueRange = 4f..140f,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("字幕背景不透明度", style = MaterialTheme.typography.bodySmall)
+                        Text("${(subtitleStyle.bgOpacity * 100f).roundToInt()}%", style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace)
+                    }
+                    Slider(
+                        value = subtitleStyle.bgOpacity,
+                        onValueChange = { v ->
+                            val nextStyle = subtitleStyle.copy(bgOpacity = v.coerceIn(0f, 0.95f))
+                            subtitleStyle = nextStyle
+                            NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                        },
+                        valueRange = 0f..0.95f,
+                    )
 
                     Row(
                         modifier = Modifier
@@ -2048,13 +2216,14 @@ private fun NativeComposePlayerScreen(
                         }
                     }
 
+                    // Lip-Sync Time Offset (-3.0s .. +3.0s) + Quick Fine-Tuning
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "唇音同步偏移",
+                            text = "唇音同步偏移 (-3.0s ～ +3.0s)",
                             style = MaterialTheme.typography.bodySmall,
                         )
                         Text(
@@ -2067,11 +2236,110 @@ private fun NativeComposePlayerScreen(
                     Slider(
                         value = syncOffsetMs.toFloat(),
                         onValueChange = { raw ->
-                            onSyncOffsetChange(((raw / 100f).roundToInt() * 100).coerceIn(-2000, 2000))
+                            onSyncOffsetChange(((raw / 100f).roundToInt() * 100).coerceIn(-3000, 3000))
                         },
-                        valueRange = -2000f..2000f,
-                        steps = 39,
+                        valueRange = -3000f..3000f,
+                        steps = 59,
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSyncOffsetChange((syncOffsetMs - 500).coerceIn(-3000, 3000)) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("-0.5s", fontSize = 11.5.sp) }
+                        OutlinedButton(
+                            onClick = { onSyncOffsetChange(0) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("归零 0.0s", fontSize = 11.5.sp) }
+                        OutlinedButton(
+                            onClick = { onSyncOffsetChange((syncOffsetMs + 500).coerceIn(-3000, 3000)) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("+0.5s", fontSize = 11.5.sp) }
+                    }
+
+                    // Cloud Translation Fallback Configuration (Item 11)
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = "云端翻译回退通道（识别日文后自动转中文）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            LiveSubtitleEngine.TRANSLATE_MODE_AUTO to "双通道免费",
+                            LiveSubtitleEngine.TRANSLATE_MODE_MYMEMORY to "MyMemory",
+                            LiveSubtitleEngine.TRANSLATE_MODE_CUSTOM to "自定义接口",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = subtitleStyle.translateProviderMode == id,
+                                onClick = {
+                                    val nextStyle = subtitleStyle.copy(translateProviderMode = id)
+                                    subtitleStyle = nextStyle
+                                    NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                                },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    if (subtitleStyle.translateProviderMode == LiveSubtitleEngine.TRANSLATE_MODE_CUSTOM) {
+                        OutlinedTextField(
+                            value = subtitleStyle.customTranslateEndpoint,
+                            onValueChange = { v ->
+                                val nextStyle = subtitleStyle.copy(customTranslateEndpoint = v)
+                                subtitleStyle = nextStyle
+                                NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                            },
+                            label = { Text("自定义翻译 API 地址（LibreTranslate 等）", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = subtitleStyle.customTranslateApiKey,
+                            onValueChange = { v ->
+                                val nextStyle = subtitleStyle.copy(customTranslateApiKey = v)
+                                subtitleStyle = nextStyle
+                                NativeKeystoreAndBrainEngine.saveSubtitleStylePrefs(context, nextStyle)
+                            },
+                            label = { Text("可选 API Key（Bearer / api_key）", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    var translateTestStatus by remember { mutableStateOf("") }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                translateTestStatus = "测译中..."
+                                playerScope.launch {
+                                    val out = withContext(Dispatchers.IO) {
+                                        LiveSubtitleEngine.testCloudTranslation("おはようございます")
+                                    }
+                                    translateTestStatus = if (out.isNotBlank()) "✓ 测译成功：$out" else "× 翻译失败，请检查代理或接口"
+                                }
+                            },
+                        ) {
+                            Text("在线测译", fontSize = 11.5.sp)
+                        }
+                        if (translateTestStatus.isNotBlank()) {
+                            Text(
+                                text = translateTestStatus,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 2,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2230,105 +2498,55 @@ private fun NativeComposePlayerScreen(
             }
         }
 
-        // 7C. Video Slices / Chapter Preview Reel ModalBottomSheet (Phase 32)
-        if (showVideoSlicesSheet && !inPipMode && durationMs > 30_000L) {
-            val sliceSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            val sliceCount = 12
-            val sliceStepMs = (durationMs / sliceCount).coerceAtLeast(1000L)
-            val activeSliceIdx = ((positionMs / sliceStepMs).toInt()).coerceIn(0, sliceCount - 1)
-            val sliceRows = remember(durationMs) {
-                (0 until sliceCount).map { idx ->
-                    val ts = if (idx == 0) 0L else min(durationMs - 1000L, idx * sliceStepMs)
-                    val pct = ((ts.toDouble() / durationMs.toDouble()) * 100.0).roundToInt()
-                    Triple(idx, ts, pct)
-                }.chunked(3)
-            }
-            ModalBottomSheet(
-                onDismissRequest = { showVideoSlicesSheet = false },
-                sheetState = sliceSheetState,
-                containerColor = MaterialTheme.colorScheme.surface,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "视频时间分片快览（12 段 · 总长 ${formatClockMs(durationMs)}）",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        TextButton(onClick = { showVideoSlicesSheet = false }) {
-                            Text("关闭")
-                        }
+        // 7C. Full-Parity Video Frame Slices + Original Lightbox + Smart Highlight Preview Reel (Item 6)
+        if (showVideoSlicesSheet && !inPipMode && durationMs > 4_000L) {
+            NativeVideoSlicesAndReelSheet(
+                videoTitle = title,
+                streamUrl = streamUrl,
+                requestHeaders = streamHeaders,
+                durationMs = durationMs,
+                positionMs = positionMs,
+                slices = videoSlices,
+                onAppendSlice = { item -> videoSlices = videoSlices + item },
+                onClearSlices = { videoSlices = emptyList() },
+                previewReel = previewReel,
+                onPreviewReelChange = { previewReel = it },
+                reelPlaying = reelPlaying,
+                reelMuted = reelMuted,
+                reelSegmentIndex = reelSegmentIndex,
+                onStartReelPlayback = { startIdx ->
+                    if (!reelPlaying) {
+                        reelSavedVolume = player.volume.takeIf { it > 0.05f } ?: 1f
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        sliceRows.forEach { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                rowItems.forEach { (idx, tsMs, pct) ->
-                                    val isCurrent = idx == activeSliceIdx
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (isCurrent) {
-                                            MaterialTheme.colorScheme.primaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                                        },
-                                        border = BorderStroke(
-                                            width = if (isCurrent) 1.5.dp else 1.dp,
-                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                        ),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clickable {
-                                                player.seekTo(tsMs)
-                                                subtitleEngine.onSeek()
-                                                positionMs = tsMs
-                                                seekToast = "已跳至分片 #${idx + 1} (${formatClockMs(tsMs)})"
-                                                showVideoSlicesSheet = false
-                                            },
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                                        ) {
-                                            Text(
-                                                text = "分片 ${idx + 1}",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (isCurrent) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                            )
-                                            Text(
-                                                text = formatClockMs(tsMs),
-                                                fontSize = 13.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                            )
-                                            Text(
-                                                text = "$pct%",
-                                                fontSize = 10.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    reelSegmentIndex = startIdx
+                    reelPlaying = true
+                },
+                onToggleReelPause = {
+                    reelPlaying = !reelPlaying
+                    if (!reelPlaying) {
+                        player.pause()
+                        player.volume = reelSavedVolume
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-            }
+                },
+                onToggleReelMute = {
+                    reelMuted = !reelMuted
+                    if (reelPlaying) {
+                        player.volume = if (reelMuted) 0f else reelSavedVolume
+                    }
+                },
+                onStopReel = {
+                    reelPlaying = false
+                    player.volume = reelSavedVolume
+                },
+                onSeekToMs = { tsMs, toastMsg ->
+                    player.seekTo(tsMs)
+                    subtitleEngine.onSeek()
+                    positionMs = tsMs
+                    seekToast = toastMsg
+                },
+                onToggleOrientation = onToggleOrientation,
+                onDismiss = { showVideoSlicesSheet = false },
+            )
         }
 
         // 8. In-Player Material 3 ModalBottomSheet for Instant Episode Switching (Zero Relaunch)
@@ -2968,18 +3186,22 @@ private fun NativeKtvSubtitleOverlay(
     frame: LiveSubtitleEngine.ActiveSubtitleFrame,
     mode: String,
     fontSize: String,
+    customFontSizeSp: Float = 0f,
+    bgOpacity: Float = 0.72f,
     karaokeEnabled: Boolean,
     compact: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val primarySp = when {
         compact -> 11.5.sp
+        customFontSizeSp >= 12f -> customFontSizeSp.coerceIn(12f, 28f).sp
         fontSize == "sm" -> 13.5.sp
         fontSize == "lg" -> 18.sp
         else -> 15.5.sp
     }
     val secondarySp = when {
         compact -> 10.sp
+        customFontSizeSp >= 12f -> (customFontSizeSp * 0.82f).coerceIn(10.5f, 22f).sp
         fontSize == "sm" -> 11.5.sp
         fontSize == "lg" -> 14.5.sp
         else -> 13.sp
@@ -2988,7 +3210,7 @@ private fun NativeKtvSubtitleOverlay(
     val zhText = frame.zh.orEmpty()
 
     Surface(
-        color = StreamForgeColors.SubtitleScrim,
+        color = Color.Black.copy(alpha = bgOpacity.coerceIn(0f, 0.95f)),
         shape = RoundedCornerShape(10.dp),
         modifier = modifier,
     ) {

@@ -543,6 +543,14 @@ jobs:
                 fp = fp.replace("</paths>", "    <cache-path name=\"subtitle_exports\" path=\"subtitle_exports/\" />\n</paths>");
                 console.log("Added subtitle_exports cache-path to file_paths.xml");
               }
+              if (!fp.includes("path=\"video_slices/\"")) {
+                fp = fp.replace("</paths>", "    <cache-path name=\"video_slices\" path=\"video_slices/\" />\n</paths>");
+                console.log("Added video_slices cache-path to file_paths.xml");
+              }
+              if (!fp.includes("path=\"keystore_exports/\"")) {
+                fp = fp.replace("</paths>", "    <cache-path name=\"keystore_exports\" path=\"keystore_exports/\" />\n</paths>");
+                console.log("Added keystore_exports cache-path to file_paths.xml");
+              }
               fs.writeFileSync(filePathsPath, fp, "utf8");
             }
             if (!xml.includes("<queries>")) {

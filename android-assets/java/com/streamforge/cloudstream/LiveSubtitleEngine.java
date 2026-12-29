@@ -619,7 +619,7 @@ public class LiveSubtitleEngine {
     }
 
     public static int clampSyncOffsetMs(int raw) {
-        return Math.max(-2000, Math.min(2000, raw));
+        return Math.max(-3000, Math.min(3000, raw));
     }
 
     public static int clampStreamingChunkMs(int raw) {
@@ -3310,14 +3310,110 @@ public class LiveSubtitleEngine {
         }
     }
 
+    public static final String TRANSLATE_MODE_AUTO = "auto";
+    public static final String TRANSLATE_MODE_MYMEMORY = "mymemory";
+    public static final String TRANSLATE_MODE_CUSTOM = "custom";
+
+    private static volatile String translateProviderMode = TRANSLATE_MODE_AUTO;
+    private static volatile String customTranslateEndpoint = "";
+    private static volatile String customTranslateApiKey = "";
+
+    public static void setTranslationConfig(String mode, String customEndpoint, String apiKey) {
+        if (TRANSLATE_MODE_MYMEMORY.equalsIgnoreCase(mode)) {
+            translateProviderMode = TRANSLATE_MODE_MYMEMORY;
+        } else if (TRANSLATE_MODE_CUSTOM.equalsIgnoreCase(mode)) {
+            translateProviderMode = TRANSLATE_MODE_CUSTOM;
+        } else {
+            translateProviderMode = TRANSLATE_MODE_AUTO;
+        }
+        customTranslateEndpoint = customEndpoint != null ? customEndpoint.trim() : "";
+        customTranslateApiKey = apiKey != null ? apiKey.trim() : "";
+    }
+
+    public static String getTranslationProviderMode() {
+        return translateProviderMode;
+    }
+
+    public static String testCloudTranslation(String sampleJa) {
+        if (sampleJa == null || sampleJa.trim().isEmpty()) return "";
+        return translateJaToZh(sampleJa.trim());
+    }
+
     private static String translateJaToZh(String jaText) {
         if (jaText == null || jaText.trim().isEmpty()) return "";
+        String mode = translateProviderMode;
+        if (TRANSLATE_MODE_CUSTOM.equals(mode) && !customTranslateEndpoint.isEmpty()) {
+            String customRes = translateViaCustomApi(jaText, customTranslateEndpoint, customTranslateApiKey);
+            if (customRes != null && !customRes.isEmpty()) {
+                return SherpaLocalRecognizer.stripSubtitlePunctuation(customRes);
+            }
+        }
+        if (TRANSLATE_MODE_MYMEMORY.equals(mode)) {
+            String mm = translateViaMyMemory(jaText);
+            if (mm != null && !mm.isEmpty()) {
+                return SherpaLocalRecognizer.stripSubtitlePunctuation(mm);
+            }
+            String gtxFallback = translateViaGoogleGtx(jaText);
+            return gtxFallback != null ? SherpaLocalRecognizer.stripSubtitlePunctuation(gtxFallback) : "";
+        }
         String gtx = translateViaGoogleGtx(jaText);
         if (gtx != null && !gtx.isEmpty()) {
             return SherpaLocalRecognizer.stripSubtitlePunctuation(gtx);
         }
         String mm = translateViaMyMemory(jaText);
         return mm != null ? SherpaLocalRecognizer.stripSubtitlePunctuation(mm) : "";
+    }
+
+    private static String translateViaCustomApi(String jaText, String endpoint, String apiKey) {
+        HttpURLConnection conn = null;
+        try {
+            if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) return null;
+            URL url = new URL(endpoint);
+            conn = ProxyRouter.openConnection(url, true);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(6000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            conn.setRequestProperty("Accept", "application/json");
+            if (apiKey != null && !apiKey.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + apiKey);
+            }
+            JSONObject payload = new JSONObject();
+            payload.put("q", jaText);
+            payload.put("text", jaText);
+            payload.put("source", "ja");
+            payload.put("target", "zh");
+            payload.put("format", "text");
+            if (apiKey != null && !apiKey.isEmpty()) {
+                payload.put("api_key", apiKey);
+            }
+            byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            java.io.OutputStream os = conn.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            String body = readStreamUtf8(conn.getInputStream(), 65536);
+            JSONObject obj = new JSONObject(body);
+            String res = obj.optString("translatedText", "");
+            if (res.isEmpty()) res = obj.optString("translation", "");
+            if (res.isEmpty()) res = obj.optString("result", "");
+            if (res.isEmpty()) res = obj.optString("text", "");
+            if (res.isEmpty()) {
+                JSONArray arr = obj.optJSONArray("translations");
+                if (arr != null && arr.length() > 0) {
+                    JSONObject first = arr.optJSONObject(0);
+                    if (first != null) res = first.optString("text", "");
+                }
+            }
+            return res.trim().isEmpty() ? null : res.trim();
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     private static String translateViaGoogleGtx(String jaText) {

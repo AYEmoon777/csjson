@@ -244,6 +244,7 @@ private fun NativeMainShell(
     var showKeystoreDialog by remember { mutableStateOf(false) }
     var showGestureMemoryDialog by remember { mutableStateOf(false) }
     var showSmartBrainDialog by remember { mutableStateOf(false) }
+    var deepDebugPair by remember { mutableStateOf<Pair<String, NativeSiteItem>?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
@@ -1212,6 +1213,15 @@ private fun NativeMainShell(
                     onOpenKeystoreGenerator = { showKeystoreDialog = true },
                     onOpenGestureMemory = { showGestureMemoryDialog = true },
                     onOpenSmartBrain = { showSmartBrainDialog = true },
+                    onOpenDeepWorkbench = {
+                        val activeWs = snapshot.activeWorkspace ?: snapshot.workspaces.firstOrNull { it.sites.isNotEmpty() }
+                        val firstSite = activeWs?.sites?.firstOrNull()
+                        if (activeWs != null && firstSite != null) {
+                            deepDebugPair = activeWs.id to firstSite
+                        } else {
+                            Toast.makeText(context, "当前仓库暂无站点，请先在「提取」页添加站点", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onRefreshSnapshot = {
                         scope.launch {
                             NativePosterLoader.clearFailedCache()
@@ -1415,6 +1425,10 @@ private fun NativeMainShell(
             onSearchVod = {
                 editingSitePair = null
                 vodSearchSite = site
+            },
+            onOpenDeepDebug = {
+                editingSitePair = null
+                deepDebugPair = wsId to site
             },
             onSaveDetails = { newName, newUrl ->
                 scope.launch {
@@ -2152,22 +2166,24 @@ private fun NativeMainShell(
     }
 
     if (showKeystoreDialog) {
-        NativeKeystoreGeneratorDialog(
+        NativeFullKeystoreGeneratorDialog(
             onDismiss = { showKeystoreDialog = false },
         )
     }
 
     if (showGestureMemoryDialog) {
-        NativeGestureMemoryDialog(
+        NativeFullGestureMemoryDialog(
+            snapshot = snapshot,
             onDismiss = { showGestureMemoryDialog = false },
         )
     }
 
     if (showSmartBrainDialog) {
-        NativeSmartBrainDialog(
+        NativeFullSmartBrainDialog(
+            snapshot = snapshot,
             activeWorkspaceId = snapshot.activeWorkspaceId,
             onDismiss = { showSmartBrainDialog = false },
-            onOptimized = { msg, updated ->
+            onOptimized = { updated, msg ->
                 snapshot = updated
                 statusBanner = msg
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -2176,6 +2192,42 @@ private fun NativeMainShell(
                 showSmartBrainDialog = false
                 showVerifyQueueDialog = true
             },
+        )
+    }
+
+    val activeDeepPair = deepDebugPair
+    if (activeDeepPair != null) {
+        val (debugWsId, debugSite) = activeDeepPair
+        val wsSites = snapshot.workspaces.firstOrNull { it.id == debugWsId }?.sites ?: listOf(debugSite)
+        NativeDeepExtractorWorkbenchDialog(
+            workspaceId = debugWsId,
+            initialSite = debugSite,
+            allSitesInWorkspace = wsSites,
+            onSiteUpdated = { updated, msg ->
+                snapshot = updated
+                statusBanner = msg
+                val refreshedSite = updated.workspaces
+                    .firstOrNull { it.id == debugWsId }
+                    ?.sites
+                    ?.firstOrNull { it.id == debugSite.id }
+                if (refreshedSite != null) {
+                    deepDebugPair = debugWsId to refreshedSite
+                }
+            },
+            onPlayDirectStream = { streamUrl, title, referer, useProxy ->
+                deepDebugPair = null
+                launchPlayerWithHistory(
+                    title.ifBlank { debugSite.name },
+                    debugSite.name,
+                    referer.ifBlank { debugSite.baseUrl },
+                    streamUrl,
+                    "",
+                    "",
+                    NativeStore.isHlsStreamUrl(streamUrl),
+                    useProxy,
+                )
+            },
+            onDismiss = { deepDebugPair = null },
         )
     }
 
@@ -4922,6 +4974,7 @@ private fun NativeGitHubAndSystemScreen(
     onOpenKeystoreGenerator: () -> Unit = {},
     onOpenGestureMemory: () -> Unit = {},
     onOpenSmartBrain: () -> Unit = {},
+    onOpenDeepWorkbench: () -> Unit = {},
     onRefreshSnapshot: () -> Unit,
     onCheckRelease: (String, String) -> Unit,
     onSaveCloudConfig: (token: String, repoSlug: String, branch: String) -> Unit,
@@ -5000,13 +5053,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 32 · 全功能迁移完成）",
+                    text = "纯原生无 WebView 架构（Phase 33 · 全功能深度对齐）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "已完整迁移全栈功能：CloudStream 一键订阅导入、启动自动更新弹窗、按模块备份/恢复、记忆库规则可视化编辑、播放器实时字幕 SRT 导出与分片快览、Keystore 签名生成器、手势行为记忆与智能引擎诊断。",
+                    text = "与 Web 端全功能完整对齐：真实原画无损抽帧/灯箱/视觉高光精华连播、网页点击手势记忆、PKCS#12 真证书签发导出、SmartBrain DNA 迁移学习与传输策略、工坊深度调试台（请求头/规则测试/7 阶段解密）、实时字幕精细样式与多通道云翻译回退。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -5230,8 +5283,25 @@ private fun NativeGitHubAndSystemScreen(
                         shape = RoundedCornerShape(8.dp),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     ) {
-                        Text("Keystore 签名生成", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
+                        Text("Keystore 真证书签发", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
                     }
+                }
+                OutlinedButton(
+                    onClick = onOpenDeepWorkbench,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = "工坊深度调试台（请求头 / 规则测试 / 7 阶段直链解密）",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StreamForgeLightColors.Blue700,
+                        maxLines = 1,
+                    )
                 }
             }
         }
@@ -5504,6 +5574,7 @@ private fun NativeSiteManageDialog(
     onDismiss: () -> Unit,
     onOpenBrowser: () -> Unit,
     onSearchVod: () -> Unit,
+    onOpenDeepDebug: () -> Unit = {},
     onSaveDetails: (name: String, baseUrl: String) -> Unit,
     onToggleEnabled: () -> Unit,
     onToggleProxy: () -> Unit,
@@ -5595,6 +5666,21 @@ private fun NativeSiteManageDialog(
                     )
                     Spacer(Modifier.width(5.dp))
                     Text("原生片库（免 WebView 直连 CMS 接口）", fontSize = 12.sp, color = StreamForgeLightColors.Blue700)
+                }
+                OutlinedButton(
+                    onClick = onOpenDeepDebug,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Violet300),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(
+                        imageVector = StreamForgeIcons.Wrench,
+                        contentDescription = null,
+                        tint = StreamForgeLightColors.Violet700,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text("工坊深度调试（请求头 / 规则测试 / 7 阶段解密）", fontSize = 11.5.sp, color = StreamForgeLightColors.Violet700)
                 }
                 if (otherWorkspaces.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -9715,439 +9801,3 @@ private fun NativeMemoryRuleEditorDialog(
         },
     )
 }
-
-@Composable
-private fun NativeKeystoreGeneratorDialog(
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    var alias by remember { mutableStateOf("streamforge_release") }
-    var storePass by remember { mutableStateOf(NativeStore.generateSecurePassword(20)) }
-    var keyPass by remember { mutableStateOf("") }
-    var cn by remember { mutableStateOf("CloudStreamForge") }
-    var org by remember { mutableStateOf("StreamForge") }
-    val (cmdText, secretsText) = remember(alias, storePass, keyPass, cn, org) {
-        NativeStore.buildKeystoreCommandsAndSecrets(
-            NativeKeystoreConfig(
-                alias = alias,
-                storePassword = storePass,
-                keyPassword = keyPass.ifBlank { storePass },
-                cn = cn,
-                org = org,
-            )
-        )
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("Android Keystore 签名配置生成器", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate900)
-                Text("生成 keytool 命令与 GitHub Actions Secrets 清单（纯本地离线生成）", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate500)
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = alias,
-                    onValueChange = { alias = it },
-                    label = { Text("Key Alias", fontSize = 11.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(8.dp),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        value = storePass,
-                        onValueChange = { storePass = it },
-                        label = { Text("Store Password", fontSize = 11.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(8.dp),
-                    )
-                    OutlinedButton(
-                        onClick = { storePass = NativeStore.generateSecurePassword(20) },
-                        modifier = Modifier.height(40.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        shape = RoundedCornerShape(8.dp),
-                    ) {
-                        Text("随机", fontSize = 11.sp)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    OutlinedTextField(
-                        value = cn,
-                        onValueChange = { cn = it },
-                        label = { Text("CN 名称", fontSize = 11.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(8.dp),
-                    )
-                    OutlinedTextField(
-                        value = org,
-                        onValueChange = { org = it },
-                        label = { Text("组织 O", fontSize = 11.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(8.dp),
-                    )
-                }
-                Surface(
-                    color = StreamForgeLightColors.Slate50,
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = cmdText,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = StreamForgeLightColors.Slate800,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-                Surface(
-                    color = StreamForgeLightColors.Blue50,
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        text = secretsText,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = StreamForgeLightColors.Blue700,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    onClick = { copyPlainText(context, "GitHub Secrets 清单", secretsText) },
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(34.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                ) {
-                    Text("复制 Secrets", fontSize = 11.sp)
-                }
-                Button(
-                    onClick = { copyPlainText(context, "Keystore 生成命令", cmdText) },
-                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(34.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                ) {
-                    Text("复制命令", fontSize = 11.sp)
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun NativeGestureMemoryDialog(
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    var mem by remember { mutableStateOf(NativeStore.getGestureMemory(context)) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("手势行为记忆与播放器手感", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate900)
-                Text("直接生效于纯原生 Compose 播放器，支持按站点记忆倍速", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate500)
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(9.dp),
-            ) {
-                Text("双击快进/快退步长（秒）", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(5, 10, 15, 20, 30).forEach { sec ->
-                        val active = mem.doubleTapSeekSec == sec
-                        Surface(
-                            color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate100,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.clickable { mem = mem.copy(doubleTapSeekSec = sec) },
-                        ) {
-                            Text(
-                                text = "${sec}s",
-                                fontSize = 11.sp,
-                                color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-
-                Text("长按临时倍速", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(1.5f, 2.0f, 2.5f, 3.0f).forEach { spd ->
-                        val active = kotlin.math.abs(mem.longPressSpeed - spd) < 0.05f
-                        Surface(
-                            color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate100,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.clickable { mem = mem.copy(longPressSpeed = spd) },
-                        ) {
-                            Text(
-                                text = "${spd}x",
-                                fontSize = 11.sp,
-                                color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-
-                Text("左右滑动快进灵敏度", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(0.7f to "精细", 1.0f to "标准", 1.4f to "灵敏", 1.8f to "极速").forEach { (sens, label) ->
-                        val active = kotlin.math.abs(mem.swipeSeekSensitivity - sens) < 0.1f
-                        Surface(
-                            color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate100,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.clickable { mem = mem.copy(swipeSeekSensitivity = sens) },
-                        ) {
-                            Text(
-                                text = "$label(${sens}x)",
-                                fontSize = 11.sp,
-                                color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-
-                Text("控制栏自动隐藏（秒）", fontSize = 11.5.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(3, 4, 6, 8).forEach { sec ->
-                        val active = mem.autoHideControlsSec == sec
-                        Surface(
-                            color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate100,
-                            shape = RoundedCornerShape(6.dp),
-                            modifier = Modifier.clickable { mem = mem.copy(autoHideControlsSec = sec) },
-                        ) {
-                            Text(
-                                text = "${sec}s",
-                                fontSize = 11.sp,
-                                color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("自动记忆各站点常用倍速", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
-                    Switch(
-                        checked = mem.rememberPerSiteSpeed,
-                        onCheckedChange = { mem = mem.copy(rememberPerSiteSpeed = it) },
-                    )
-                }
-
-                if (mem.preferredSpeedByHost.isNotEmpty()) {
-                    Text(
-                        text = "已记录 ${mem.preferredSpeedByHost.size} 个域名倍速习惯：" +
-                            mem.preferredSpeedByHost.entries.take(5).joinToString(" · ") { "${it.key}(${it.value}x)" },
-                        fontSize = 10.5.sp,
-                        color = StreamForgeLightColors.Slate500,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                shape = RoundedCornerShape(8.dp),
-                onClick = {
-                    NativeStore.saveGestureMemory(context, mem)
-                    Toast.makeText(context, "已保存手势行为记忆", Toast.LENGTH_SHORT).show()
-                    onDismiss()
-                },
-            ) {
-                Text("保存配置", fontSize = 12.sp)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("取消", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
-}
-
-@Composable
-private fun NativeSmartBrainDialog(
-    activeWorkspaceId: String,
-    onDismiss: () -> Unit,
-    onOptimized: (String, NativeAppSnapshot) -> Unit,
-    onJumpToVerifyQueue: () -> Unit,
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var report by remember { mutableStateOf<NativeSmartBrainReport?>(null) }
-    var optimizing by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        report = withContext(Dispatchers.IO) {
-            NativeStore.analyzeSmartBrain(context)
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = { if (!optimizing) onDismiss() },
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            val r = report
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column {
-                    Text("智能引擎诊断与自优化", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate900)
-                    Text("全库源健康度、记忆命中率与自动去重补全", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate500)
-                }
-                if (r != null) {
-                    SmallTag(
-                        text = "${r.healthScore} 分",
-                        bg = if (r.healthScore >= 75) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Amber50,
-                        fg = if (r.healthScore >= 75) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Amber700,
-                        border = if (r.healthScore >= 75) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Amber200,
-                    )
-                }
-            }
-        },
-        text = {
-            val r = report
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (r == null) {
-                    Text("正在分析站点健康度与记忆库...", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate500)
-                } else {
-                    Surface(
-                        color = StreamForgeLightColors.Slate50,
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(9.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                        ) {
-                            Text(
-                                text = "启用源 ${r.enabledSites}/${r.totalSites} · 实测可播 ${r.verifiedPlayableSites} · CMS 缓存 ${r.cmsCachedSites}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = StreamForgeLightColors.Slate800,
-                            )
-                            Text(
-                                text = "记忆指纹 ${r.memoryCount}（已验证 ${r.memoryVerifiedCount}）· 观影历史 ${r.historyCount}（已看完 ${r.completedHistoryCount}）",
-                                fontSize = 10.5.sp,
-                                color = StreamForgeLightColors.Slate600,
-                            )
-                        }
-                    }
-                    r.recommendations.forEach { rec ->
-                        val (bg, fg, border) = when (rec.severity) {
-                            "good" -> Triple(StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
-                            "warn" -> Triple(StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
-                            else -> Triple(StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
-                        }
-                        Surface(
-                            color = bg,
-                            border = BorderStroke(1.dp, border),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Text(rec.title, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = fg)
-                                Text(rec.detail, fontSize = 10.5.sp, lineHeight = 15.sp, color = StreamForgeLightColors.Slate700)
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    enabled = !optimizing,
-                    onClick = onJumpToVerifyQueue,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(34.dp),
-                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                ) {
-                    Text("真播队列", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700)
-                }
-                Button(
-                    enabled = !optimizing,
-                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.height(34.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    onClick = {
-                        optimizing = true
-                        scope.launch {
-                            val (msg, updated) = withContext(Dispatchers.IO) {
-                                NativeStore.applySmartBrainAutoOptimize(context, activeWorkspaceId)
-                            }
-                            report = withContext(Dispatchers.IO) {
-                                NativeStore.analyzeSmartBrain(context)
-                            }
-                            optimizing = false
-                            onOptimized(msg, updated)
-                        }
-                    },
-                ) {
-                    Text(if (optimizing) "优化中..." else "一键记忆自优化", fontSize = 11.sp)
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(enabled = !optimizing, onClick = onDismiss) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
-}
-
-

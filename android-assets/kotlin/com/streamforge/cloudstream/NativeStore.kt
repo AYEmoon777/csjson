@@ -2055,6 +2055,19 @@ object NativeStore {
         }
     }
 
+    /** Public atomic helper for patching a single site's rawJson (SmartBrain transfer learning, custom HTTP headers, search templates). */
+    fun patchSiteRawJson(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        mutator: (JSONObject) -> Unit,
+    ): NativeAppSnapshot {
+        return mutateWorkspaceSite(context, workspaceId, siteId) { obj ->
+            mutator(obj)
+            obj
+        }
+    }
+
     fun toggleSiteEnabled(context: Context, workspaceId: String, siteId: String): NativeAppSnapshot {
         return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
             site.put("enabled", !site.optBoolean("enabled", true))

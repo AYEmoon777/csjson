@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 32 · 全功能迁移完成）</span>
+              <span>纯原生无 WebView 界面（Phase 33 · 全功能深度对齐）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              已完整迁移全部核心与进阶功能：影片完整详情页、并发真播校验队列、SSR/HTML 搜片与自动解密、CloudStream 一键导入、启动自动更新、按模块备份恢复、记忆规则编辑、字幕 SRT 导出与分片快览、Keystore 生成器、手势记忆与智能引擎诊断。
+              已与 Web 端全功能完整对齐：真实原画无损抽帧/缩放灯箱/视觉高光精华连播、网页点击手势记忆、PKCS#12 真证书签发、SmartBrain DNA 迁移学习与传输策略、工坊深度调试台（请求头/规则测试/7 阶段解密）、实时字幕精细样式与云翻译回退。
             </p>
           </div>
           <button
