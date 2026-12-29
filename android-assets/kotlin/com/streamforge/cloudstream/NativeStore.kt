@@ -141,6 +141,20 @@ data class NativeProbeResult(
     val message: String = "",
 )
 
+data class NativeGitHubSyncConfig(
+    val token: String = "",
+    val repoSlug: String = "",
+    val branch: String = "main",
+    val lastCloudSyncMs: Long = 0L,
+)
+
+data class NativeGitHubSyncResult(
+    val ok: Boolean,
+    val message: String,
+    val repoSlug: String = "",
+    val updatedAtMs: Long = 0L,
+)
+
 data class NativeAppSnapshot(
     val workspaces: List<NativeWorkspaceItem>,
     val activeWorkspaceId: String,
@@ -171,6 +185,11 @@ object NativeStore {
     private const val KEY_ACTIVE_WS = "active_workspace_id"
     private const val KEY_UPDATE_REPO = "update_repo"
     private const val KEY_LAST_SYNC_MS = "last_synced_at_ms"
+    private const val KEY_GH_TOKEN = "github_cloud_token"
+    private const val KEY_GH_SYNC_REPO = "github_cloud_sync_repo"
+    private const val KEY_GH_SYNC_BRANCH = "github_cloud_sync_branch"
+    private const val KEY_GH_LAST_CLOUD_SYNC = "github_last_cloud_sync_ms"
+    private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
     private const val MAX_TAGS_PER_ITEM = 8
 
@@ -178,6 +197,7 @@ object NativeStore {
 
     private val ioLock = Any()
     private val REPO_SLUG_REGEX = Regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+    private val BRANCH_NAME_REGEX = Regex("^[A-Za-z0-9._/-]{1,80}$")
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val VERSION_NUM_REGEX = Regex("\\d+")
     private val PLUGIN_NAME_REGEX = Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]+")
@@ -1480,6 +1500,258 @@ object NativeStore {
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
             message = "重定向次数过多",
         )
+    }
+
+    private fun readBoundedUtf8(stream: java.io.InputStream, maxChars: Int): String {
+        return stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val buf = CharArray(8192)
+            val sb = StringBuilder(minOf(8192, maxChars))
+            var total = 0
+            while (total < maxChars) {
+                val n = reader.read(buf, 0, minOf(buf.size, maxChars - total))
+                if (n == -1) break
+                sb.append(buf, 0, n)
+                total += n
+            }
+            sb.toString()
+        }
+    }
+
+    private fun normalizeRepoSlug(rawRepo: String): String {
+        val slug = rawRepo.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .trim('/')
+            .removeSuffix(".git")
+        return if (REPO_SLUG_REGEX.matches(slug)) slug else ""
+    }
+
+    fun getGitHubSyncConfig(context: Context): NativeGitHubSyncConfig {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        val savedRepo = prefs.getString(KEY_GH_SYNC_REPO, "") ?: ""
+        val fallbackRepo = if (savedRepo.isBlank()) (prefs.getString(KEY_UPDATE_REPO, "") ?: "") else savedRepo
+        return NativeGitHubSyncConfig(
+            token = prefs.getString(KEY_GH_TOKEN, "") ?: "",
+            repoSlug = fallbackRepo,
+            branch = (prefs.getString(KEY_GH_SYNC_BRANCH, "main") ?: "main").ifBlank { "main" },
+            lastCloudSyncMs = prefs.getLong(KEY_GH_LAST_CLOUD_SYNC, 0L),
+        )
+    }
+
+    fun saveGitHubSyncConfig(
+        context: Context,
+        rawToken: String,
+        rawRepoSlug: String,
+        rawBranch: String,
+    ): NativeGitHubSyncConfig {
+        val cleanToken = rawToken.trim()
+        val cleanRepo = rawRepoSlug.trim()
+        val cleanBranch = rawBranch.trim().ifBlank { "main" }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_GH_TOKEN, cleanToken)
+            .putString(KEY_GH_SYNC_REPO, cleanRepo)
+            .putString(KEY_GH_SYNC_BRANCH, cleanBranch)
+            .apply()
+        return NativeGitHubSyncConfig(
+            token = cleanToken,
+            repoSlug = cleanRepo,
+            branch = cleanBranch,
+            lastCloudSyncMs = prefs.getLong(KEY_GH_LAST_CLOUD_SYNC, 0L),
+        )
+    }
+
+    fun clearGitHubToken(context: Context): NativeGitHubSyncConfig {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        prefs.edit().remove(KEY_GH_TOKEN).apply()
+        return getGitHubSyncConfig(context)
+    }
+
+    /**
+     * Pure-native GitHub cloud backup push via REST Contents API routed through ProxyRouter.
+     * Token is never logged or echoed in error messages.
+     */
+    fun pushCloudBackupToGitHub(
+        context: Context,
+        rawToken: String,
+        rawRepoSlug: String,
+        rawBranch: String,
+        useProxy: Boolean,
+    ): NativeGitHubSyncResult {
+        val token = rawToken.trim()
+        val slug = normalizeRepoSlug(rawRepoSlug)
+        val branch = rawBranch.trim().ifBlank { "main" }
+        if (token.isEmpty()) {
+            return NativeGitHubSyncResult(ok = false, message = "请先填写 GitHub Personal Access Token")
+        }
+        if (slug.isEmpty()) {
+            return NativeGitHubSyncResult(ok = false, message = "请输入有效的仓库地址（格式 owner/repo）")
+        }
+        if (!BRANCH_NAME_REGEX.matches(branch)) {
+            return NativeGitHubSyncResult(ok = false, message = "分支名称格式无效")
+        }
+
+        val apiUrl = "https://api.github.com/repos/$slug/contents/$CLOUD_BACKUP_PATH"
+        var existingSha = ""
+        var getConn: HttpURLConnection? = null
+        try {
+            val encodedBranch = android.net.Uri.encode(branch)
+            getConn = ProxyRouter.openConnection(URL("$apiUrl?ref=$encodedBranch"), useProxy)
+            getConn.requestMethod = "GET"
+            getConn.connectTimeout = 8000
+            getConn.readTimeout = 10000
+            getConn.setRequestProperty("Accept", "application/vnd.github+json")
+            getConn.setRequestProperty("Authorization", "Bearer $token")
+            getConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+            val code = getConn.responseCode
+            if (code in 200..299) {
+                val body = readBoundedUtf8(getConn.inputStream, 2 * 1024 * 1024)
+                existingSha = JSONObject(body).optString("sha", "")
+            } else if (code == 401 || code == 403) {
+                return NativeGitHubSyncResult(ok = false, message = "Token 无权限或已失效 (HTTP $code)")
+            } else if (code != 404) {
+                return NativeGitHubSyncResult(ok = false, message = "读取远端文件状态失败 (HTTP $code)")
+            }
+        } catch (t: Throwable) {
+            return NativeGitHubSyncResult(ok = false, message = "连接 GitHub 失败：${t.javaClass.simpleName}")
+        } finally {
+            try { getConn?.disconnect() } catch (_: Throwable) {}
+        }
+
+        val backupJson = exportFullBackupJson(context)
+        val b64 = android.util.Base64.encodeToString(
+            backupJson.toByteArray(Charsets.UTF_8),
+            android.util.Base64.NO_WRAP,
+        )
+        val payload = JSONObject().apply {
+            put("message", "chore(native): sync cloudstream-forge backup")
+            put("content", b64)
+            put("branch", branch)
+            if (existingSha.isNotEmpty()) put("sha", existingSha)
+        }.toString()
+
+        var putConn: HttpURLConnection? = null
+        return try {
+            putConn = ProxyRouter.openConnection(URL(apiUrl), useProxy)
+            putConn.requestMethod = "PUT"
+            putConn.doOutput = true
+            putConn.connectTimeout = 10000
+            putConn.readTimeout = 15000
+            putConn.setRequestProperty("Accept", "application/vnd.github+json")
+            putConn.setRequestProperty("Authorization", "Bearer $token")
+            putConn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            putConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+            putConn.outputStream.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            val code = putConn.responseCode
+            if (code in 200..299) {
+                val nowMs = System.currentTimeMillis()
+                context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_GH_TOKEN, token)
+                    .putString(KEY_GH_SYNC_REPO, slug)
+                    .putString(KEY_GH_SYNC_BRANCH, branch)
+                    .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
+                    .apply()
+                NativeGitHubSyncResult(
+                    ok = true,
+                    message = "已推送至 $slug ($branch)",
+                    repoSlug = slug,
+                    updatedAtMs = nowMs,
+                )
+            } else {
+                val errBody = (putConn.errorStream)?.let { readBoundedUtf8(it, 16 * 1024) } ?: ""
+                val hint = try { JSONObject(errBody).optString("message", "") } catch (_: Throwable) { "" }
+                NativeGitHubSyncResult(
+                    ok = false,
+                    message = if (hint.isNotBlank()) "推送失败 (HTTP $code): ${hint.take(80)}" else "推送失败 (HTTP $code)",
+                )
+            }
+        } catch (t: Throwable) {
+            NativeGitHubSyncResult(ok = false, message = "推送失败：${t.javaClass.simpleName}")
+        } finally {
+            try { putConn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Pure-native GitHub cloud backup pull & lossless restore via REST Contents API.
+     */
+    fun pullCloudBackupFromGitHub(
+        context: Context,
+        rawToken: String,
+        rawRepoSlug: String,
+        rawBranch: String,
+        useProxy: Boolean,
+    ): NativeGitHubSyncResult {
+        val token = rawToken.trim()
+        val slug = normalizeRepoSlug(rawRepoSlug)
+        val branch = rawBranch.trim().ifBlank { "main" }
+        if (slug.isEmpty()) {
+            return NativeGitHubSyncResult(ok = false, message = "请输入有效的仓库地址（格式 owner/repo）")
+        }
+        if (!BRANCH_NAME_REGEX.matches(branch)) {
+            return NativeGitHubSyncResult(ok = false, message = "分支名称格式无效")
+        }
+
+        val encodedBranch = android.net.Uri.encode(branch)
+        val apiUrl = "https://api.github.com/repos/$slug/contents/$CLOUD_BACKUP_PATH?ref=$encodedBranch"
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = ProxyRouter.openConnection(URL(apiUrl), useProxy)
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 8000
+            conn.readTimeout = 15000
+            conn.setRequestProperty("Accept", "application/vnd.github+json")
+            if (token.isNotEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer $token")
+            }
+            conn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+            val code = conn.responseCode
+            if (code == 404) {
+                return NativeGitHubSyncResult(ok = false, message = "远端仓库尚未找到 $CLOUD_BACKUP_PATH (HTTP 404)")
+            }
+            if (code !in 200..299) {
+                return NativeGitHubSyncResult(ok = false, message = "拉取失败 (HTTP $code)")
+            }
+            val body = readBoundedUtf8(conn.inputStream, 3 * 1024 * 1024)
+            val obj = JSONObject(body)
+            val encodedContent = obj.optString("content", "")
+            if (encodedContent.isBlank()) {
+                return NativeGitHubSyncResult(ok = false, message = "远端备份内容为空（或超过 GitHub API 1MB 限制）")
+            }
+            val decodedBytes = android.util.Base64.decode(encodedContent, android.util.Base64.DEFAULT)
+            val jsonText = String(decodedBytes, Charsets.UTF_8)
+            val importRes = importBackupJson(context, jsonText)
+            if (importRes.isSuccess) {
+                val nowMs = System.currentTimeMillis()
+                val editor = context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_GH_SYNC_REPO, slug)
+                    .putString(KEY_GH_SYNC_BRANCH, branch)
+                    .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
+                if (token.isNotEmpty()) editor.putString(KEY_GH_TOKEN, token)
+                editor.apply()
+                NativeGitHubSyncResult(
+                    ok = true,
+                    message = "拉取并恢复成功：${importRes.getOrDefault("")}",
+                    repoSlug = slug,
+                    updatedAtMs = nowMs,
+                )
+            } else {
+                NativeGitHubSyncResult(
+                    ok = false,
+                    message = "备份解析失败：${importRes.exceptionOrNull()?.message ?: "格式无效"}",
+                )
+            }
+        } catch (t: Throwable) {
+            NativeGitHubSyncResult(ok = false, message = "拉取失败：${t.javaClass.simpleName}")
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
     }
 
     private fun compareVersionTags(remoteTag: String, localVersion: String): Int {

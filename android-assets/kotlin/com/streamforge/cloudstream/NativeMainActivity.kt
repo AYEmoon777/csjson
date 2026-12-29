@@ -73,6 +73,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -172,6 +173,9 @@ private fun NativeMainShell(
     var editingHistoryKey by remember { mutableStateOf<String?>(null) }
     var isProbingUrl by remember { mutableStateOf(false) }
     var probeResult by remember { mutableStateOf<NativeProbeResult?>(null) }
+    var isCloudSyncing by remember { mutableStateOf(false) }
+    var cloudSyncTick by remember { mutableStateOf(0) }
+    var cloudSyncStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var releaseResult by remember { mutableStateOf<NativeReleaseCheckResult?>(null) }
     var jsonPreviewTitle by remember { mutableStateOf<String?>(null) }
     var jsonPreviewBody by remember { mutableStateOf("") }
@@ -469,6 +473,9 @@ private fun NativeMainShell(
                     crashLogsTick = crashLogsTick,
                     posterCacheTick = posterCacheTick,
                     isCheckingRelease = isCheckingRelease,
+                    isCloudSyncing = isCloudSyncing,
+                    cloudSyncTick = cloudSyncTick,
+                    cloudSyncStatus = cloudSyncStatus,
                     onOpenProxy = { showProxyDialog = true },
                     onOpenAsrPanel = onOpenNativeAsrPanel,
                     onOpenCrashLogs = { showCrashLogsDialog = true },
@@ -509,6 +516,80 @@ private fun NativeMainShell(
                                     releaseResult = res
                                 } finally {
                                     isCheckingRelease = false
+                                }
+                            }
+                        }
+                    },
+                    onSaveCloudConfig = { token, repoSlug, branch ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                NativeStore.saveGitHubSyncConfig(context, token, repoSlug, branch)
+                            }
+                            cloudSyncTick++
+                            cloudSyncStatus = true to "已保存云同步配置"
+                            Toast.makeText(context, "已保存云同步配置", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onClearCloudToken = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                NativeStore.clearGitHubToken(context)
+                            }
+                            cloudSyncTick++
+                            cloudSyncStatus = true to "已清除本地 Token"
+                            Toast.makeText(context, "已清除本地 Token", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onPushCloudBackup = { token, repoSlug, branch ->
+                        if (!isCloudSyncing) {
+                            isCloudSyncing = true
+                            cloudSyncStatus = null
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        NativeStore.pushCloudBackupToGitHub(
+                                            context = context,
+                                            rawToken = token,
+                                            rawRepoSlug = repoSlug,
+                                            rawBranch = branch,
+                                            useProxy = snapshot.proxyConfig.enabled,
+                                        )
+                                    }
+                                    cloudSyncStatus = res.ok to res.message
+                                    if (res.ok) cloudSyncTick++
+                                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isCloudSyncing = false
+                                }
+                            }
+                        }
+                    },
+                    onPullCloudBackup = { token, repoSlug, branch ->
+                        if (!isCloudSyncing) {
+                            isCloudSyncing = true
+                            cloudSyncStatus = null
+                            scope.launch {
+                                try {
+                                    val res = withContext(Dispatchers.IO) {
+                                        NativeStore.pullCloudBackupFromGitHub(
+                                            context = context,
+                                            rawToken = token,
+                                            rawRepoSlug = repoSlug,
+                                            rawBranch = branch,
+                                            useProxy = snapshot.proxyConfig.enabled,
+                                        )
+                                    }
+                                    cloudSyncStatus = res.ok to res.message
+                                    if (res.ok) {
+                                        val reloaded = withContext(Dispatchers.IO) {
+                                            NativeStore.loadSnapshot(context, forceReload = true)
+                                        }
+                                        snapshot = reloaded
+                                        cloudSyncTick++
+                                    }
+                                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                } finally {
+                                    isCloudSyncing = false
                                 }
                             }
                         }
@@ -2337,6 +2418,9 @@ private fun NativeGitHubAndSystemScreen(
     crashLogsTick: Int,
     posterCacheTick: Int,
     isCheckingRelease: Boolean,
+    isCloudSyncing: Boolean,
+    cloudSyncTick: Int,
+    cloudSyncStatus: Pair<Boolean, String>?,
     onOpenProxy: () -> Unit,
     onOpenAsrPanel: () -> Unit,
     onOpenCrashLogs: () -> Unit,
@@ -2345,14 +2429,32 @@ private fun NativeGitHubAndSystemScreen(
     onOpenRestore: () -> Unit,
     onRefreshSnapshot: () -> Unit,
     onCheckRelease: (String, String) -> Unit,
+    onSaveCloudConfig: (token: String, repoSlug: String, branch: String) -> Unit,
+    onClearCloudToken: () -> Unit,
+    onPushCloudBackup: (token: String, repoSlug: String, branch: String) -> Unit,
+    onPullCloudBackup: (token: String, repoSlug: String, branch: String) -> Unit,
     onBackToWebShell: () -> Unit,
     onSaveUpdateRepo: (String) -> Unit,
 ) {
     val context = LocalContext.current
     var repoText by remember(snapshot.updateRepo) { mutableStateOf(snapshot.updateRepo) }
+    var cloudToken by remember { mutableStateOf("") }
+    var cloudRepo by remember { mutableStateOf("") }
+    var cloudBranch by remember { mutableStateOf("main") }
+    var lastCloudSyncMs by remember { mutableStateOf(0L) }
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
     var cacheSummary by remember { mutableStateOf("计算中...") }
+
+    LaunchedEffect(cloudSyncTick) {
+        val cfg = withContext(Dispatchers.IO) {
+            NativeStore.getGitHubSyncConfig(context)
+        }
+        cloudToken = cfg.token
+        cloudRepo = cfg.repoSlug
+        cloudBranch = cfg.branch
+        lastCloudSyncMs = cfg.lastCloudSyncMs
+    }
 
     LaunchedEffect(crashLogsTick) {
         val info = withContext(Dispatchers.IO) {
@@ -2402,13 +2504,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 7）",
+                    text = "纯原生无 WebView 架构（Phase 12）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "海报查找零重复分配 + 256KB 更新响应防护 + 分享/复制防超限崩溃 + 全端标签色板记忆化；原版布局与图标保持不变。",
+                    text = "已支持纯原生 HTTP 站点探测、仓库编辑/删除、GitHub 云端直推/拉取与全端高性能渲染优化；原版布局与图标保持不变。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -2603,6 +2705,129 @@ private fun NativeGitHubAndSystemScreen(
                         modifier = Modifier.height(36.dp),
                     ) {
                         Text("导出", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                }
+            }
+        }
+
+        Surface(
+            color = StreamForgeLightColors.White,
+            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "GitHub 云端同步（免 WebView）",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = StreamForgeLightColors.Slate900,
+                    )
+                    if (cloudToken.isNotBlank()) {
+                        Text(
+                            text = "清除 Token",
+                            fontSize = 11.sp,
+                            color = StreamForgeLightColors.Rose600,
+                            modifier = Modifier.clickable { onClearCloudToken() },
+                        )
+                    }
+                }
+                Text(
+                    text = if (lastCloudSyncMs > 0L) {
+                        "上次云同步：${NativeStore.formatRelativeTime(lastCloudSyncMs)} · 路径 cloudstream-forge-backup.json"
+                    } else {
+                        "直连 GitHub REST API（自动跟随 SOCKS5 代理）；Token 仅保存于本机应用私有目录。"
+                    },
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = StreamForgeLightColors.Slate500,
+                )
+                OutlinedTextField(
+                    value = cloudRepo,
+                    onValueChange = { cloudRepo = it },
+                    label = { Text("云备份仓库 (owner/repo)", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedTextField(
+                        value = cloudToken,
+                        onValueChange = { cloudToken = it },
+                        label = { Text("GitHub PAT (仅本地保存)", fontSize = 11.sp) },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(8.dp),
+                    )
+                    OutlinedTextField(
+                        value = cloudBranch,
+                        onValueChange = { cloudBranch = it },
+                        label = { Text("分支", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.width(88.dp),
+                        shape = RoundedCornerShape(8.dp),
+                    )
+                }
+                if (cloudSyncStatus != null) {
+                    val (ok, msg) = cloudSyncStatus
+                    Text(
+                        text = msg,
+                        fontSize = 11.sp,
+                        color = if (ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    OutlinedButton(
+                        enabled = !isCloudSyncing,
+                        onClick = { onSaveCloudConfig(cloudToken, cloudRepo, cloudBranch) },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Text("保存配置", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    Button(
+                        enabled = !isCloudSyncing,
+                        onClick = { onPushCloudBackup(cloudToken, cloudRepo, cloudBranch) },
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp),
+                    ) {
+                        Text(if (isCloudSyncing) "同步中..." else "推送云端", fontSize = 11.5.sp)
+                    }
+                    OutlinedButton(
+                        enabled = !isCloudSyncing,
+                        onClick = { onPullCloudBackup(cloudToken, cloudRepo, cloudBranch) },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp),
+                    ) {
+                        Text(
+                            text = "拉取恢复",
+                            fontSize = 11.5.sp,
+                            color = if (isCloudSyncing) StreamForgeLightColors.Slate400 else StreamForgeLightColors.Emerald700,
+                        )
                     }
                 }
             }
