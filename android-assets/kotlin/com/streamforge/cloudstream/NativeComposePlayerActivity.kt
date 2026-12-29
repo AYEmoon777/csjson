@@ -820,6 +820,28 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
+    /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls. */
+    private fun reloadCurrentStream() {
+        val player = exoPlayer ?: return
+        val httpFactory = cachedHttpFactory ?: return
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return
+        val resumePos = max(0L, player.currentPosition)
+        try {
+            player.setSeekParameters(if (currentIsHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            player.setPlaybackSpeed(playbackSpeedState.floatValue)
+            player.setMediaSource(buildMediaSource(url, currentIsHls, httpFactory))
+            if (resumePos > 0L) {
+                player.seekTo(resumePos)
+            }
+            player.playWhenReady = true
+            player.prepare()
+            subtitleEngine?.onSeek()
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "reloadCurrentStream", t, Thread.currentThread().name)
+        }
+    }
+
     private fun parsePlaylistJson(raw: String?): List<PlaylistEpisode> {
         if (raw.isNullOrBlank()) return emptyList()
         return try {

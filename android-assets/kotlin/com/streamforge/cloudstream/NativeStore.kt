@@ -1,10 +1,17 @@
 package com.streamforge.cloudstream
 
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.ui.graphics.Color
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -15,6 +22,8 @@ import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Pure-native, zero-WebView JSON persistence store aligned 1:1 with the Web app's
@@ -281,6 +290,36 @@ data class NativeBatchProbeResult(
     val reachableCount: Int = 0,
     val cmsHintCount: Int = 0,
     val items: List<NativeBatchProbeItem> = emptyList(),
+)
+
+data class NativeAutoExtractResult(
+    val ok: Boolean,
+    val url: String,
+    val finalUrl: String = "",
+    val siteName: String = "",
+    val host: String = "",
+    val cmsApiUrl: String = "",
+    val cmsType: String = "",
+    val listSelector: String = "",
+    val detailSelector: String = "",
+    val searchUrlTemplate: String = "",
+    val detectedStreams: List<String> = emptyList(),
+    val hints: List<String> = emptyList(),
+    val hasCloudflare: Boolean = false,
+    val latencyMs: Long = 0L,
+    val ruleCount: Int = 0,
+    val message: String = "",
+    val siteJson: JSONObject? = null,
+)
+
+data class NativeAutoPipelineSummary(
+    val totalUrls: Int,
+    val extractedCount: Int,
+    val addedToWorkspaceCount: Int,
+    val memorySavedCount: Int,
+    val failedCount: Int,
+    val items: List<NativeAutoExtractResult>,
+    val snapshot: NativeAppSnapshot? = null,
 )
 
 data class NativeAggregateSearchResult(
@@ -2193,6 +2232,107 @@ object NativeStore {
         }
     }
 
+    /** Removes multiple watch history entries and their saved playlists atomically. */
+    fun batchRemoveWatchHistory(context: Context, keys: Set<String>): NativeAppSnapshot {
+        if (keys.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nextHistory = snap.watchHistory.filterNot { keys.contains(it.key) }
+            if (nextHistory.size == snap.watchHistory.size) return snap
+            persistHistoryFromSnapshot(context, nextHistory)
+            val pMap = loadPlaylistsLocked(context)
+            var pChanged = false
+            for (k in keys) {
+                if (pMap.remove(k) != null) pChanged = true
+            }
+            if (pChanged) persistPlaylistsLocked(context, pMap)
+            val updated = snap.copy(watchHistory = nextHistory)
+            cachedSnapshot = updated
+            appendLog("INFO", "HIST", "批量删除 ${snap.watchHistory.size - nextHistory.size} 条观看历史")
+            return updated
+        }
+    }
+
+    /** Marks multiple watch history entries as completed or in-progress atomically. */
+    fun batchMarkWatchHistoryCompleted(
+        context: Context,
+        keys: Set<String>,
+        completed: Boolean,
+    ): NativeAppSnapshot {
+        if (keys.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nextHistory = snap.watchHistory.map { item ->
+                if (!keys.contains(item.key)) {
+                    item
+                } else {
+                    val copy = copyJsonObject(item.rawJson)
+                    copy.put("completed", completed)
+                    if (completed && item.durationSeconds > 0.0) {
+                        copy.put("progressRatio", 1.0)
+                    }
+                    parseSingleWatchHistoryItem(copy) ?: item
+                }
+            }
+            persistHistoryFromSnapshot(context, nextHistory)
+            val updated = snap.copy(watchHistory = nextHistory)
+            cachedSnapshot = updated
+            return updated
+        }
+    }
+
+    /** Appends a normalized tag to multiple watch history entries without duplicates. */
+    fun batchAddTagToWatchHistory(
+        context: Context,
+        keys: Set<String>,
+        rawTag: String,
+    ): NativeAppSnapshot {
+        val cleanTag = normalizeTagName(rawTag)
+        if (keys.isEmpty() || cleanTag.isEmpty()) return loadSnapshot(context)
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nextHistory = snap.watchHistory.map { item ->
+                if (!keys.contains(item.key)) {
+                    item
+                } else {
+                    val merged = LinkedHashSet<String>()
+                    item.tags.forEach { t ->
+                        val nt = normalizeTagName(t)
+                        if (nt.isNotEmpty()) merged.add(nt)
+                    }
+                    if (merged.none { it.equals(cleanTag, ignoreCase = true) }) {
+                        merged.add(cleanTag)
+                    }
+                    val copy = copyJsonObject(item.rawJson)
+                    val arr = JSONArray()
+                    merged.take(12).forEach { arr.put(it) }
+                    copy.put("tags", arr)
+                    parseSingleWatchHistoryItem(copy) ?: item
+                }
+            }
+            persistHistoryFromSnapshot(context, nextHistory)
+            val updated = snap.copy(watchHistory = nextHistory)
+            cachedSnapshot = updated
+            appendLog("INFO", "HIST", "批量为 ${keys.size} 条历史添加标签「$cleanTag」")
+            return updated
+        }
+    }
+
+    /** Exports watch history standalone JSON fully compatible with importBackupJson(). */
+    fun exportWatchHistoryOnlyJson(context: Context): String {
+        val snap = loadSnapshot(context)
+        val arr = JSONArray()
+        for (h in snap.watchHistory) arr.put(h.rawJson)
+        return JSONObject().apply {
+            put("schemaVersion", 2)
+            put("app", "CloudStreamForge")
+            put("format", "watch-history")
+            put("exportedAt", formatIsoUtc(System.currentTimeMillis()))
+            put("count", arr.length())
+            put("items", arr)
+        }.toString(2)
+    }
+
     private fun loadPlaylistsLocked(context: Context): LinkedHashMap<String, NativeSavedPlaylist> {
         cachedPlaylists?.let { return it }
         val map = LinkedHashMap<String, NativeSavedPlaylist>()
@@ -2662,6 +2802,255 @@ object NativeStore {
         return arr.toString(2)
     }
 
+    private fun toSafeKotlinClassName(rawName: String, fallbackId: String): String {
+        val parts = rawName.replace(Regex("[^A-Za-z0-9]+"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+        val camel = parts.joinToString("") { p ->
+            p.replaceFirstChar { c -> c.uppercase(Locale.US) }
+        }
+        val base = camel.ifBlank {
+            "Site" + fallbackId.replace(Regex("[^A-Za-z0-9]"), "").take(8).ifBlank { "Custom" }
+        }
+        return if (base.first().isDigit()) "S$base" else base
+    }
+
+    private fun escapeKtStr(s: String): String {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("\n", " ")
+    }
+
+    /** Generates a clean CloudStream 3 Kotlin MainAPI Provider source file for a site. */
+    fun buildCloudStreamKotlinProvider(workspace: NativeWorkspaceItem, site: NativeSiteItem): String {
+        val className = toSafeKotlinClassName(
+            site.rawJson.optString("internalName", site.name),
+            site.id,
+        ) + "Provider"
+        val cleanName = escapeKtStr(site.name)
+        val cleanUrl = escapeKtStr(site.baseUrl.trimEnd('/'))
+        val lang = escapeKtStr(site.rawJson.optString("language", "zh").ifBlank { "zh" })
+        val pkgSuffix = workspace.githubRepoName
+            .lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "")
+            .ifBlank { "custom" }
+        val rulesObj = site.rawJson.optJSONObject("rules")
+        val listSel = escapeKtStr(rulesObj?.optString("listSelector", ".module-item, .stui-vodlist__box, .vod-item")?.ifBlank { ".module-item, .vod-item" } ?: ".module-item, .vod-item")
+        val searchTpl = escapeKtStr(rulesObj?.optString("searchUrlTemplate", "") ?: "")
+        val cmsUrl = escapeKtStr(site.cmsApiUrl.trim())
+
+        return if (cmsUrl.isNotEmpty()) {
+            """
+package com.cloudstream.forge.$pkgSuffix
+
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
+import org.json.JSONObject
+
+class $className : MainAPI() {
+    override var mainUrl = "$cleanUrl"
+    override var name = "$cleanName"
+    override val hasMainPage = true
+    override var lang = "$lang"
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+
+    private val cmsApi = "$cmsUrl"
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val sep = if (cmsApi.contains("?")) "&" else "?"
+        val raw = app.get("${'$'}cmsApi${'$'}{sep}ac=videolist&pg=${'$'}page").text
+        val list = JSONObject(raw).optJSONArray("list")
+        val items = mutableListOf<SearchResponse>()
+        if (list != null) {
+            for (i in 0 until list.length()) {
+                val obj = list.optJSONObject(i) ?: continue
+                val id = obj.optString("vod_id", "")
+                val title = obj.optString("vod_name", "").trim()
+                if (id.isEmpty() || title.isEmpty()) continue
+                items.add(newMovieSearchResponse(title, "${'$'}cmsApi${'$'}{sep}ac=detail&ids=${'$'}id", TvType.TvSeries) {
+                    posterUrl = obj.optString("vod_pic", "")
+                })
+            }
+        }
+        return newHomePageResponse(HomePageList("最新更新", items), hasNext = items.size >= 12)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val sep = if (cmsApi.contains("?")) "&" else "?"
+        val raw = app.get("${'$'}cmsApi${'$'}{sep}ac=detail&wd=${'$'}{java.net.URLEncoder.encode(query, "UTF-8")}").text
+        val list = JSONObject(raw).optJSONArray("list") ?: return emptyList()
+        val out = mutableListOf<SearchResponse>()
+        for (i in 0 until list.length()) {
+            val obj = list.optJSONObject(i) ?: continue
+            val id = obj.optString("vod_id", "")
+            val title = obj.optString("vod_name", "").trim()
+            if (id.isEmpty() || title.isEmpty()) continue
+            out.add(newMovieSearchResponse(title, "${'$'}cmsApi${'$'}{sep}ac=detail&ids=${'$'}id", TvType.TvSeries) {
+                posterUrl = obj.optString("vod_pic", "")
+            })
+        }
+        return out
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        val raw = app.get(url).text
+        val obj = JSONObject(raw).optJSONArray("list")?.optJSONObject(0) ?: return null
+        val title = obj.optString("vod_name", "未命名")
+        val playUrl = obj.optString("vod_play_url", "")
+        val episodes = playUrl.split("$$$").firstOrNull().orEmpty().split("#").mapIndexedNotNull { idx, seg ->
+            val parts = seg.split("$")
+            val epUrl = parts.getOrNull(1)?.trim() ?: parts.firstOrNull()?.trim() ?: return@mapIndexedNotNull null
+            if (!epUrl.startsWith("http")) return@mapIndexedNotNull null
+            newEpisode(epUrl) {
+                this.name = parts.firstOrNull()?.takeIf { parts.size > 1 } ?: "第${'$'}{idx + 1}集"
+                this.episode = idx + 1
+            }
+        }
+        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            posterUrl = obj.optString("vod_pic", "")
+            plot = obj.optString("vod_content", "").replace(Regex("<[^>]+>"), "").trim()
+        }
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val isHls = data.contains(".m3u8", ignoreCase = true)
+        callback.invoke(
+            ExtractorLink(
+                source = name,
+                name = name,
+                url = data,
+                referer = mainUrl,
+                quality = Qualities.Unknown.value,
+                isM3u8 = isHls,
+            )
+        )
+        return true
+    }
+}
+            """.trimIndent()
+        } else {
+            val resolvedSearch = searchTpl.ifBlank { "$cleanUrl/index.php/vod/search.html?wd={query}" }
+            """
+package com.cloudstream.forge.$pkgSuffix
+
+import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.*
+
+class $className : MainAPI() {
+    override var mainUrl = "$cleanUrl"
+    override var name = "$cleanName"
+    override val hasMainPage = true
+    override var lang = "$lang"
+    override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+
+    private val listSelector = "$listSel"
+    private val searchTemplate = "$resolvedSearch"
+
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val doc = app.get(mainUrl).document
+        val items = doc.select(listSelector).mapNotNull { el ->
+            val a = el.selectFirst("a[href]") ?: return@mapNotNull null
+            val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
+            val title = a.attr("title").ifBlank { el.text().trim() }.take(80)
+            if (title.isBlank()) return@mapNotNull null
+            val img = el.selectFirst("img")?.let { it.attr("data-original").ifBlank { it.attr("src") } }
+            newMovieSearchResponse(title, href, TvType.TvSeries) {
+                posterUrl = fixUrlNull(img)
+            }
+        }
+        return newHomePageResponse(HomePageList("首页推荐", items), hasNext = false)
+    }
+
+    override suspend fun search(query: String): List<SearchResponse> {
+        val url = searchTemplate.replace("{query}", java.net.URLEncoder.encode(query, "UTF-8"))
+        val doc = app.get(url).document
+        return doc.select(listSelector).mapNotNull { el ->
+            val a = el.selectFirst("a[href]") ?: return@mapNotNull null
+            val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
+            val title = a.attr("title").ifBlank { el.text().trim() }.take(80)
+            if (title.isBlank()) return@mapNotNull null
+            newMovieSearchResponse(title, href, TvType.TvSeries)
+        }
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        val doc = app.get(url).document
+        val title = doc.selectFirst("h1, title")?.text()?.trim().orEmpty().ifBlank { name }
+        val streamMatch = Regex("https?://[^\"'\\s<>]+\\.(?:m3u8|mp4)(?:\\?[^\"'\\s<>]*)?", RegexOption.IGNORE_CASE)
+            .find(doc.html())?.value ?: url
+        return newMovieLoadResponse(title, url, TvType.Movie, streamMatch)
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        if (data.contains(".m3u8", ignoreCase = true) || data.contains(".mp4", ignoreCase = true)) {
+            callback.invoke(
+                ExtractorLink(
+                    source = name,
+                    name = name,
+                    url = data,
+                    referer = mainUrl,
+                    quality = Qualities.Unknown.value,
+                    isM3u8 = data.contains(".m3u8", ignoreCase = true),
+                )
+            )
+            return true
+        }
+        loadExtractor(data, mainUrl, subtitleCallback, callback)
+        return true
+    }
+}
+            """.trimIndent()
+        }
+    }
+
+    /** Bundles repo.json, plugins.json, sources.json, README.md, and generated Kotlin providers into a .zip archive. */
+    fun exportWorkspaceZipBytes(workspace: NativeWorkspaceItem): ByteArray {
+        val baos = ByteArrayOutputStream(32 * 1024)
+        ZipOutputStream(baos).use { zos ->
+            fun addUtf8Entry(path: String, text: String) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(text.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            addUtf8Entry("repo.json", buildRepoJson(workspace))
+            addUtf8Entry("plugins.json", buildPluginsJson(workspace))
+            addUtf8Entry("sources.json", buildSourcesJson(workspace))
+            val readme = buildString {
+                append("# ").append(workspace.label).append("\n\n")
+                append("- 仓库标识：").append(workspace.githubRepoName).append('\n')
+                append("- 分类：").append(workspace.category).append('\n')
+                append("- 站点数：").append(workspace.sites.size)
+                append("（启用 ").append(workspace.enabledSiteCount).append("）\n")
+                append("- 导出时间：").append(formatIsoUtc(System.currentTimeMillis())).append("\n\n")
+                append("## 包含文件\n")
+                append("- `repo.json` / `plugins.json` / `sources.json`\n")
+                append("- `providers/*.kt`（纯原生生成的 CloudStream 3 Provider 源码）\n")
+            }
+            addUtf8Entry("README.md", readme)
+            val usedNames = HashSet<String>()
+            for (site in workspace.sites) {
+                if (!site.enabled) continue
+                var base = toSafeKotlinClassName(site.rawJson.optString("internalName", site.name), site.id) + "Provider"
+                var suffix = 2
+                while (!usedNames.add(base)) {
+                    base = toSafeKotlinClassName(site.name, site.id) + "Provider$suffix"
+                    suffix++
+                }
+                addUtf8Entry("providers/$base.kt", buildCloudStreamKotlinProvider(workspace, site))
+            }
+        }
+        return baos.toByteArray()
+    }
+
     /**
      * Resolves the CloudStream raw subscription URL (repo.json) for a workspace using
      * configured GitHub sync repo/branch or workspace config baseRawUrl.
@@ -2789,6 +3178,165 @@ object NativeStore {
             } catch (_: Throwable) {
                 // ignore
             }
+        }
+    }
+
+    /** Cleans cached APK installers in cacheDir/updates (aligned with FileProvider cache-path). */
+    fun cleanupOldApkCache(context: Context, keepFileName: String = ""): Int {
+        var removed = 0
+        try {
+            val updatesDir = File(context.applicationContext.cacheDir, "updates")
+            if (!updatesDir.exists()) return 0
+            updatesDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != keepFileName && (f.name.endsWith(".apk") || f.name.endsWith(".tmp"))) {
+                    if (f.delete()) removed++
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return removed
+    }
+
+    /** Streams a Release APK into cacheDir/updates with redirect handling, progress updates, and ZIP header check. */
+    fun downloadApkWithProgress(
+        context: Context,
+        downloadUrl: String,
+        versionTag: String,
+        useProxy: Boolean,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
+    ): Result<File> {
+        val startUrl = normalizeHttpUrlInput(downloadUrl)
+        if (startUrl.isEmpty()) {
+            return Result.failure(IllegalArgumentException("无效的 APK 下载地址"))
+        }
+        val updatesDir = File(context.applicationContext.cacheDir, "updates")
+        if (!updatesDir.exists()) updatesDir.mkdirs()
+        val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank { "latest" }
+        val finalFile = File(updatesDir, "cloudstream-forge-$safeTag.apk")
+        val tmpFile = File(updatesDir, "cloudstream-forge-$safeTag.apk.tmp")
+
+        var currentUrl = startUrl
+        var redirects = 0
+        while (redirects <= 5) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 15000
+                conn.readTimeout = 30000
+                conn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*")
+                conn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
+                    if (loc.isEmpty()) return Result.failure(IllegalStateException("下载重定向缺少目标地址"))
+                    val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
+                    if (resolved.isEmpty()) return Result.failure(IllegalStateException("不支持的下载重定向协议"))
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) {
+                    return Result.failure(IllegalStateException("下载失败（HTTP $code）"))
+                }
+
+                val totalLen = conn.contentLengthLong
+                var downloaded = 0L
+                var lastReportMs = 0L
+                val buf = ByteArray(16 * 1024)
+                val header = ByteArray(4)
+                var headerRead = 0
+                conn.inputStream.use { input ->
+                    FileOutputStream(tmpFile).use { output ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n == -1) break
+                            if (headerRead < 4) {
+                                val take = minOf(4 - headerRead, n)
+                                System.arraycopy(buf, 0, header, headerRead, take)
+                                headerRead += take
+                            }
+                            output.write(buf, 0, n)
+                            downloaded += n.toLong()
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 120L) {
+                                lastReportMs = now
+                                onProgress(downloaded, totalLen)
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                onProgress(downloaded, totalLen)
+
+                val validZip = headerRead == 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+                if (!validZip || downloaded < 512L * 1024L) {
+                    tmpFile.delete()
+                    return Result.failure(IllegalStateException("下载文件校验失败（不是有效的 APK 安装包）"))
+                }
+                if (finalFile.exists()) finalFile.delete()
+                if (!tmpFile.renameTo(finalFile)) {
+                    tmpFile.copyTo(finalFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                cleanupOldApkCache(context, keepFileName = finalFile.name)
+                appendLog("INFO", "UPD", "APK 下载完成：${finalFile.name} (${formatBytes(downloaded)})")
+                return Result.success(finalFile)
+            } catch (t: Throwable) {
+                try {
+                    tmpFile.delete()
+                } catch (_: Throwable) {
+                }
+                return Result.failure(t)
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return Result.failure(IllegalStateException("APK 下载重定向次数过多"))
+    }
+
+    /** Launches Android package installer via existing ${applicationId}.fileprovider root. */
+    fun launchApkInstaller(context: Context, apkFile: File): Result<String> {
+        if (!apkFile.exists() || !apkFile.isFile) {
+            return Result.failure(IllegalStateException("安装包文件不存在，请重新下载"))
+        }
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+                val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(permIntent)
+                return Result.success("NEED_PERMISSION")
+            }
+            val contentUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile,
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(installIntent)
+            Result.success("LAUNCHED")
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -2928,6 +3476,368 @@ object NativeStore {
             finalUrl = currentUrl,
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
             message = "重定向次数过多",
+        )
+    }
+
+    private val EXTRACT_URL_IN_TEXT_REGEX = Regex("https?://[^\\s<>\"'\\]\\)]+", RegexOption.IGNORE_CASE)
+    private val MP4_URL_REGEX = Regex("https?://[^\"'\\s<>\\\\]+\\.mp4(?:\\?[^\"'\\s<>\\\\]*)?", RegexOption.IGNORE_CASE)
+    private val PLAYER_AAAA_URL_REGEX = Regex("player_aaaa\\s*=\\s*\\{[^}]*?\"url\"\\s*:\\s*\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+    private val OG_TITLE_REGEX = Regex("<meta[^>]+property=[\"']og:site_name[\"'][^>]+content=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+
+    /** Extracts and deduplicates up to 40 http/https URLs from arbitrary pasted lines or text. */
+    fun extractHttpUrlsFromText(rawText: String): List<String> {
+        val seen = LinkedHashSet<String>()
+        for (m in EXTRACT_URL_IN_TEXT_REGEX.findAll(rawText)) {
+            val cleaned = normalizeHttpUrlInput(m.value.trimEnd(',', '.', ';', ')', ']', '}'))
+            if (cleaned.isNotEmpty()) {
+                seen.add(cleaned)
+                if (seen.size >= 40) break
+            }
+        }
+        return seen.toList()
+    }
+
+    /**
+     * Pure-native HTML/CMS rule auto-extractor (zero WebView):
+     * 1) Fetches target page via ProxyRouter, detects site title/template/CSS selectors/search paths/streams
+     * 2) Probes standard MacCMS JSON API endpoints to confirm instant zero-WebView VOD search support
+     * 3) Builds a ready-to-save site JSONObject with rules & metadata
+     */
+    fun autoExtractSiteRules(rawUrl: String, useProxy: Boolean): NativeAutoExtractResult {
+        val startUrl = normalizeHttpUrlInput(rawUrl)
+        val initialHost = extractHost(startUrl)
+        if (startUrl.isEmpty() || initialHost.isEmpty()) {
+            return NativeAutoExtractResult(ok = false, url = rawUrl, message = "无效的 http/https 网址")
+        }
+        val t0 = System.currentTimeMillis()
+        var currentUrl = startUrl
+        var redirects = 0
+        var html = ""
+        var httpCode = 0
+        while (redirects <= 3) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 6500
+                conn.readTimeout = 8000
+                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 ||
+                    code == 308
+                ) {
+                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
+                    if (loc.isEmpty()) break
+                    val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
+                    if (resolved.isEmpty()) break
+                    currentUrl = resolved
+                    redirects++
+                    continue
+                }
+                httpCode = code
+                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                html = readBoundedUtf8(stream, 256 * 1024)
+                break
+            } catch (t: Throwable) {
+                return NativeAutoExtractResult(
+                    ok = false,
+                    url = startUrl,
+                    finalUrl = currentUrl,
+                    host = initialHost,
+                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                    message = "连接失败：${t.message ?: t.javaClass.simpleName}",
+                )
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        val finalHost = extractHost(currentUrl).ifBlank { initialHost }
+        val baseOrigin = try {
+            val u = URL(currentUrl)
+            val portPart = if (u.port > 0 && u.port != 80 && u.port != 443) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            currentUrl.trimEnd('/')
+        }
+
+        val hasCf = html.contains("cf-chl-", ignoreCase = true) ||
+            html.contains("just a moment", ignoreCase = true) ||
+            httpCode == 403 && html.contains("cloudflare", ignoreCase = true)
+
+        val ogSiteName = OG_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val rawTitle = HTML_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1).orEmpty()
+            .replace(WHITESPACE_REGEX, " ")
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .trim()
+        val cleanTitle = ogSiteName.ifBlank {
+            rawTitle.substringBefore(" - ").substringBefore("_").substringBefore("|").trim()
+        }.take(40).ifBlank { finalHost }
+
+        // Detect inline/direct media streams (unescaped \/ from JSON blocks like player_aaaa)
+        val unescapedHtml = html.replace("\\/", "/")
+        val streams = LinkedHashSet<String>()
+        M3U8_URL_REGEX.findAll(unescapedHtml).take(4).forEach { streams.add(it.value) }
+        MP4_URL_REGEX.findAll(unescapedHtml).take(3).forEach { streams.add(it.value) }
+        PLAYER_AAAA_URL_REGEX.find(unescapedHtml)?.groupValues?.getOrNull(1)?.trim()?.let { rawP ->
+            if (rawP.startsWith("http", ignoreCase = true)) streams.add(rawP)
+        }
+
+        // Detect popular Chinese VOD CMS HTML templates & selectors
+        val (cmsType, listSel, detailSel, searchTpl) = when {
+            html.contains("module-item", ignoreCase = true) ->
+                listOf("苹果CMS v10 (Module模板)", ".module-item", ".module-play-list-link", "$baseOrigin/vodsearch/-------------.html?wd={query}")
+            html.contains("stui-vodlist", ignoreCase = true) ->
+                listOf("苹果CMS (Stui模板)", ".stui-vodlist__box", ".stui-content__playlist a", "$baseOrigin/index.php/vod/search.html?wd={query}")
+            html.contains("myui-vodlist", ignoreCase = true) ->
+                listOf("苹果CMS (MyUI模板)", ".myui-vodlist__box", ".myui-content__list a", "$baseOrigin/index.php/vod/search.html?wd={query}")
+            html.contains("hl-list-item", ignoreCase = true) ->
+                listOf("苹果CMS (海螺模板)", ".hl-list-item", ".hl-plays-list a", "$baseOrigin/index.php/vod/search.html?wd={query}")
+            html.contains("fed-list-item", ignoreCase = true) ->
+                listOf("苹果CMS (大橙/Fed模板)", ".fed-list-item", ".fed-play-item a", "$baseOrigin/index.php/vod/search.html?wd={query}")
+            html.contains("vod_play_url", ignoreCase = true) || html.contains("api.php/provide/vod", ignoreCase = true) ->
+                listOf("标准采集站 JSON API", "json:list", "json:vod_play_url", "$baseOrigin/api.php/provide/vod/?ac=detail&wd={query}")
+            html.contains("<article", ignoreCase = true) ->
+                listOf("通用文章/影视模板", "article a[href]", "video source, iframe[src]", "$baseOrigin/?s={query}")
+            else ->
+                listOf("通用 HTML 影视站", "a[href*=/vod/], a[href*=/detail/], .video-item", "a[href*=/play/], video, iframe", "$baseOrigin/search?wd={query}")
+        }
+
+        // Fast CMS JSON API probe (checks /api.php/provide/vod and /api.php/provide/vod/at/json)
+        var verifiedCmsUrl = ""
+        val cmsCandidates = if (currentUrl.contains("api.php/provide/vod", ignoreCase = true)) {
+            listOf(stripCmsQueryParam(currentUrl))
+        } else {
+            listOf(
+                "$baseOrigin/api.php/provide/vod/",
+                "$baseOrigin/api.php/provide/vod/at/json/",
+            )
+        }
+        if (!hasCf) {
+            for (cand in cmsCandidates) {
+                var cConn: HttpURLConnection? = null
+                try {
+                    val probeUrl = if (cand.contains("?")) "$cand&ac=list&pg=1" else "$cand?ac=list&pg=1"
+                    cConn = ProxyRouter.openConnection(URL(probeUrl), useProxy)
+                    cConn.requestMethod = "GET"
+                    cConn.connectTimeout = 3500
+                    cConn.readTimeout = 4500
+                    cConn.setRequestProperty("Accept", "application/json,*/*")
+                    cConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+                    if (cConn.responseCode in 200..299) {
+                        val txt = readBoundedUtf8(cConn.inputStream, 64 * 1024).trim()
+                        if (txt.startsWith("{") && (txt.contains("\"list\"") || txt.contains("\"vod_name\""))) {
+                            verifiedCmsUrl = cand
+                            break
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        cConn?.disconnect()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+
+        val hints = ArrayList<String>(6)
+        if (verifiedCmsUrl.isNotEmpty()) hints.add("CMS接口直连")
+        if (streams.isNotEmpty()) hints.add("发现${streams.size}条媒体流")
+        if (cmsType.isNotEmpty()) hints.add(cmsType)
+        if (hasCf) hints.add("Cloudflare拦截")
+        if (httpCode in 200..299) hints.add("HTTP $httpCode")
+
+        val extractedOk = (httpCode in 200..299 && !hasCf) || verifiedCmsUrl.isNotEmpty() || streams.isNotEmpty()
+        val ruleCount = (if (listSel.isNotBlank()) 1 else 0) +
+            (if (detailSel.isNotBlank()) 1 else 0) +
+            (if (searchTpl.isNotBlank()) 1 else 0) +
+            (if (verifiedCmsUrl.isNotEmpty()) 1 else 0) +
+            (if (streams.isNotEmpty()) 1 else 0)
+
+        val siteJson = if (extractedOk) {
+            val rulesJson = JSONObject().apply {
+                put("listSelector", listSel)
+                put("detailSelector", detailSel)
+                put("searchUrlTemplate", searchTpl)
+                put("cmsType", cmsType)
+                if (streams.isNotEmpty()) {
+                    put("sampleStreamUrl", streams.first())
+                }
+            }
+            JSONObject().apply {
+                put("id", "site-" + UUID.randomUUID().toString().take(8))
+                put("name", cleanTitle)
+                put("baseUrl", baseOrigin)
+                put("url", baseOrigin)
+                put("enabled", true)
+                put("useProxy", useProxy)
+                put("playableVerified", verifiedCmsUrl.isNotEmpty() || streams.isNotEmpty())
+                put("rules", rulesJson)
+                put("ruleCount", ruleCount)
+                if (verifiedCmsUrl.isNotEmpty()) {
+                    put("cmsApiUrl", verifiedCmsUrl)
+                }
+            }
+        } else {
+            null
+        }
+
+        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+        val msg = when {
+            verifiedCmsUrl.isNotEmpty() -> "已识别 CMS 采集接口，可直接免 WebView 搜片 (${latency}ms)"
+            streams.isNotEmpty() -> "已提取规则并发现 ${streams.size} 条媒体流 (${latency}ms)"
+            hasCf -> "触发 Cloudflare 验证，建议开启代理或使用浏览器嗅探 (${latency}ms)"
+            extractedOk -> "已识别 $cmsType 规则模板 (${latency}ms)"
+            else -> "提取失败 (HTTP $httpCode · ${latency}ms)"
+        }
+        return NativeAutoExtractResult(
+            ok = extractedOk,
+            url = startUrl,
+            finalUrl = currentUrl,
+            siteName = cleanTitle,
+            host = finalHost,
+            cmsApiUrl = verifiedCmsUrl,
+            cmsType = cmsType,
+            listSelector = listSel,
+            detailSelector = detailSel,
+            searchUrlTemplate = searchTpl,
+            detectedStreams = streams.toList(),
+            hints = hints,
+            hasCloudflare = hasCf,
+            latencyMs = latency,
+            ruleCount = ruleCount,
+            message = msg,
+            siteJson = siteJson,
+        )
+    }
+
+    /**
+     * Concurrent pure-native Auto-Pipeline: extracts rules across a batch of URLs (3 workers),
+     * optionally saves new sites into the active workspace, and records extracted sites into memory.
+     */
+    fun runAutoPipelineBatch(
+        context: Context,
+        workspaceId: String,
+        urls: List<String>,
+        useProxy: Boolean,
+        autoSaveToWorkspace: Boolean = true,
+        onProgress: (done: Int, total: Int, latest: NativeAutoExtractResult) -> Unit = { _, _, _ -> },
+    ): NativeAutoPipelineSummary {
+        val cleanUrls = urls.mapNotNull { u -> normalizeHttpUrlInput(u).takeIf { it.isNotEmpty() } }
+            .distinct()
+            .take(30)
+        if (cleanUrls.isEmpty()) {
+            return NativeAutoPipelineSummary(0, 0, 0, 0, 0, emptyList(), null)
+        }
+        val pool = Executors.newFixedThreadPool(minOf(3, cleanUrls.size))
+        val results = ArrayList<NativeAutoExtractResult>(cleanUrls.size)
+        try {
+            val futures = cleanUrls.map { u ->
+                pool.submit(Callable { autoExtractSiteRules(u, useProxy) })
+            }
+            var done = 0
+            for (f in futures) {
+                val res = try {
+                    f.get(18L, TimeUnit.SECONDS)
+                } catch (t: Throwable) {
+                    NativeAutoExtractResult(ok = false, url = "", message = "任务超时：${t.message ?: "timeout"}")
+                }
+                results.add(res)
+                done++
+                try {
+                    onProgress(done, cleanUrls.size, res)
+                } catch (_: Throwable) {
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val okItems = results.filter { it.ok && it.siteJson != null }
+        var addedCount = 0
+        var memorySaved = 0
+        var updatedSnap: NativeAppSnapshot? = null
+
+        if (okItems.isNotEmpty()) {
+            synchronized(ioLock) {
+                val snap = loadSnapshot(context)
+                // 1) Upsert into Site Memory
+                val memArr = JSONArray()
+                val existingMemMap = LinkedHashMap<String, JSONObject>()
+                for (m in snap.memoryRecords) {
+                    existingMemMap[m.host.lowercase(Locale.US)] = copyJsonObject(m.rawJson)
+                }
+                val nowIso = formatIsoUtc(System.currentTimeMillis())
+                for (r in okItems) {
+                    val hKey = r.host.lowercase(Locale.US)
+                    if (hKey.isEmpty()) continue
+                    val recObj = existingMemMap[hKey] ?: JSONObject()
+                    recObj.put("host", r.host)
+                    recObj.put("siteName", r.siteName.ifBlank { r.host })
+                    recObj.put("category", r.cmsType.ifBlank { "自动提取" })
+                    recObj.put("playableVerified", r.cmsApiUrl.isNotEmpty() || r.detectedStreams.isNotEmpty())
+                    recObj.put("searchVerified", r.cmsApiUrl.isNotEmpty() || r.searchUrlTemplate.isNotEmpty())
+                    recObj.put("useProxy", useProxy)
+                    recObj.put("updatedAt", nowIso)
+                    if (r.cmsApiUrl.isNotEmpty()) recObj.put("cmsApiUrl", r.cmsApiUrl)
+                    existingMemMap[hKey] = recObj
+                    memorySaved++
+                }
+                for (v in existingMemMap.values) memArr.put(v)
+                writeText(File(dir(context), FILE_MEMORY), memArr.toString())
+
+                // 2) Optionally save extracted sites into target workspace (host-deduped)
+                if (autoSaveToWorkspace && workspaceId.isNotBlank()) {
+                    val targetWs = snap.workspaces.firstOrNull { it.id == workspaceId }
+                    if (targetWs != null) {
+                        val existingHosts = HashSet<String>(targetWs.sites.size)
+                        targetWs.sites.forEach { s ->
+                            val h = s.host.lowercase(Locale.US)
+                            if (h.isNotEmpty()) existingHosts.add(h)
+                        }
+                        val addedItems = ArrayList<NativeSiteItem>()
+                        for (r in okItems) {
+                            val sj = r.siteJson ?: continue
+                            val h = r.host.lowercase(Locale.US)
+                            if (targetWs.sites.size + addedItems.size >= MAX_SITES_PER_WORKSPACE) break
+                            if (h.isNotEmpty() && !existingHosts.add(h)) continue
+                            parseSingleSiteItem(sj)?.let {
+                                addedItems.add(it)
+                                addedCount++
+                            }
+                        }
+                        if (addedItems.isNotEmpty()) {
+                            val nextWorkspaces = snap.workspaces.map { ws ->
+                                if (ws.id == workspaceId) ws.copy(sites = addedItems + ws.sites) else ws
+                            }
+                            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+                        }
+                    }
+                }
+                cachedSnapshot = null
+                updatedSnap = loadSnapshot(context, forceReload = true)
+            }
+            appendLog("INFO", "PIPE", "自动提取流水线完成：成功 ${okItems.size}/${cleanUrls.size}，入库 $addedCount 站，写入记忆 $memorySaved 条")
+        }
+
+        return NativeAutoPipelineSummary(
+            totalUrls = cleanUrls.size,
+            extractedCount = okItems.size,
+            addedToWorkspaceCount = addedCount,
+            memorySavedCount = memorySaved,
+            failedCount = cleanUrls.size - okItems.size,
+            items = results,
+            snapshot = updatedSnap,
         )
     }
 
@@ -3850,6 +4760,38 @@ object NativeStore {
             appendLog("INFO", "FAV", "已清空全部收藏")
             return emptyList()
         }
+    }
+
+    /** Formats favorites into a clean shareable plain-text list. */
+    fun buildFavoritesShareText(favorites: List<NativeFavoriteItem>): String {
+        if (favorites.isEmpty()) return ""
+        return buildString {
+            append("【云流源工坊 · 我的收藏片单（共 ")
+            append(favorites.size)
+            append(" 部）】\n")
+            favorites.forEachIndexed { idx, fav ->
+                append(idx + 1)
+                append(". ")
+                append(fav.title)
+                val meta = listOfNotNull(
+                    fav.siteName.takeIf { it.isNotBlank() },
+                    fav.typeName.takeIf { it.isNotBlank() },
+                    fav.year.takeIf { it.isNotBlank() },
+                    if (fav.episodeCount > 1) "${fav.episodeCount}集" else null,
+                ).joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    append(" [")
+                    append(meta)
+                    append("]")
+                }
+                val link = fav.streamUrl.ifBlank { fav.baseUrl }
+                if (link.isNotBlank()) {
+                    append("\n   ")
+                    append(link)
+                }
+                append('\n')
+            }
+        }.trimEnd()
     }
 
     /** Formats favorites into a clean shareable plain-text list. */

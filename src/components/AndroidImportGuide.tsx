@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 29）</span>
+              <span>纯原生无 WebView 界面（Phase 30）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              新增首页「继续观看」极速续播卡、站点排序与置顶、收藏片单排序与复制/分享、统一备份含收藏与播放偏好，以及播放器 0.5× 慢放/倍速直选/快捷跳转与流重连刷新。
+              新增纯原生自动提取与批量流水线、应用内 APK 更新下载与直装、CloudStream Kotlin Provider 源码生成与整库 ZIP 导出，以及观看历史批量多选管理与独立历史导出。
             </p>
           </div>
           <button
