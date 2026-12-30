@@ -8690,6 +8690,10 @@ private data class CrashItemUi(
     val timestamp: String,
     val source: String,
     val level: String,
+    val errorCode: String,
+    val categoryLabel: String,
+    val rootLocation: String,
+    val rootCause: String,
     val title: String,
     val message: String,
     val stack: String,
@@ -8705,7 +8709,7 @@ private fun NativeCrashLogsDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var entries by remember { mutableStateOf<List<CrashItemUi>>(emptyList()) }
-    var expandedId by remember { mutableStateOf<String?>(null) }
+    var expandedStackId by remember { mutableStateOf<String?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
     var sourceFilter by remember { mutableStateOf("all") }
 
@@ -8716,15 +8720,29 @@ private fun NativeCrashLogsDialog(
             val list = ArrayList<CrashItemUi>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                val src = obj.optString("source", "native")
+                val ttl = obj.optString("title", "未命名异常")
+                val msg = obj.optString("message", "")
+                val stk = obj.optString("stack", "")
+                val savedCode = obj.optString("errorCode", "")
+                val diag = if (savedCode.isBlank()) {
+                    CrashLogManager.analyzeCrash(src, ttl, msg, stk)
+                } else {
+                    null
+                }
                 list.add(
                     CrashItemUi(
                         id = obj.optString("id", "crash_$i"),
                         timestamp = obj.optString("timestamp", ""),
-                        source = obj.optString("source", "native"),
+                        source = src,
                         level = obj.optString("level", "error"),
-                        title = obj.optString("title", "未命名异常"),
-                        message = obj.optString("message", ""),
-                        stack = obj.optString("stack", ""),
+                        errorCode = savedCode.ifBlank { diag?.errorCode ?: "SF-9000" },
+                        categoryLabel = obj.optString("categoryLabel", "").ifBlank { diag?.categoryLabel ?: "运行时异常" },
+                        rootLocation = obj.optString("rootLocation", "").ifBlank { diag?.rootLocation ?: "" },
+                        rootCause = obj.optString("rootCause", "").ifBlank { diag?.rootCause ?: msg.ifBlank { ttl } },
+                        title = ttl,
+                        message = msg,
+                        stack = stk,
                         thread = obj.optString("thread", ""),
                         device = obj.optString("device", ""),
                         appVersion = obj.optString("appVersion", ""),
@@ -8734,7 +8752,6 @@ private fun NativeCrashLogsDialog(
             list
         }
         entries = loaded
-        expandedId = loaded.firstOrNull()?.id
     }
 
     val filteredEntries = remember(entries, sourceFilter) {
@@ -8746,48 +8763,61 @@ private fun NativeCrashLogsDialog(
         }
     }
 
-    fun formatSingle(e: CrashItemUi): String = buildString {
-        append("[${e.level.uppercase(Locale.US)}] ${e.title}\n")
-        append("时间: ${e.timestamp} | 来源: ${e.source} | 版本: ${e.appVersion}\n")
-        if (e.device.isNotBlank()) append("设备: ${e.device}\n")
-        if (e.thread.isNotBlank()) append("线程: ${e.thread}\n")
-        if (e.message.isNotBlank()) append("详情: ${e.message}\n")
-        if (e.stack.isNotBlank()) append("堆栈:\n${e.stack}")
+    fun formatCompact(e: CrashItemUi): String = CrashLogManager.formatCompactDigest(
+        e.errorCode,
+        e.categoryLabel,
+        e.rootLocation,
+        e.rootCause,
+        e.appVersion,
+        e.device,
+    )
+
+    fun formatFull(e: CrashItemUi): String = buildString {
+        append(formatCompact(e)).append("\n")
+        append("时间: ${e.timestamp} | 来源: ${e.source}")
+        if (e.thread.isNotBlank()) append(" | 线程: ${e.thread}")
+        append("\n原始标题: ${e.title}\n")
+        if (e.stack.isNotBlank()) append("完整堆栈:\n${e.stack}")
     }.trim()
 
-    val fullText = remember(filteredEntries) {
+    val compactAllText = remember(filteredEntries) {
         if (filteredEntries.isEmpty()) "暂无异常崩溃日志。"
-        else filteredEntries.joinToString("\n\n----------------------------------------\n\n") { formatSingle(it) }
+        else filteredEntries.joinToString("\n\n") { formatCompact(it) }
+    }
+
+    val fullAllText = remember(filteredEntries) {
+        if (filteredEntries.isEmpty()) "暂无异常崩溃日志。"
+        else filteredEntries.joinToString("\n\n----------------------------------------\n\n") { formatFull(it) }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StreamForgeLightColors.White,
         title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(
-                    text = "原生异常日志 (${filteredEntries.size}/${entries.size})",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = "异常诊断日志 (${filteredEntries.size}/${entries.size})",
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Slate900,
                 )
                 Text(
-                    text = "已自动脱敏令牌与 Cookie · 点击卡片展开/折叠详情",
+                    text = "已生成精简错误码 (SF-XXXX) 与精准定位行号 · 完整堆栈默认折叠",
                     fontSize = 10.sp,
-                    color = StreamForgeLightColors.Emerald700,
+                    color = StreamForgeLightColors.Slate500,
                 )
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (entries.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val tabs = listOf(
                             "all" to "全部 (${entries.size})",
-                            "crash" to "原生崩溃",
+                            "crash" to "严重崩溃",
                             "player" to "播放器",
                             "subtitle" to "字幕引擎",
                         )
@@ -8796,14 +8826,15 @@ private fun NativeCrashLogsDialog(
                             Surface(
                                 color = if (selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate50,
                                 border = BorderStroke(1.dp, if (selected) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200),
-                                shape = RoundedCornerShape(7.dp),
+                                shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.clickable { sourceFilter = key },
                             ) {
                                 Text(
                                     text = label,
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                     color = if (selected) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate600,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                 )
                             }
                         }
@@ -8817,7 +8848,7 @@ private fun NativeCrashLogsDialog(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = if (entries.isEmpty()) "暂无崩溃或严重错误记录。" else "当前筛选条件下无匹配日志。",
+                            text = if (entries.isEmpty()) "暂无崩溃或严重错误记录，运行状态良好。" else "当前筛选条件下无匹配日志。",
                             fontSize = 12.sp,
                             color = StreamForgeLightColors.Slate500,
                             modifier = Modifier.padding(16.dp),
@@ -8827,80 +8858,159 @@ private fun NativeCrashLogsDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 300.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                            .heightIn(max = 340.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         itemsIndexed(filteredEntries, key = { _, item -> item.id }) { _, item ->
-                        val isExpanded = expandedId == item.id
-                        val isFatal = item.level.equals("fatal", ignoreCase = true) || item.source.contains("crash", ignoreCase = true)
-                        Surface(
-                            color = if (isFatal) StreamForgeLightColors.Rose50 else StreamForgeLightColors.Slate50,
-                            border = BorderStroke(1.dp, if (isFatal) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Slate200),
-                            shape = RoundedCornerShape(9.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { expandedId = if (isExpanded) null else item.id },
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(9.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            val isStackOpen = expandedStackId == item.id
+                            val isFatal = item.level.equals("fatal", ignoreCase = true) || item.source.contains("crash", ignoreCase = true)
+                            Surface(
+                                color = if (isFatal) StreamForgeLightColors.Rose50 else StreamForgeLightColors.Slate50,
+                                border = BorderStroke(1.dp, if (isFatal) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(11.dp),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(
-                                        text = item.level.uppercase(Locale.US),
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isFatal) StreamForgeLightColors.Rose700 else StreamForgeLightColors.Amber700,
-                                    )
-                                    Text(
-                                        text = item.timestamp.take(19).replace('T', ' '),
-                                        fontSize = 9.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = StreamForgeLightColors.Slate500,
-                                    )
-                                }
-                                Text(
-                                    text = item.title,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = StreamForgeLightColors.Slate900,
-                                    maxLines = if (isExpanded) 4 else 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (isExpanded) {
-                                    Surface(
-                                        color = StreamForgeLightColors.Slate900,
-                                        shape = RoundedCornerShape(7.dp),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Text(
-                                            text = buildString {
-                                                if (item.message.isNotBlank()) append(item.message)
-                                                if (item.stack.isNotBlank()) {
-                                                    if (isNotEmpty()) append("\n\n")
-                                                    append(item.stack)
-                                                }
-                                            }.ifBlank { "无堆栈详情" },
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 9.5.sp,
-                                            lineHeight = 13.sp,
-                                            color = Color(0xFFE2E8F0),
-                                            modifier = Modifier.padding(8.dp),
-                                        )
-                                    }
+                                    // Top row: Structured Error Code Pill + Category + Time
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        TextButton(
-                                            onClick = { copyPlainText(context, "单条异常报告", formatSingle(item)) },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.weight(1f),
                                         ) {
-                                            Text("复制此条", fontSize = 11.sp, color = StreamForgeLightColors.Blue700)
+                                            Surface(
+                                                color = if (isFatal) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Amber500,
+                                                shape = RoundedCornerShape(6.dp),
+                                            ) {
+                                                Text(
+                                                    text = item.errorCode,
+                                                    fontSize = 10.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                            Text(
+                                                text = item.categoryLabel,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = StreamForgeLightColors.Slate900,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Text(
+                                            text = item.timestamp.take(19).replace('T', ' ').takeLast(14),
+                                            fontSize = 9.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = StreamForgeLightColors.Slate500,
+                                        )
+                                    }
+
+                                    // Exact source location chip (File.kt:line)
+                                    if (item.rootLocation.isNotBlank()) {
+                                        Surface(
+                                            color = StreamForgeLightColors.White,
+                                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                            shape = RoundedCornerShape(6.dp),
+                                        ) {
+                                            Text(
+                                                text = "定位: ${item.rootLocation}",
+                                                fontSize = 10.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Blue700,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                                            )
+                                        }
+                                    }
+
+                                    // Concise 2-line root cause summary
+                                    Text(
+                                        text = item.rootCause.ifBlank { item.title },
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.5.sp,
+                                        color = StreamForgeLightColors.Slate700,
+                                        maxLines = if (isStackOpen) 4 else 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+
+                                    // Action bar: Copy Compact Code / Toggle Raw Stack / Copy Full
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Surface(
+                                                color = StreamForgeLightColors.Blue600,
+                                                shape = RoundedCornerShape(7.dp),
+                                                modifier = Modifier.clickable {
+                                                    copyPlainText(context, "精简错误码", formatCompact(item))
+                                                },
+                                            ) {
+                                                Text(
+                                                    text = "复制简码",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                            Surface(
+                                                color = StreamForgeLightColors.White,
+                                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                                shape = RoundedCornerShape(7.dp),
+                                                modifier = Modifier.clickable {
+                                                    copyPlainText(context, "完整异常堆栈", formatFull(item))
+                                                },
+                                            ) {
+                                                Text(
+                                                    text = "复制完整",
+                                                    fontSize = 10.5.sp,
+                                                    color = StreamForgeLightColors.Slate700,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                )
+                                            }
+                                        }
+                                        if (item.stack.isNotBlank()) {
+                                            Text(
+                                                text = if (isStackOpen) "收起堆栈 ▲" else "查看堆栈 ▼",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Slate600,
+                                                modifier = Modifier
+                                                    .clickable { expandedStackId = if (isStackOpen) null else item.id }
+                                                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+
+                                    // Collapsible raw stack block (hidden by default for clean readability)
+                                    if (isStackOpen && item.stack.isNotBlank()) {
+                                        Surface(
+                                            color = StreamForgeLightColors.Slate900,
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = item.stack,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 9.sp,
+                                                lineHeight = 12.5.sp,
+                                                color = Color(0xFFE2E8F0),
+                                                modifier = Modifier.padding(8.dp),
+                                            )
                                         }
                                     }
                                 }
@@ -8908,7 +9018,6 @@ private fun NativeCrashLogsDialog(
                         }
                     }
                 }
-            }
             }
         },
         confirmButton = {
@@ -8922,7 +9031,7 @@ private fun NativeCrashLogsDialog(
                                 scope.launch {
                                     withContext(Dispatchers.IO) { CrashLogManager.clearLogs(context) }
                                     entries = emptyList()
-                                    expandedId = null
+                                    expandedStackId = null
                                     confirmClear = false
                                     Toast.makeText(context, "异常日志已清空", Toast.LENGTH_SHORT).show()
                                 }
@@ -8941,23 +9050,29 @@ private fun NativeCrashLogsDialog(
                             try {
                                 val share = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "StreamForge 异常诊断报告")
-                                    putExtra(Intent.EXTRA_TEXT, fullText)
+                                    putExtra(Intent.EXTRA_SUBJECT, "StreamForge 精简诊断报告")
+                                    putExtra(Intent.EXTRA_TEXT, compactAllText)
                                 }
-                                context.startActivity(Intent.createChooser(share, "分享异常日志"))
+                                context.startActivity(Intent.createChooser(share, "分享诊断简码"))
                             } catch (_: Throwable) {
-                                copyPlainText(context, "全部异常报告", fullText)
+                                copyPlainText(context, "诊断简码", compactAllText)
                             }
                         }
                     ) {
-                        Text("分享", fontSize = 11.5.sp, color = StreamForgeLightColors.Emerald700)
+                        Text("分享简码", fontSize = 11.5.sp, color = StreamForgeLightColors.Emerald700)
+                    }
+                    TextButton(
+                        onClick = { copyPlainText(context, "完整异常报告", fullAllText) },
+                    ) {
+                        Text("全量", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate600)
                     }
                 }
                 Button(
-                    onClick = { copyPlainText(context, "全部异常报告", fullText) },
+                    onClick = { copyPlainText(context, "精简诊断报告", compactAllText) },
                     colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
-                    Text("复制全部", fontSize = 11.5.sp)
+                    Text("复制简码", fontSize = 11.5.sp)
                 }
             }
         },

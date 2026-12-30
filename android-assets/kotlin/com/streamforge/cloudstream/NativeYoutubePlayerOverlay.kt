@@ -195,6 +195,9 @@ fun NativeYoutubePlayerOverlay(
     var videoHeight by remember { mutableIntStateOf(9) }
     var controlsVisible by remember { mutableStateOf(true) }
     var hudTick by remember { mutableIntStateOf(0) }
+    var currentPlaybackSpeed by remember {
+        mutableFloatStateOf(playerPrefs.playbackSpeed.coerceIn(0.5f, 2.0f))
+    }
     var isSpeedBoost2x by remember { mutableStateOf(false) }
     var seekFeedback by remember { mutableStateOf<Triple<String, Int, Long>?>(null) } // side, totalDeltaSec, pulseId
     var edgeScrubbing by remember { mutableStateOf(false) }
@@ -321,7 +324,7 @@ fun NativeYoutubePlayerOverlay(
         try {
             val ms = buildYoutubeMediaSource(s, stripReferer)
             exoPlayer.setSeekParameters(if (s.isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            exoPlayer.setPlaybackSpeed(latestPrefs.playbackSpeed.coerceIn(0.5f, 2.0f))
+            exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
             exoPlayer.volume = if (isMuted) 0f else 1f
             exoPlayer.setMediaSource(ms)
             if (s.startPositionMs > 0L) {
@@ -367,9 +370,14 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
-    // Sync subtitle preferences when returning from ASR settings
+    // Sync subtitle & speed preferences when returning from settings/fullscreen
     LaunchedEffect(playerPrefs) {
         applySubtitleEngineConfig(playerPrefs)
+        val nextSpeed = playerPrefs.playbackSpeed.coerceIn(0.5f, 2.0f)
+        if (!isSpeedBoost2x && abs(currentPlaybackSpeed - nextSpeed) > 0.01f) {
+            currentPlaybackSpeed = nextSpeed
+            exoPlayer.setPlaybackSpeed(nextSpeed)
+        }
     }
 
     // Attach ExoPlayer listeners & cleanup cleanly on dispose
@@ -677,9 +685,18 @@ fun NativeYoutubePlayerOverlay(
                     },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
+                    val titleMetaLine = remember(session.siteName, videoWidth, videoHeight, session.isHls) {
+                        buildList {
+                            if (session.siteName.isNotBlank()) add(session.siteName)
+                            if (videoWidth > 16 && videoHeight > 16) add("${videoWidth}×${videoHeight}")
+                            add(if (session.isHls) "HLS" else "MP4")
+                            add("点击详情 · 下拉全屏")
+                        }.joinToString(" · ")
+                    }
                     NativeVideoTitleInfoCard(
                         title = session.title.ifBlank { session.baseTitle },
                         episodeBadge = session.episodeLabel,
+                        subtitleMeta = titleMetaLine,
                         drawerOpen = detailDrawerOpen,
                         onToggleDrawer = {
                             if (sheetInteractive) detailDrawerOpen = !detailDrawerOpen
@@ -833,7 +850,7 @@ fun NativeYoutubePlayerOverlay(
                                 boostJob?.cancel()
                                 if (gestureMode == "boost2x" || isSpeedBoost2x) {
                                     isSpeedBoost2x = false
-                                    exoPlayer.setPlaybackSpeed(latestPrefs.playbackSpeed.coerceIn(0.5f, 2.0f))
+                                    exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
                                 } else if (gestureMode == "yt_pull") {
                                     isYtDragging = false
                                     val f = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
@@ -1296,6 +1313,17 @@ fun NativeYoutubePlayerOverlay(
                         ),
                 ) {
                     if (!isMiniSettled) {
+                        if (!isPortraitFsActive) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(top = 7.dp)
+                                    .width(34.dp)
+                                    .height(3.5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.50f)),
+                            )
+                        }
                         // Top bar inside docked / portrait-fullscreen video
                         Row(
                             modifier = Modifier
@@ -1516,8 +1544,39 @@ fun NativeYoutubePlayerOverlay(
                                 }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
+                                    val speedLabel = if (abs(currentPlaybackSpeed - 1.0f) < 0.01f) {
+                                        "1.0x"
+                                    } else {
+                                        String.format(Locale.US, "%.2fx", currentPlaybackSpeed)
+                                            .replace("0x", "x")
+                                    }
+                                    Surface(
+                                        color = if (abs(currentPlaybackSpeed - 1.0f) > 0.01f) {
+                                            Color(0x5538BDF8)
+                                        } else {
+                                            Color.White.copy(alpha = 0.14f)
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.clickable {
+                                            val steps = listOf(1.0f, 1.25f, 1.5f, 2.0f, 0.75f)
+                                            val curIdx = steps.indexOfFirst { abs(it - currentPlaybackSpeed) < 0.05f }
+                                            val nextSpd = steps[(curIdx + 1) % steps.size]
+                                            currentPlaybackSpeed = nextSpd
+                                            exoPlayer.setPlaybackSpeed(nextSpd)
+                                            hudTick++
+                                        },
+                                    ) {
+                                        Text(
+                                            text = speedLabel,
+                                            fontSize = 10.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
                                     Surface(
                                         color = Color.White.copy(alpha = 0.14f),
                                         shape = RoundedCornerShape(999.dp),

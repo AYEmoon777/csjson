@@ -161,14 +161,23 @@ public final class CrashLogManager {
             try {
                 JSONArray existing = readArrayUnsafe(ctx);
                 JSONObject entry = new JSONObject();
+                String safeTitle = truncate(sanitizeSecrets(title), 160);
+                String safeMsg = truncate(sanitizeSecrets(message), MAX_MSG_CHARS);
+                String safeStack = truncate(sanitizeSecrets(stack), MAX_STACK_CHARS);
+                DiagnosticInfo diag = analyzeCrash(safeSource, safeTitle, safeMsg, safeStack);
+
                 entry.put("id", "an-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 6));
                 entry.put("timestamp", formatIsoNow());
                 entry.put("timestampMs", System.currentTimeMillis());
-                entry.put("source", source != null && !source.isEmpty() ? source : "native_crash");
-                entry.put("level", level != null && !level.isEmpty() ? level : "fatal");
-                entry.put("title", truncate(sanitizeSecrets(title), 160));
-                entry.put("message", truncate(sanitizeSecrets(message), MAX_MSG_CHARS));
-                entry.put("stack", truncate(sanitizeSecrets(stack), MAX_STACK_CHARS));
+                entry.put("source", safeSource);
+                entry.put("level", safeLevel);
+                entry.put("errorCode", diag.errorCode);
+                entry.put("categoryLabel", diag.categoryLabel);
+                entry.put("rootLocation", diag.rootLocation);
+                entry.put("rootCause", diag.rootCause);
+                entry.put("title", safeTitle);
+                entry.put("message", safeMsg);
+                entry.put("stack", safeStack);
                 entry.put("thread", threadName != null ? threadName : Thread.currentThread().getName());
                 entry.put("device", buildDeviceSummary());
                 entry.put("appVersion", getAppVersion(ctx));
@@ -331,5 +340,179 @@ public final class CrashLogManager {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
         return sdf.format(new Date());
+    }
+
+    /**
+     * Compact structured diagnostic summary derived from raw exception + stack trace:
+     * - errorCode: deterministic SF-XXXX code (Module + ExceptionType + 2-digit LocationHash)
+     * - categoryLabel: short Chinese fault category
+     * - rootLocation: innermost app source frame (e.g. NativeParityEngines.kt:74)
+     * - rootCause: deepest Caused-by exception message
+     */
+    public static final class DiagnosticInfo {
+        public final String errorCode;
+        public final String categoryLabel;
+        public final String rootLocation;
+        public final String rootCause;
+
+        public DiagnosticInfo(String errorCode, String categoryLabel, String rootLocation, String rootCause) {
+            this.errorCode = errorCode != null ? errorCode : "SF-9000";
+            this.categoryLabel = categoryLabel != null ? categoryLabel : "运行时异常";
+            this.rootLocation = rootLocation != null ? rootLocation : "";
+            this.rootCause = rootCause != null ? rootCause : "";
+        }
+    }
+
+    public static DiagnosticInfo analyzeCrash(String source, String title, String message, String stack) {
+        String sSrc = source != null ? source.toLowerCase(Locale.US) : "";
+        String sTitle = title != null ? title : "";
+        String sMsg = message != null ? message : "";
+        String sStack = stack != null ? stack : "";
+        String combinedLower = (sSrc + " " + sTitle + " " + sMsg + " " + sStack).toLowerCase(Locale.US);
+
+        // 1. Extract deepest "Caused by:" line if present
+        String rootCause = "";
+        if (!sStack.isEmpty()) {
+            String[] lines = sStack.split("\\r?\\n");
+            for (String rawLine : lines) {
+                String trimmed = rawLine.trim();
+                if (trimmed.startsWith("Caused by:")) {
+                    rootCause = trimmed.substring("Caused by:".length()).trim();
+                }
+            }
+            if (rootCause.isEmpty() && lines.length > 0) {
+                rootCause = lines[0].trim();
+            }
+        }
+        if (rootCause.isEmpty()) {
+            rootCause = !sMsg.isEmpty() ? sMsg : sTitle;
+        }
+        if (rootCause.length() > 220) {
+            rootCause = rootCause.substring(0, 220) + "...";
+        }
+
+        // 2. Extract innermost app-owned frame (File.kt:123 or File.java:123)
+        // Prefer frames inside the deepest Caused-by block first, then fallback to first app frame.
+        String rootLocation = extractAppLocation(sStack);
+
+        // 3. Module digit (1=Core/UI, 2=Network/Extractor, 3=Player, 4=Subtitle/ASR, 5=Store/Sync, 6=PiP/Browser, 9=Other)
+        int modDigit = 9;
+        String locLower = rootLocation.toLowerCase(Locale.US);
+        if (sSrc.contains("subtitle") || sSrc.contains("asr") || locLower.contains("subtitle") || locLower.contains("asr") || locLower.contains("sherpa")) {
+            modDigit = 4;
+        } else if (sSrc.contains("pip") || sSrc.contains("browser") || sSrc.contains("webview") || sSrc.contains("plugin") || locLower.contains("pip") || locLower.contains("browser")) {
+            modDigit = 6;
+        } else if (sSrc.contains("player") || locLower.contains("player") || locLower.contains("youtube") || combinedLower.contains("media3") || combinedLower.contains("exoplayer")) {
+            modDigit = 3;
+        } else if (sSrc.contains("store") || locLower.contains("store") || locLower.contains("keystore") || combinedLower.contains("sharedpreferences") || combinedLower.contains("jsonexception")) {
+            modDigit = 5;
+        } else if (combinedLower.contains("http") || combinedLower.contains("socket") || combinedLower.contains("ssl") || combinedLower.contains("proxy") || locLower.contains("extractor") || locLower.contains("parity")) {
+            modDigit = 2;
+        } else if (sSrc.contains("native_crash") || locLower.contains("mainactivity") || combinedLower.contains("compose")) {
+            modDigit = 1;
+        }
+
+        // 4. Fault type digit + concise Chinese label
+        String rcLower = rootCause.toLowerCase(Locale.US);
+        int typeDigit = 0;
+        String catLabel = "运行时异常";
+        if (rcLower.contains("patternsyntaxexception")) {
+            typeDigit = 1;
+            catLabel = "正则语法异常";
+        } else if (rcLower.contains("jsonexception") || rcLower.contains("numberformatexception") || rcLower.contains("parseexception")) {
+            typeDigit = 1;
+            catLabel = "数据解析异常";
+        } else if (rcLower.contains("nullpointerexception")) {
+            typeDigit = 2;
+            catLabel = "空指针异常";
+        } else if (rcLower.contains("illegalstateexception") || rcLower.contains("illegalargumentexception")) {
+            typeDigit = 2;
+            catLabel = "状态参数异常";
+        } else if (rcLower.contains("exceptionininitializererror") || rcLower.contains("noclassdeffounderror") || rcLower.contains("unsatisfiedlinkerror") || rcLower.contains("nosuchmethoderror")) {
+            typeDigit = 3;
+            catLabel = "模块初始化异常";
+        } else if (rcLower.contains("outofmemoryerror")) {
+            typeDigit = 4;
+            catLabel = "内存不足";
+        } else if (rcLower.contains("timeout") || rcLower.contains("ioexception") || rcLower.contains("unknownhost") || rcLower.contains("ssl") || rcLower.contains("connectexception")) {
+            typeDigit = 5;
+            catLabel = "网络连接异常";
+        } else if (rcLower.contains("securityexception") || rcLower.contains("activitynotfound")) {
+            typeDigit = 6;
+            catLabel = "系统权限或组件异常";
+        } else if (rcLower.contains("indexoutofbounds") || rcLower.contains("concurrentmodification")) {
+            typeDigit = 7;
+            catLabel = "集合越界或并发异常";
+        }
+
+        // 5. Stable 2-digit location fingerprint (00..99)
+        String hashSeed = !rootLocation.isEmpty() ? rootLocation : (sTitle + "|" + rootCause);
+        int hash = 0;
+        for (int i = 0; i < hashSeed.length(); i++) {
+            hash = ((hash * 31) + hashSeed.charAt(i)) & 0x7fffffff;
+        }
+        int suffix = hash % 100;
+        String code = String.format(Locale.US, "SF-%d%d%02d", modDigit, typeDigit, suffix);
+        return new DiagnosticInfo(code, catLabel, rootLocation, rootCause);
+    }
+
+    private static String extractAppLocation(String stack) {
+        if (stack == null || stack.isEmpty()) return "";
+        String[] lines = stack.split("\\r?\\n");
+        String firstOverall = "";
+        String lastCausedByFrame = "";
+        boolean afterCausedBy = false;
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.startsWith("Caused by:")) {
+                afterCausedBy = true;
+                lastCausedByFrame = "";
+                continue;
+            }
+            if (trimmed.contains("com.streamforge.cloudstream.")) {
+                int lp = trimmed.lastIndexOf('(');
+                int rp = trimmed.lastIndexOf(')');
+                if (lp >= 0 && rp > lp + 1) {
+                    String loc = trimmed.substring(lp + 1, rp).trim();
+                    if (!loc.isEmpty() && !"Unknown Source".equals(loc) && !loc.endsWith(":1")) {
+                        if (firstOverall.isEmpty()) firstOverall = loc;
+                        if (afterCausedBy && lastCausedByFrame.isEmpty()) {
+                            lastCausedByFrame = loc;
+                        }
+                    }
+                }
+            }
+        }
+        return !lastCausedByFrame.isEmpty() ? lastCausedByFrame : firstOverall;
+    }
+
+    public static String formatCompactDigest(
+            String errorCode,
+            String categoryLabel,
+            String rootLocation,
+            String rootCause,
+            String appVersion,
+            String device
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[").append(errorCode != null && !errorCode.isEmpty() ? errorCode : "SF-9000").append("] ");
+        sb.append(categoryLabel != null && !categoryLabel.isEmpty() ? categoryLabel : "运行时异常");
+        if (rootLocation != null && !rootLocation.isEmpty()) {
+            sb.append(" · ").append(rootLocation);
+        }
+        if (rootCause != null && !rootCause.isEmpty()) {
+            sb.append("\n根因: ").append(rootCause);
+        }
+        if ((appVersion != null && !appVersion.isEmpty()) || (device != null && !device.isEmpty())) {
+            sb.append("\n环境: ");
+            if (appVersion != null && !appVersion.isEmpty()) {
+                sb.append("v").append(appVersion);
+            }
+            if (device != null && !device.isEmpty()) {
+                if (appVersion != null && !appVersion.isEmpty()) sb.append(" · ");
+                sb.append(device);
+            }
+        }
+        return sb.toString();
     }
 }

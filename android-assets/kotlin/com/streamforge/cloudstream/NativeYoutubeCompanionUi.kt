@@ -91,6 +91,7 @@ import kotlin.math.roundToInt
 fun NativeVideoTitleInfoCard(
     title: String,
     episodeBadge: String,
+    subtitleMeta: String = "",
     drawerOpen: Boolean,
     onToggleDrawer: () -> Unit,
     onPullDownStart: () -> Unit,
@@ -195,23 +196,34 @@ fun NativeVideoTitleInfoCard(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (subtitleMeta.isNotBlank()) {
+                        Text(
+                            text = subtitleMeta,
+                            fontSize = 11.sp,
+                            color = StreamForgeLightColors.Slate500,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-                Box(
+                Surface(
+                    color = StreamForgeLightColors.Slate50,
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                    shape = CircleShape,
                     modifier = Modifier
                         .padding(top = 2.dp)
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(StreamForgeLightColors.Slate100),
-                    contentAlignment = Alignment.Center,
+                        .size(28.dp),
                 ) {
-                    Icon(
-                        imageVector = StreamForgeIcons.ChevronDown,
-                        contentDescription = if (drawerOpen) "收起详情" else "展开详情",
-                        tint = StreamForgeLightColors.Slate600,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .graphicsLayer { rotationZ = chevronRot },
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = StreamForgeIcons.ChevronDown,
+                            contentDescription = if (drawerOpen) "收起详情" else "展开详情",
+                            tint = StreamForgeLightColors.Slate600,
+                            modifier = Modifier
+                                .size(15.dp)
+                                .graphicsLayer { rotationZ = chevronRot },
+                        )
+                    }
                 }
             }
             HorizontalDivider(thickness = 1.dp, color = StreamForgeLightColors.Slate200)
@@ -812,6 +824,24 @@ fun NativeYoutubeCompanionHistoryList(
                                         color = Color.White,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                            if (item.durationSeconds > 1.0) {
+                                Surface(
+                                    color = Color(0xCC020617),
+                                    shape = RoundedCornerShape(4.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(end = 4.dp, bottom = 5.dp),
+                                ) {
+                                    Text(
+                                        text = formatYtTime((item.durationSeconds * 1000.0).toLong()),
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White,
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                                     )
                                 }
