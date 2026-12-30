@@ -72,7 +72,7 @@ object NativeSeriesCatalogEngine {
     private val PREVIEW_RE = Regex("预告|花絮|抢先|先导|pv|teaser|trailer|promo|preview|特辑", RegexOption.IGNORE_CASE)
     private val SPECIAL_RE = Regex("\\b(?:ova|oad|sp|special|extra|nced|ncop|menu)\\b|番外|特别篇|彩蛋|特典", RegexOption.IGNORE_CASE)
     private val EPISODE_HINT_RE = Regex(
-        "第\\s*\\d+\\s*[集话話期回部]|(?:^|[\\s_\\-[（(])(?:ep?|s\\d+e)\\s*0*\\d{1,4}(?:$|[\\s_\\-\\]）)])|^\\s*0*\\d{1,4}\\s*(?:集|话|話|期|回|完|全|end)?\\s*$",
+        "第\\s*\\d+\\s*[集话話期回部]|(?:^|[\\s_\\-\\[（(])(?:ep?|s\\d+e)\\s*0*\\d{1,4}(?:$|[\\s_\\-\\]）)])|^\\s*0*\\d{1,4}\\s*(?:集|话|話|期|回|完|全|end)?\\s*$",
         RegexOption.IGNORE_CASE,
     )
     private val SKIP_LINK_TEXT_RE = Regex("^(?:首页|主页|返回|上一页|下一页|展开|收起|更多|全部|播放|立即播放|下载|分享|收藏|报错|留言|评论|登录|注册|排序|正序|倒序|切换)$")
