@@ -50,9 +50,25 @@ object NativePosterLoader {
 
     // Negative cache for broken/404 poster URLs so scrolling never re-fetches dead links
     private const val FAILED_TTL_MS = 60_000L
+    private const val RECOVERY_SUCCESS_TTL_MS = 15 * 60_000L
+    private const val RECOVERY_EMPTY_TTL_MS = 90_000L
     private val failedCache = LruCache<String, Long>(240)
+    private val recoveryCache = LruCache<String, Pair<Long, List<String>>>(120)
+    private val recoverySemaphore = Semaphore(2)
     private val hashCache = LruCache<String, String>(512)
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val PLACEHOLDER_POSTER_FILE_RE = Regex(
+        """(?:blank|spacer|transparent|loading|spinner|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img)|favicon|site[-_]?logo)\.(?:gif|png|jpe?g|webp|svg|ico)(?:[?#]|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PLACEHOLDER_POSTER_PATH_RE = Regex(
+        """/(?:flag|flags|badge|badges|icon|icons|emoji|avatar|logo)/""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val STANDALONE_LOGO_RE = Regex(
+        """/logo\.(?:png|jpe?g|webp|svg|gif)(?:[?#]|$)""",
+        RegexOption.IGNORE_CASE,
+    )
     private val sha256Local = object : ThreadLocal<MessageDigest?>() {
         override fun initialValue(): MessageDigest? {
             return try {
@@ -117,6 +133,7 @@ object NativePosterLoader {
     fun clearAllCaches(context: Context): Int {
         memoryCache.evictAll()
         failedCache.evictAll()
+        recoveryCache.evictAll()
         hashCache.evictAll()
         diskDirReady = false
         var deleted = 0
@@ -190,6 +207,158 @@ object NativePosterLoader {
         }
     }
 
+    /** Unified placeholder, logo, icon, and lazy-stub filter matching Web posterResolver rules. */
+    fun isPlaceholderPosterUrl(raw: String?): Boolean {
+        val cleaned = raw?.trim().orEmpty()
+        if (cleaned.isEmpty()) return true
+        val low = cleaned.lowercase(java.util.Locale.US)
+        if (low.startsWith("data:") || low.startsWith("javascript:") || low.startsWith("blob:")) return true
+        if (PLACEHOLDER_POSTER_FILE_RE.containsMatchIn(low)) return true
+        if (STANDALONE_LOGO_RE.containsMatchIn(low)) return true
+        if (PLACEHOLDER_POSTER_PATH_RE.containsMatchIn(low)) return true
+        return false
+    }
+
+    /** Extracts prioritized remote cover candidates from a detail page HTML snippet. */
+    fun extractPosterCandidatesFromHtml(html: String, baseUrl: String): List<String> {
+        if (html.isEmpty()) return emptyList()
+        val results = ArrayList<String>(6)
+        val seen = HashSet<String>()
+        val baseParsed = try { URL(baseUrl) } catch (_: Throwable) { null }
+
+        fun resolve(raw: String?): String? {
+            val cleaned = raw?.trim()?.replace("&amp;", "&").orEmpty()
+            if (isPlaceholderPosterUrl(cleaned)) return null
+            val abs = try {
+                if (baseParsed != null) URL(baseParsed, cleaned).toString() else cleaned
+            } catch (_: Throwable) {
+                return null
+            }
+            return if (isAllowedHttpUrl(abs)) abs else null
+        }
+
+        fun push(raw: String?) {
+            if (results.size >= 6) return
+            val url = resolve(raw) ?: return
+            if (seen.add(url)) results.add(url)
+        }
+
+        val attrOrder = listOf(
+            Regex("""\bdata-original=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-lazy-src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-lazy=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bsrc=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+        )
+
+        // 1) High-confidence rendered DOM covers
+        val coverImgRe = Regex(
+            """<img\b[^>]*\bclass=["'][^"']*\b(?:cover|poster|vod-?poster|movie-?poster|detail-?poster)\b[^"']*["'][^>]*>""",
+            RegexOption.IGNORE_CASE,
+        )
+        for (m in coverImgRe.findAll(html)) {
+            for (ar in attrOrder) {
+                ar.find(m.value)?.groupValues?.getOrNull(1)?.let { push(it) }
+            }
+        }
+        val coverWrapRe = Regex(
+            """<div\b[^>]*\bclass=["'][^"']*(?:card__cover|movie-poster|detail-poster|video-poster|player-poster|stui-content__thumb|module-info-poster)[^"']*["'][^>]*>[\s\S]{0,600}?<img\b[^>]*>""",
+            RegexOption.IGNORE_CASE,
+        )
+        val innerImgRe = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
+        for (m in coverWrapRe.findAll(html)) {
+            val imgTag = innerImgRe.find(m.value)?.value ?: continue
+            for (ar in attrOrder) {
+                ar.find(imgTag)?.groupValues?.getOrNull(1)?.let { push(it) }
+            }
+        }
+
+        // 2) <video/div/section poster="..." or data-poster="...">
+        val posterAttrRe = Regex("""<(?:video|div|section)[^>]+(?:data-poster|poster)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        for (m in posterAttrRe.findAll(html)) push(m.groupValues[1])
+
+        // 3) Meta tags (og:image / twitter:image)
+        val metaPatterns = listOf(
+            Regex("""<meta[^>]+(?:property|name)=["'](?:og:image:secure_url|og:image|twitter:image|twitter:image:src)["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image:secure_url|og:image|twitter:image|twitter:image:src)["']""", RegexOption.IGNORE_CASE),
+        )
+        for (re in metaPatterns) {
+            for (m in re.findAll(html)) push(m.groupValues[1])
+        }
+
+        // 4) JSON-LD thumbnailUrl / poster / image
+        val jsonLdRe = Regex("\"(?:thumbnailUrl|poster|image)\"\\s*:\\s*\"(https?:[^\"]+)\"", RegexOption.IGNORE_CASE)
+        for (m in jsonLdRe.findAll(html)) push(m.groupValues[1].replace("\\/", "/"))
+
+        // 5) CSS background-image
+        val bgRe = Regex("""background-image\s*:\s*url\(\s*["']?([^"')]+)["']?\s*\)""", RegexOption.IGNORE_CASE)
+        val imgExtRe = Regex("""\.(?:jpe?g|png|webp|avif)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+        for (m in bgRe.findAll(html)) {
+            val url = resolve(m.groupValues[1])
+            if (url != null && imgExtRe.containsMatchIn(url) && seen.add(url)) results.add(url)
+            if (results.size >= 6) return results
+        }
+
+        // 6) Fallback plausible poster <img> tags
+        val anyImgRe = Regex("""<img[^>]+(?:data-original|data-src|data-lazy-src|data-lazy|src)=["']([^"']+)["'][^>]*>""", RegexOption.IGNORE_CASE)
+        for (m in anyImgRe.findAll(html)) {
+            val url = resolve(m.groupValues[1])
+            if (url != null && imgExtRe.containsMatchIn(url) && seen.add(url)) results.add(url)
+            if (results.size >= 6) break
+        }
+        return results
+    }
+
+    /** Fetches a detail page (cached with bounded TTL) and returns prioritized cover candidates. */
+    suspend fun recoverPosterCandidatesFromDetailPage(
+        detailUrl: String,
+        useProxy: Boolean = false,
+    ): List<String> {
+        val cleanDetail = detailUrl.trim()
+        if (!isAllowedHttpUrl(cleanDetail)) return emptyList()
+        val now = System.currentTimeMillis()
+        recoveryCache.get(cleanDetail)?.let { (exp, list) ->
+            if (now < exp) return list
+            recoveryCache.remove(cleanDetail)
+        }
+        return recoverySemaphore.withPermit {
+            val now2 = System.currentTimeMillis()
+            recoveryCache.get(cleanDetail)?.let { (exp, list) ->
+                if (now2 < exp) return@withPermit list
+            }
+            val candidates = withContext(Dispatchers.IO) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val active = ProxyRouter.openConnection(URL(cleanDetail), useProxy)
+                    conn = active.connection
+                    conn.connectTimeout = 5000
+                    conn.readTimeout = 6000
+                    conn.instanceFollowRedirects = true
+                    conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                    conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        emptyList()
+                    } else {
+                        val html = NativeStore.readBoundedDecoded(
+                            stream = conn.inputStream,
+                            maxBytes = 320 * 1024,
+                            contentTypeHeader = conn.contentType,
+                        )
+                        extractPosterCandidatesFromHtml(html, conn.url?.toString() ?: cleanDetail)
+                    }
+                } catch (_: Throwable) {
+                    emptyList()
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                }
+            }
+            val ttl = if (candidates.isNotEmpty()) RECOVERY_SUCCESS_TTL_MS else RECOVERY_EMPTY_TTL_MS
+            recoveryCache.put(cleanDetail, (System.currentTimeMillis() + ttl) to candidates)
+            candidates
+        }
+    }
+
     /**
      * Bounded low-concurrency background prefetch for upcoming poster thumbnails.
      * Skips URLs already in RAM or recently failed so scroll stays silky smooth.
@@ -252,22 +421,39 @@ object NativePosterLoader {
         referer: String = "",
         useProxy: Boolean = false,
         maxDimPx: Int = 280,
+        detailUrl: String = "",
     ): ImageBitmap? {
         val url = rawUrl.trim()
+        val targetDim = maxDimPx.coerceIn(64, 640)
         if (url.startsWith("data:", ignoreCase = true)) {
-            val targetDim = maxDimPx.coerceIn(64, 640)
             val cacheKey = buildCacheKey(url.take(128) + ":" + url.length, targetDim)
             memoryCache.get(cacheKey)?.let { return it }
             val decoded = decodeDataImageUrl(url, targetDim)
-            if (decoded != null) memoryCache.put(cacheKey, decoded)
-            return decoded
+            if (decoded != null) {
+                memoryCache.put(cacheKey, decoded)
+                return decoded
+            }
+            if (detailUrl.isNotBlank()) {
+                return tryRecoverPosterFromDetail(context, "", detailUrl, referer, useProxy, targetDim)
+            }
+            return null
         }
-        if (!isAllowedHttpUrl(url)) return null
-        val targetDim = maxDimPx.coerceIn(64, 640)
+        val cleanDetail = detailUrl.trim()
+        if (!isAllowedHttpUrl(url) || isPlaceholderPosterUrl(url)) {
+            if (isAllowedHttpUrl(cleanDetail)) {
+                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim)
+            }
+            return null
+        }
         val cacheKey = buildCacheKey(url, targetDim)
 
         memoryCache.get(cacheKey)?.let { return it }
-        if (isRecentlyFailed(url)) return null
+        if (isRecentlyFailed(url)) {
+            if (isAllowedHttpUrl(cleanDetail)) {
+                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim)
+            }
+            return null
+        }
 
         var isOwner = false
         val deferred: CompletableDeferred<ImageBitmap?>
@@ -297,6 +483,13 @@ object NativePosterLoader {
                 failedCache.remove(url)
             } else {
                 failedCache.put(url, System.currentTimeMillis())
+                if (isAllowedHttpUrl(cleanDetail)) {
+                    val recovered = tryRecoverPosterFromDetail(appCtx, url, cleanDetail, referer, useProxy, targetDim)
+                    if (recovered != null) {
+                        memoryCache.put(cacheKey, recovered)
+                        result = recovered
+                    }
+                }
             }
             return result
         } finally {
@@ -305,6 +498,36 @@ object NativePosterLoader {
             }
             deferred.complete(result)
         }
+    }
+
+    private suspend fun tryRecoverPosterFromDetail(
+        context: Context,
+        failedUrl: String,
+        detailUrl: String,
+        referer: String,
+        useProxy: Boolean,
+        targetDim: Int,
+    ): ImageBitmap? {
+        val candidates = recoverPosterCandidatesFromDetailPage(detailUrl, useProxy)
+        if (candidates.isEmpty()) return null
+        val appCtx = context.applicationContext
+        val effectiveReferer = referer.ifBlank { detailUrl }.trim()
+        for (cand in candidates) {
+            if (cand == failedUrl || isRecentlyFailed(cand)) continue
+            val candKey = buildCacheKey(cand, targetDim)
+            memoryCache.get(candKey)?.let { return it }
+            val bmp = withContext(Dispatchers.IO) {
+                fetchOrReadPoster(appCtx, cand, effectiveReferer, useProxy, targetDim)
+            }
+            if (bmp != null) {
+                memoryCache.put(candKey, bmp)
+                failedCache.remove(cand)
+                return bmp
+            } else {
+                failedCache.put(cand, System.currentTimeMillis())
+            }
+        }
+        return null
     }
 
     private fun fetchOrReadPoster(
@@ -531,17 +754,19 @@ fun rememberRemotePoster(
     referer: String = "",
     useProxy: Boolean = false,
     maxDimPx: Int = 280,
+    detailUrl: String = "",
 ): ImageBitmap? {
     val context = LocalContext.current
     val cleanUrl = remember(url) { url.trim() }
+    val cleanDetail = remember(detailUrl) { detailUrl.trim() }
     val cached = remember(cleanUrl, maxDimPx) { NativePosterLoader.getMemoryCached(cleanUrl, maxDimPx) }
     val state by produceState<ImageBitmap?>(
         initialValue = cached,
         key1 = cleanUrl,
-        key2 = useProxy,
+        key2 = "$useProxy|$cleanDetail",
         key3 = maxDimPx,
     ) {
-        if (cleanUrl.isEmpty()) {
+        if (cleanUrl.isEmpty() && cleanDetail.isEmpty()) {
             value = null
         } else if (cached != null) {
             value = cached
@@ -552,6 +777,7 @@ fun rememberRemotePoster(
                 referer = referer,
                 useProxy = useProxy,
                 maxDimPx = maxDimPx,
+                detailUrl = cleanDetail,
             )
         }
     }

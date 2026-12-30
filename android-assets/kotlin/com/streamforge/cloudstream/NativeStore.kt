@@ -1741,6 +1741,8 @@ object NativeStore {
         siteId: String,
         rawName: String,
         rawBaseUrl: String,
+        language: String? = null,
+        pluginStatus: Int? = null,
     ): Result<NativeAppSnapshot> {
         val baseUrl = normalizeHttpUrlInput(rawBaseUrl)
         val host = extractHost(baseUrl)
@@ -1748,11 +1750,15 @@ object NativeStore {
             return Result.failure(IllegalArgumentException("请输入有效的 http/https 站点地址"))
         }
         val cleanName = rawName.trim().ifBlank { host }
+        val cleanLang = language?.trim()?.lowercase(Locale.US)?.takeIf { it in setOf("zh", "ja", "en", "multi") }
+        val cleanStatus = pluginStatus?.coerceIn(0, 3)
         return Result.success(
             mutateWorkspaceSite(context, workspaceId, siteId) { site ->
                 site.put("name", cleanName)
                 site.put("baseUrl", baseUrl)
                 site.put("url", baseUrl)
+                if (cleanLang != null) site.put("language", cleanLang)
+                if (cleanStatus != null) site.put("status", cleanStatus)
                 site
             }
         )
@@ -3155,7 +3161,14 @@ object NativeStore {
 
                 val memInput = root.optJSONArray("memoryRecords") ?: root.optJSONArray("records")
                 if (memInput != null) {
-                    writeText(File(storeDir, FILE_MEMORY), memInput.toString())
+                    val existingMemFile = File(storeDir, FILE_MEMORY)
+                    val existingMemArr = try {
+                        if (existingMemFile.exists()) JSONArray(existingMemFile.readText(Charsets.UTF_8)) else null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val mergedMem = mergeMemoryRecordsWithStreamLinkProfiles(existingMemArr, memInput)
+                    writeText(existingMemFile, mergedMem.toString())
                     importedMemories = memInput.length()
                 }
 
@@ -3309,6 +3322,7 @@ object NativeStore {
         val cleanName = escapeKtStr(site.name)
         val cleanUrl = escapeKtStr(site.baseUrl.trimEnd('/'))
         val lang = escapeKtStr(site.rawJson.optString("language", "zh").ifBlank { "zh" })
+        val pluginStatus = site.rawJson.optInt("status", 1).coerceIn(0, 3)
         val pkgSuffix = workspace.githubRepoName
             .lowercase(Locale.US)
             .replace(Regex("[^a-z0-9]+"), "")
@@ -3332,6 +3346,7 @@ class $className : MainAPI() {
     override val hasMainPage = true
     override var lang = "$lang"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    // CloudStream status: $pluginStatus (0=Down, 1=Ok, 2=Slow, 3=Beta)
 
     private val cmsApi = "$cmsUrl"
 
@@ -3426,6 +3441,7 @@ class $className : MainAPI() {
     override val hasMainPage = true
     override var lang = "$lang"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
+    // CloudStream status: $pluginStatus (0=Down, 1=Ok, 2=Slow, 3=Beta)
 
     private val listSelector = "$listSel"
     private val searchTemplate = "$resolvedSearch"
@@ -4261,11 +4277,14 @@ class $className : MainAPI() {
                     put("sampleStreamUrl", streams.first())
                 }
             }
+            val detectedLang = detectSiteLanguage(html)
+            val suggestedKeywords = extractSuggestedKeywordsFromHtml(html, baseOrigin)
             JSONObject().apply {
                 put("id", "site-" + UUID.randomUUID().toString().take(8))
                 put("name", cleanTitle)
                 put("baseUrl", baseOrigin)
                 put("url", baseOrigin)
+                put("language", detectedLang)
                 put("enabled", true)
                 put("useProxy", useProxy)
                 put("playableVerified", verifiedCmsUrl.isNotEmpty() || streams.isNotEmpty())
@@ -4273,6 +4292,9 @@ class $className : MainAPI() {
                 put("ruleCount", ruleCount)
                 if (verifiedCmsUrl.isNotEmpty()) {
                     put("cmsApiUrl", verifiedCmsUrl)
+                }
+                if (suggestedKeywords.isNotEmpty()) {
+                    put("suggestedKeywords", JSONArray(suggestedKeywords))
                 }
             }
         } else {
@@ -4323,6 +4345,7 @@ class $className : MainAPI() {
         urls: List<String>,
         useProxy: Boolean,
         autoSaveToWorkspace: Boolean = true,
+        cancelFlag: java.util.concurrent.atomic.AtomicBoolean? = null,
         onProgress: (done: Int, total: Int, latest: NativeAutoExtractResult) -> Unit = { _, _, _ -> },
     ): NativeAutoPipelineSummary {
         val cleanUrls = urls.mapNotNull { u -> normalizeHttpUrlInput(u).takeIf { it.isNotEmpty() } }
@@ -4335,14 +4358,27 @@ class $className : MainAPI() {
         val results = ArrayList<NativeAutoExtractResult>(cleanUrls.size)
         try {
             val futures = cleanUrls.map { u ->
-                pool.submit(Callable { autoExtractSiteRules(u, useProxy) })
+                pool.submit(Callable {
+                    if (cancelFlag?.get() == true) {
+                        NativeAutoExtractResult(ok = false, url = u, host = extractHost(u), message = "已手动停止队列")
+                    } else {
+                        autoExtractSiteRules(u, useProxy)
+                    }
+                })
             }
             var done = 0
-            for (f in futures) {
+            for (i in futures.indices) {
+                if (cancelFlag?.get() == true) {
+                    for (j in i until futures.size) {
+                        try { futures[j].cancel(true) } catch (_: Throwable) {}
+                    }
+                    break
+                }
+                val f = futures[i]
                 val res = try {
                     f.get(18L, TimeUnit.SECONDS)
                 } catch (t: Throwable) {
-                    NativeAutoExtractResult(ok = false, url = "", message = "任务超时：${t.message ?: "timeout"}")
+                    NativeAutoExtractResult(ok = false, url = cleanUrls[i], host = extractHost(cleanUrls[i]), message = if (cancelFlag?.get() == true) "已手动停止队列" else "任务超时：${t.message ?: "timeout"}")
                 }
                 results.add(res)
                 done++
@@ -5144,7 +5180,7 @@ class $className : MainAPI() {
      * Reads up to maxBytes and auto-decodes using HTTP Content-Type charset or HTML <meta charset>,
      * seamlessly supporting GBK/GB2312/Big5/Shift_JIS/EUC-KR/EUC-JP legacy sites with UTF-8 fallback.
      */
-    private fun readBoundedDecoded(
+    fun readBoundedDecoded(
         stream: java.io.InputStream,
         maxBytes: Int,
         contentTypeHeader: String? = null,
@@ -8356,6 +8392,397 @@ class $className : MainAPI() {
         return items
     }
 
+    private val HTML_LANG_ATTR_RE = Regex("""<html\b[^>]*\blang\s*=\s*["']?([a-zA-Z_-]{2,12})""", RegexOption.IGNORE_CASE)
+    private val NON_VIDEO_CARD_PATH_RE = Regex(
+        """/(?:login|signin|sign-?in|signup|sign-?up|register|registration|logout|signout|sign-?out|auth|oauth|account|accounts|password|forgot-?password|reset-?password|change-?password|verify|verification|otp|2fa|age-?verify|privacy|terms|policy|legal|copyright|2257|dmca|disclaimer|takedown|sitemap|contact|about|help|faq|support|feedback|report|abuse|advertise|advertising|banner|sponsor|sponsored|affiliate|affiliates|partner|partners|careers|press|donate|donation|vip|pricing|subscribe|unsubscribe|upgrade|billing|checkout|cookie|cookies|gdpr|settings|preferences|profile|notifications?|messages?|inbox|bookmarks?|watchlist|history|rss|feed|download-?app|mobile-?app|cdn-cgi)(?:/|$|\?|[-_.]|\.html?)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NON_DETAIL_LINK_RE = Regex(
+        """/(?:vodtype|vodshow|vodsearch|type|show|cat|category|categories|genre|genres|tag|tags|actor|actors|director|directors|star|stars|area|region|year|lang|login|signin|signup|register|logout|user|member|account|history|download|app|about|contact|privacy|terms|feedback|gbook|comment|search|advertise|advertising|banner|sponsor|promo|dmca|faq|support|donate|pricing|vip|upgrade|cdn-cgi|static|assets)(?:/|$|\?|[-_.])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DYNAMIC_CODE_SLUG_RE = Regex(
+        """^/(?:[a-z0-9]{1,8}/){0,3}[a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?(?:\.html?)?/?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ACTION_TITLE_NOISE_RE = Regex(
+        """^(?:立即播放|在线播放|马上观看|开始播放|播放|正片|详情|查看详情|影片详情|剧情简介|更多|展开|收起|收藏|下载|分享|watch\s*now|play\s*now|play|watch|details?|view\s*details?|more|download|trailer)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CARD_TITLE_NOISE_RE = Regex(
+        """^(?:trailer|teaser|play|play\s*now|watch|watch\s*(?:now|the\s*trailer|online|free)|preview|more|read\s*more|load\s*more|show\s*more|show\s*less|view\s*all|see\s*all|details?|view\s*details?|download|upload|share|save|delete|edit|apply|reset|filter|sort|submit|cancel|confirm|dismiss|close|ok|okay|yes|no|retry|continue|back|go\s*back|next|prev|previous|next\s*page|previous\s*page|loading\.{0,3}|please\s*wait\.{0,3}|skip(?:\s*ad)?|advertisement|sponsored|promoted|register|registration|login|log\s*in|sign\s*in|sign\s*up|logout|log\s*out|sign\s*out|password|username|email|account|my\s*account|profile|settings|preferences|notifications?|inbox|messages?|bookmarks?|favorites?|favourites?|history|watchlist|subscribe|unsubscribe|premium|vip|upgrade|pricing|billing|checkout|donate|donation|home|menu|search|categories|tags?|actors?|models?|genres?|studios?|labels?|series|rankings?|popular|trending|latest|newest|featured|recommended|random|about|contact|help|faq|support|feedback|report|abuse|legal|privacy|terms|policy|cookies?|disclaimer|copyright|dmca|sitemap|rss|feed|blog|news|press|careers?|partners?|affiliates?|advertise|advertising|webmasters?|developers?|api|language|languages|english|japanese|chinese|korean|thai|vietnamese|indonesian|malay|german|french|spanish|portuguese|russian|日本語|한국어|中文|简体中文|繁體中文|英文|英语|日文|日语|韩文|韩语|字幕|中字|无码|有码|预告|预告片|播放|立即播放|观看|马上观看|详情|查看|查看详情|更多|加载更多|展开|收起|收藏|下载|分享|提交|取消|确定|确认|关闭|返回|重试|继续|上一页|下一页|跳过|跳过广告|广告|推广|登录|登入|登出|退出|注册|密码|账号|账户|设置|关于|联系|帮助|客服|反馈|举报|投诉|版权|声明|隐私|条款|协议|首页|菜单|搜索|分类|标签|排行|最新|热门|推荐|历史|订阅|会员|赞助|友链)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val UI_OR_ACCOUNT_NOISE_RE = Regex(
+        """(?:\blogin\s+to\s+(?:your\s+)?account\b|\blog\s*in\s+to\b|\bsign\s*in\s+to\b|\bsign\s*up\s+(?:for|now|free)\b|\bcreate\s+(?:an?\s+)?account\b|\bregister\s+(?:an?\s+account|now|for\s+free)\b|\bforgot\s+(?:your\s+)?password\b|\breset\s+(?:your\s+)?password\b|\bremember\s+me\b|\bmy\s+account\b|\baccount\s+(?:settings?|verification|recovery|center)\b|\buser\s+(?:center|profile|panel|dashboard|agreement)\b|\bmember(?:s)?\s+(?:login|area|center|only|access)\b|\bcopyright\b|©|\ball\s+rights\s+reserved\b|\b2257\s+(?:compliance|statement)\b|\bprivacy\s+(?:policy|notice|statement)\b|\bterms\s+(?:of\s+(?:service|use)|and\s+conditions|&\s*conditions)\b|\bdisclaimer\b|\bdmca\b|\bcookie\s+(?:settings?|policy|consent|preferences?)\b|\baccept\s+(?:all\s+)?cookies?\b|\bcontact\s+us\b|\babout\s+us\b|\badvertise\s+(?:on|with\s+us)\b|\byour\s+banner\s+here\b|\bbuy\s+ads?\b|\bage\s+verification\b|\bverify\s+(?:your\s+age|you\s+are\s+(?:human|18))\b|\bare\s+you\s+(?:over\s+)?18\b|\benable\s+(?:javascript|cookies)\b|\bchecking\s+your\s+browser\b|\bjust\s+a\s+moment\b|\bpage\s+not\s+found\b|\b404\s+not\s+found\b|登录(?:账号|账户|您的账号|会员)?|立即登录|会员登录|免费注册|注册账号|忘记密码|找回密码|重置密码|退出登录|会员中心|个人中心|版权所有|版权声明|免责声明|隐私政策|隐私条款|服务条款|使用条款|法律声明|联系我们|关于我们|意见反馈|年龄验证|安全验证|人机验证|广告投放|广告合作|商务合作|广告位|友情链接|下载\s*app|客户端下载|ログイン|ログアウト|新規登録|会員登録|パスワード|プライバシーポリシー|利用規約|著作権)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val AD_OR_NOISE_TITLE_RE = Regex(
+        """(?:\badvertise\s+on\b|\byour\s+banner\s+here\b|\bbanner\s+ad\b|\bplace\s+your\s+ad\b|\bbuy\s+ads?\b|\badvertising\b|\bsponsored\b|\bsponsorship\b|\bcontact\s+us\b|\bdmca\b|\bprivacy\s+policy\b|\bterms\s+of\s+(?:service|use)\b|\blog\s*in\b|\bsign\s*in\b|\bsign\s*up\b|\blog\s*out\b|\bforgot\s+(?:your\s+)?password\b|\breset\s+password\b|\bmy\s+account\b|\bage\s+verification\b|\bcookie\s+(?:settings?|policy|consent)\b|\benable\s+javascript\b|广告投放|联系广告|商务合作|广告位|赞助商|登录账号|立即登录|免费注册|注册账号|忘记密码|找回密码|退出登录|会员中心|个人中心|年龄验证)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PURE_SYMBOL_TITLE_RE = Regex("""^[\s©®™℗\d.,:/\\|•·\-–—_()\[\]{}!?]+$""")
+    private val KEYWORD_CJK_STOPWORDS_RE = Regex(
+        """(?:中文字幕|无码破解|无码流出|无码|有码|高清|超清|蓝光|完整版|未删减|在线观看|免费观看|全集|正片|国语|粤语|日语|英语|中字|双语|熟肉|生肉|预告|花絮)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val KEYWORD_GENERIC_CJK = setOf(
+        "高清", "超清", "蓝光", "完整版", "正片", "预告", "花絮", "中文字幕", "无码", "有码",
+        "电影", "电视剧", "动漫", "综艺", "短剧", "最新", "热门", "推荐", "全部", "视频", "详情", "播放",
+    )
+    private val KEYWORD_EN_STOPWORDS = setOf(
+        "the", "and", "for", "with", "from", "that", "this", "into", "over", "under", "your", "our",
+        "new", "hot", "free", "full", "video", "videos", "movie", "movies", "watch", "online", "stream",
+        "uncensored", "leak", "leaked", "sub", "subs", "eng", "subbed", "english", "chinese", "japanese",
+        "korean", "official", "episode", "season", "part", "hd", "fhd", "uhd", "raw", "rip",
+    )
+
+    /** Detects site language from html[lang] first, then kana/hangul/cjk character ratios. */
+    fun detectSiteLanguage(html: String): String {
+        val sample = html.take(32_000)
+        val langAttr = HTML_LANG_ATTR_RE.find(sample)?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+        when {
+            langAttr.startsWith("zh") -> return "zh"
+            langAttr.startsWith("ja") -> return "ja"
+            langAttr.startsWith("ko") -> return "ko"
+            langAttr.startsWith("en") -> return "en"
+        }
+        val text = stripHtmlTagsCompact(sample, 4000)
+        var cjk = 0
+        var kana = 0
+        var hangul = 0
+        for (ch in text) {
+            val code = ch.code
+            when {
+                code in 0x3040..0x30FF -> kana++
+                code in 0xAC00..0xD7AF -> hangul++
+                code in 0x4E00..0x9FFF -> cjk++
+            }
+        }
+        if (kana > 8) return "ja"
+        if (hangul > 8) return "ko"
+        if (cjk > 8) return "zh"
+        return "en"
+    }
+
+    /** Returns true if a URL path clearly belongs to auth, legal, account, footer, or utility pages. */
+    fun isNonVideoCardUrl(rawUrl: String): Boolean {
+        if (rawUrl.isBlank()) return false
+        val path = try {
+            if (rawUrl.startsWith("http://", ignoreCase = true) || rawUrl.startsWith("https://", ignoreCase = true)) {
+                URL(rawUrl).path
+            } else {
+                rawUrl
+            }
+        } catch (_: Throwable) {
+            rawUrl
+        }
+        return NON_VIDEO_CARD_PATH_RE.containsMatchIn(path)
+    }
+
+    /** Returns true if a card title is UI chrome, action button, auth prompt, copyright/legal notice, or ad copy. */
+    fun isUiOrAccountNoiseTitle(title: String): Boolean {
+        val clean = title.replace(WHITESPACE_REGEX, " ").trim()
+        if (clean.isEmpty()) return true
+        if (PURE_SYMBOL_TITLE_RE.matches(clean)) return true
+        return CARD_TITLE_NOISE_RE.matches(clean) || UI_OR_ACCOUNT_NOISE_RE.containsMatchIn(clean)
+    }
+
+    /** Returns true if a card/link title looks like an action button or site ad/banner/legal/auth entry. */
+    fun isAdOrNoiseTitle(title: String): Boolean {
+        val clean = title.replace(WHITESPACE_REGEX, " ").trim()
+        if (clean.isEmpty()) return true
+        return ACTION_TITLE_NOISE_RE.matches(clean) ||
+            AD_OR_NOISE_TITLE_RE.containsMatchIn(clean) ||
+            isUiOrAccountNoiseTitle(clean)
+    }
+
+    /** Matches dynamic locale/shard-prefixed code slug detail URLs (e.g. `/dm43/en/club-176`, `/abw-252-rm`). */
+    fun isDynamicCodeSlugHref(rawHref: String): Boolean {
+        if (rawHref.isBlank()) return false
+        val rawPath = try {
+            if (rawHref.startsWith("http://", ignoreCase = true) || rawHref.startsWith("https://", ignoreCase = true)) {
+                URL(rawHref).path
+            } else {
+                rawHref
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        val pathname = rawPath.substringBefore('?').substringBefore('#')
+        if (pathname.isEmpty() || NON_DETAIL_LINK_RE.containsMatchIn(pathname) || isNonVideoCardUrl(pathname)) return false
+        return DYNAMIC_CODE_SLUG_RE.matches(pathname)
+    }
+
+    /** Matches a query against a URL only when the URL is a real video detail page. */
+    fun urlMatchesDetailQuery(url: String, query: String): Boolean {
+        val cleanQ = query.trim().lowercase(Locale.US)
+        if (url.isBlank() || cleanQ.isEmpty() || NON_DETAIL_LINK_RE.containsMatchIn(url) || isNonVideoCardUrl(url)) return false
+        val normUrl = url.lowercase(Locale.US).replace(Regex("[^a-z0-9\\u4e00-\\u9fff]+"), "")
+        val normQ = cleanQ.replace(Regex("[^a-z0-9\\u4e00-\\u9fff]+"), "")
+        return normQ.isNotEmpty() && normUrl.contains(normQ)
+    }
+
+    /** Sanitizes a SiteStreamLinkProfile JSON object (safe keys, CDN hosts, bounded TTL). */
+    fun sanitizeSiteStreamLinkProfile(raw: JSONObject?): JSONObject? {
+        if (raw == null) return null
+        val primaryType = raw.optString("primaryType", "").trim()
+        if (primaryType !in setOf("static_direct", "header_or_cookie", "signed_expiring")) return null
+        val rawStrategy = raw.optString("preferredStrategy", "").trim()
+        val preferredStrategy = if (rawStrategy in setOf("direct", "direct_with_headers", "silent_sniff", "browser_verify")) {
+            rawStrategy
+        } else {
+            when (primaryType) {
+                "signed_expiring" -> "silent_sniff"
+                "header_or_cookie" -> "direct_with_headers"
+                else -> "direct"
+            }
+        }
+        val keyRe = Regex("^[a-zA-Z0-9_.-]{1,40}$")
+        val hostRe = Regex("^[a-zA-Z0-9.-]{3,120}$")
+        val sigKeys = ArrayList<String>()
+        raw.optJSONArray("signatureKeys")?.let { arr ->
+            val seen = HashSet<String>()
+            for (i in 0 until arr.length()) {
+                val k = arr.optString(i, "").trim()
+                if (keyRe.matches(k) && seen.add(k) && sigKeys.size < 6) sigKeys.add(k)
+            }
+        }
+        val cdnHosts = ArrayList<String>()
+        raw.optJSONArray("sampleCdnHosts")?.let { arr ->
+            val seen = HashSet<String>()
+            for (i in 0 until arr.length()) {
+                val h = arr.optString(i, "").trim().lowercase(Locale.US)
+                if (hostRe.matches(h) && seen.add(h) && cdnHosts.size < 4) cdnHosts.add(h)
+            }
+        }
+        val ttlRaw = raw.optDouble("typicalTtlSeconds", 0.0)
+        val ttl = if (ttlRaw.isFinite() && ttlRaw > 0 && ttlRaw <= 30.0 * 86400.0) ttlRaw.toInt() else 0
+        val reason = raw.optString("reason", "").trim().take(140)
+        val observed = raw.optInt("observedCount", 1).coerceAtLeast(1)
+        val updated = raw.optString("lastUpdatedAt", "").trim().ifBlank { formatIsoUtc(System.currentTimeMillis()) }
+        return JSONObject().apply {
+            put("primaryType", primaryType)
+            put("preferredStrategy", preferredStrategy)
+            if (ttl > 0) put("typicalTtlSeconds", ttl)
+            if (sigKeys.isNotEmpty()) put("signatureKeys", JSONArray(sigKeys))
+            if (cdnHosts.isNotEmpty()) put("sampleCdnHosts", JSONArray(cdnHosts))
+            if (raw.optBoolean("requiresReferer", false)) put("requiresReferer", true)
+            if (raw.optBoolean("requiresCookie", false)) put("requiresCookie", true)
+            if (reason.isNotEmpty()) put("reason", reason)
+            put("observedCount", observed)
+            put("lastUpdatedAt", updated)
+        }
+    }
+
+    /** Merges two SiteStreamLinkProfile records keeping the stricter type and combined CDN/key hints. */
+    fun mergeSyncedStreamLinkProfiles(aRaw: JSONObject?, bRaw: JSONObject?): JSONObject? {
+        val a = sanitizeSiteStreamLinkProfile(aRaw)
+        val b = sanitizeSiteStreamLinkProfile(bRaw)
+        if (a == null) return b
+        if (b == null) return a
+        val aTs = parseIsoEpochMs(a.optString("lastUpdatedAt", ""))
+        val bTs = parseIsoEpochMs(b.optString("lastUpdatedAt", ""))
+        val newer = if (bTs >= aTs) b else a
+        val older = if (bTs >= aTs) a else b
+        fun rank(t: String): Int = when (t) {
+            "signed_expiring" -> 3
+            "header_or_cookie" -> 2
+            else -> 1
+        }
+        val nType = newer.optString("primaryType", "static_direct")
+        val oType = older.optString("primaryType", "static_direct")
+        val primaryType = if (rank(nType) >= rank(oType)) nType else oType
+        val mergedKeys = LinkedHashSet<String>()
+        listOf(newer, older).forEach { src ->
+            src.optJSONArray("signatureKeys")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val k = arr.optString(i, "").trim()
+                    if (k.isNotEmpty() && mergedKeys.size < 6) mergedKeys.add(k)
+                }
+            }
+        }
+        val mergedHosts = LinkedHashSet<String>()
+        listOf(newer, older).forEach { src ->
+            src.optJSONArray("sampleCdnHosts")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val h = arr.optString(i, "").trim().lowercase(Locale.US)
+                    if (h.isNotEmpty() && mergedHosts.size < 4) mergedHosts.add(h)
+                }
+            }
+        }
+        val reqRef = newer.optBoolean("requiresReferer", false) || older.optBoolean("requiresReferer", false)
+        val reqCookie = newer.optBoolean("requiresCookie", false) || older.optBoolean("requiresCookie", false)
+        val strategy = when {
+            reqCookie -> "browser_verify"
+            primaryType == "signed_expiring" -> "silent_sniff"
+            primaryType == "header_or_cookie" || reqRef -> "direct_with_headers"
+            else -> "direct"
+        }
+        val nTtl = newer.optInt("typicalTtlSeconds", 0)
+        val oTtl = older.optInt("typicalTtlSeconds", 0)
+        val mergedTtl = when {
+            nTtl > 0 && oTtl > 0 -> ((nTtl + oTtl) / 2.0).toInt()
+            nTtl > 0 -> nTtl
+            else -> oTtl
+        }
+        val reason = newer.optString("reason", "").ifBlank { older.optString("reason", "") }
+        return JSONObject().apply {
+            put("primaryType", primaryType)
+            put("preferredStrategy", strategy)
+            if (mergedTtl > 0) put("typicalTtlSeconds", mergedTtl)
+            if (mergedKeys.isNotEmpty()) put("signatureKeys", JSONArray(mergedKeys.toList()))
+            if (mergedHosts.isNotEmpty()) put("sampleCdnHosts", JSONArray(mergedHosts.toList()))
+            if (reqRef) put("requiresReferer", true)
+            if (reqCookie) put("requiresCookie", true)
+            if (reason.isNotEmpty()) put("reason", reason)
+            put("observedCount", maxOf(a.optInt("observedCount", 1), b.optInt("observedCount", 1)))
+            put("lastUpdatedAt", newer.optString("lastUpdatedAt", formatIsoUtc(System.currentTimeMillis())))
+        }
+    }
+
+    /** Merges incoming memory records with existing ones, preserving and intelligently merging streamLinkProfile. */
+    private fun mergeMemoryRecordsWithStreamLinkProfiles(existing: JSONArray?, incoming: JSONArray): JSONArray {
+        val existingByHost = LinkedHashMap<String, JSONObject>()
+        if (existing != null) {
+            for (i in 0 until existing.length()) {
+                val obj = existing.optJSONObject(i) ?: continue
+                val h = obj.optString("host", "").trim().lowercase(Locale.US)
+                if (h.isNotEmpty()) existingByHost[h] = obj
+            }
+        }
+        val out = JSONArray()
+        for (i in 0 until incoming.length()) {
+            val inc = incoming.optJSONObject(i) ?: continue
+            val copy = copyJsonObject(inc)
+            val h = copy.optString("host", "").trim().lowercase(Locale.US)
+            val old = if (h.isNotEmpty()) existingByHost[h] else null
+            val mergedProfile = mergeSyncedStreamLinkProfiles(
+                old?.optJSONObject("streamLinkProfile"),
+                copy.optJSONObject("streamLinkProfile"),
+            )
+            if (mergedProfile != null) {
+                copy.put("streamLinkProfile", mergedProfile)
+            }
+            out.put(copy)
+        }
+        return out
+    }
+
+    /** Extracts a deduplicated pool of search-worthy keywords from homepage sample cards (title, url). */
+    fun extractSuggestedKeywordPool(samples: List<Pair<String, String>>): List<String> {
+        val pool = ArrayList<String>()
+        val seen = HashSet<String>()
+        fun addUnique(raw: String?) {
+            val clean = raw?.trim().orEmpty()
+            if (clean.length < 2) return
+            val key = clean.lowercase(Locale.US).replace(Regex("[\\s\\-_·•:：./]+"), "")
+            if (key.isEmpty() || !seen.add(key)) return
+            pool.add(clean)
+        }
+        val titleCodeRe = Regex("""\b([a-z]{2,6})[-_\s](\d{2,6})\b""", RegexOption.IGNORE_CASE)
+        val urlCodeRe = Regex("""/(?:[a-z0-9]{1,10}/){0,3}([a-z]{2,6}-\d{2,6})(?:-[a-z0-9-]+)?(?:\.html?)?/?(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
+        val badCodePrefixes = setOf("EP", "CH", "HD", "NO", "VOL", "PT", "PART", "SEASON", "SS", "SE")
+        val bracketsRe = Regex("""\s*(?:\[[^\]]{1,24}\]|【[^】]{1,24}】|\([^)]{1,18}\)|（[^）]{1,18}）)\s*""")
+        val yearResRe = Regex("""\b(?:19|20)\d{2}\b|\b(?:2160p|1080p|720p|480p|4k|8k)\b""", RegexOption.IGNORE_CASE)
+        val punctRe = Regex("""[《》「」『』【】()（）\[\]:：·•,，。!！?？"'“”‘’|\\/]+""")
+        val cjkSegRe = Regex("""[\u4e00-\u9fff]{2,8}""")
+        val alnumRe = Regex("""^[a-z0-9]+$""", RegexOption.IGNORE_CASE)
+        val digitsRe = Regex("""^\d+$""")
+
+        for ((title, url) in samples) {
+            if (isAdOrNoiseTitle(title) || isNonVideoCardUrl(url)) continue
+            val rawTitle = title.replace(bracketsRe, " ").replace(yearResRe, " ").replace(KEYWORD_CJK_STOPWORDS_RE, " ").replace(WHITESPACE_REGEX, " ").trim()
+            val tc = titleCodeRe.find(rawTitle)
+            if (tc != null) {
+                val pref = tc.groupValues[1].uppercase(Locale.US)
+                if (pref !in badCodePrefixes) {
+                    addUnique("$pref-${tc.groupValues[2]}")
+                    continue
+                }
+            }
+            val uc = urlCodeRe.find(url)
+            if (uc != null) {
+                addUnique(uc.groupValues[1].uppercase(Locale.US))
+                continue
+            }
+            val cleaned = rawTitle.replace(punctRe, " ").replace(WHITESPACE_REGEX, " ").trim()
+            if (cleaned.isEmpty()) continue
+            val cjkHit = cjkSegRe.findAll(cleaned).map { it.value.take(5) }.firstOrNull { it.length >= 2 && it !in KEYWORD_GENERIC_CJK }
+            if (cjkHit != null) {
+                addUnique(if (cjkHit.length > 4) cjkHit.take(4) else cjkHit)
+                continue
+            }
+            val enWords = cleaned.split(Regex("[\\s\\-_]+")).map { it.trim() }.filter { w ->
+                w.length in 3..14 && alnumRe.matches(w) && !digitsRe.matches(w) && w.lowercase(Locale.US) !in KEYWORD_EN_STOPWORDS
+            }
+            if (enWords.size >= 2 && enWords[0].length + 1 + enWords[1].length <= 16) {
+                addUnique("${enWords[0]} ${enWords[1]}")
+            } else if (enWords.isNotEmpty()) {
+                addUnique(enWords[0])
+            }
+        }
+        return pool.take(12)
+    }
+
+    /** Picks stable seeded keywords from a pool and rotates cleanly across batches. */
+    fun pickSuggestedKeywords(
+        pool: List<String>,
+        seedKey: String,
+        count: Int = 3,
+        batchIndex: Int = 0,
+    ): List<String> {
+        if (pool.isEmpty()) return emptyList()
+        val safeCount = count.coerceIn(1, 5)
+        if (pool.size <= safeCount) return pool
+        var h = 2166136261L
+        for (ch in seedKey) {
+            h = (h xor ch.code.toLong()) and 0xFFFFFFFFL
+            h = (h * 16777619L) and 0xFFFFFFFFL
+        }
+        val arr = pool.toMutableList()
+        var state = if (h == 0L) 1L else h
+        for (i in arr.size - 1 downTo 1) {
+            state = (state + 0x6d2b79f5L) and 0xFFFFFFFFL
+            var t = ((state xor (state ushr 15)) * (1L or state)) and 0xFFFFFFFFL
+            t = ((t + ((t xor (t ushr 7)) * (61L or t))) xor t) and 0xFFFFFFFFL
+            val r = (t xor (t ushr 14)) and 0xFFFFFFFFL
+            val j = (r % (i + 1).toLong()).toInt()
+            val tmp = arr[i]
+            arr[i] = arr[j]
+            arr[j] = tmp
+        }
+        val start = (batchIndex.coerceAtLeast(0) * safeCount) % arr.size
+        return (0 until safeCount).map { arr[(start + it) % arr.size] }
+    }
+
+    /** Scans homepage HTML anchors to extract and pick up to 6 clean suggested search keywords. */
+    fun extractSuggestedKeywordsFromHtml(html: String, baseUrl: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val samples = ArrayList<Pair<String, String>>(40)
+        for (m in HTML_ANCHOR_REGEX.findAll(html)) {
+            if (samples.size >= 40) break
+            val attrs = m.groupValues[1]
+            val inner = m.groupValues[2]
+            val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: continue
+            val absUrl = resolveRelativeHttpUrl(baseUrl, href)
+            if (absUrl.isEmpty() || isNonVideoCardUrl(absUrl)) continue
+            val hasMediaPath = isDynamicCodeSlugHref(absUrl) ||
+                listOf("/voddetail/", "/detail/", "/video/", "/movie/", "/tv/", "/anime/", "/play/", "/watch/", "/film/").any { absUrl.lowercase(Locale.US).contains(it) }
+            val hasImg = inner.contains("<img", ignoreCase = true) || attrs.contains("data-original", ignoreCase = true)
+            if (!hasMediaPath && !hasImg) continue
+            val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()
+                ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
+                ?: stripHtmlTagsCompact(inner, 80)
+            val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
+            if (cleanTitle.length >= 2 && !isAdOrNoiseTitle(cleanTitle)) {
+                samples.add(cleanTitle to absUrl)
+            }
+        }
+        val pool = extractSuggestedKeywordPool(samples)
+        return pickSuggestedKeywords(pool, seedKey = extractHost(baseUrl), count = minOf(5, maxOf(1, pool.size)))
+    }
+
     private fun parseHtmlVodCards(
         html: String,
         siteName: String,
@@ -8374,9 +8801,9 @@ class $className : MainAPI() {
             val inner = m.groupValues[2]
             val rawHref = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
             val absUrl = resolveRelativeHttpUrl(baseUrl, rawHref)
-            if (absUrl.isEmpty() || !seenUrls.add(absUrl)) return@forEach
+            if (absUrl.isEmpty() || isNonVideoCardUrl(absUrl) || !seenUrls.add(absUrl)) return@forEach
             val lowerHref = rawHref.lowercase(Locale.US)
-            val hasMediaPath = detailHints.any { lowerHref.contains(it) }
+            val hasMediaPath = detailHints.any { lowerHref.contains(it) } || isDynamicCodeSlugHref(rawHref)
             val hasImg = inner.contains("<img", ignoreCase = true) || attrs.contains("data-original", ignoreCase = true)
             if (!hasMediaPath && !hasImg) return@forEach
 
@@ -8384,8 +8811,12 @@ class $className : MainAPI() {
                 ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
                 ?: stripHtmlTagsCompact(inner, 80)
             val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
-            if (cleanTitle.length < 2 || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) }) return@forEach
-            if (kwLower.isNotEmpty() && !cleanTitle.lowercase(Locale.US).contains(kwLower) && !hasMediaPath) {
+            if (cleanTitle.length < 2 || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
+            if (kwLower.isNotEmpty() &&
+                !cleanTitle.lowercase(Locale.US).contains(kwLower) &&
+                !urlMatchesDetailQuery(absUrl, kwLower) &&
+                !hasMediaPath
+            ) {
                 return@forEach
             }
 
@@ -8543,7 +8974,11 @@ class $className : MainAPI() {
                     if (discoveredDetailUrls.size < 30) {
                         hrefRe.findAll(body).take(40).forEach { hm ->
                             val u = hm.groupValues[1]
-                            if (u.contains("/vod") || u.contains("/video") || u.contains("/movie") || u.contains("/detail") || u.contains("/drama")) {
+                            if (!isNonVideoCardUrl(u) && (
+                                    u.contains("/vod") || u.contains("/video") || u.contains("/movie") ||
+                                    u.contains("/detail") || u.contains("/drama") || isDynamicCodeSlugHref(u)
+                                )
+                            ) {
                                 discoveredDetailUrls.add(u)
                             }
                         }
@@ -9418,6 +9853,37 @@ class $className : MainAPI() {
             .edit()
             .putLong(KEY_LAST_UPDATE_CHECK_MS, tsMs)
             .apply()
+    }
+
+    /** Strips APK download checksum sections and Markdown chrome from GitHub release notes. */
+    fun extractCleanReleaseNoteLines(body: String): List<String> {
+        if (body.isBlank()) return emptyList()
+        val out = ArrayList<String>(12)
+        var inDownloadSection = false
+        for (rawLine in body.split(Regex("\\r?\\n"))) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (Regex("^###\\s*APK\\s*下载").containsMatchIn(line)) {
+                inDownloadSection = true
+                continue
+            }
+            if (inDownloadSection) continue
+            if (Regex("^##\\s").containsMatchIn(line) || Regex("^>\\s*版本\\s").containsMatchIn(line)) continue
+            if (Regex("^###\\s*").containsMatchIn(line)) {
+                out.add(line.replace(Regex("^###\\s*"), ""))
+                if (out.size >= 12) break
+                continue
+            }
+            val cleaned = line
+                .replace(Regex("^\\d+\\.\\s*"), "• ")
+                .replace(Regex("^[-*]\\s*"), "• ")
+                .replace("**", "")
+                .replace("`", "")
+                .trim()
+            if (cleaned.isNotEmpty()) out.add(cleaned)
+            if (out.size >= 12) break
+        }
+        return out
     }
 
     fun exportSelectiveBackupJson(context: Context, sel: NativeBackupModuleSelection): String {

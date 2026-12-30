@@ -206,6 +206,7 @@ fun NativeAutoPipelineFullDialog(
     var useProxyBatch by remember(globalProxyEnabled) { mutableStateOf(globalProxyEnabled) }
     var autoSaveBatch by remember { mutableStateOf(true) }
     var batchRunning by remember { mutableStateOf(false) }
+    var batchCancelRef by remember { mutableStateOf<AtomicBoolean?>(null) }
     var progressDone by remember { mutableStateOf(0) }
     var progressTotal by remember { mutableStateOf(0) }
     var liveResults by remember { mutableStateOf<List<NativeAutoExtractResult>>(emptyList()) }
@@ -593,42 +594,62 @@ fun NativeAutoPipelineFullDialog(
                             Switch(checked = useProxyBatch, onCheckedChange = { useProxyBatch = it }, enabled = !batchRunning)
                         }
                     }
-                    Button(
-                        enabled = !batchRunning && parsedUrls.isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Violet600),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth().height(36.dp),
-                        onClick = {
-                            batchRunning = true
-                            progressDone = 0
-                            progressTotal = parsedUrls.size
-                            liveResults = emptyList()
-                            finalSummary = null
-                            scope.launch {
-                                val summary = withContext(Dispatchers.IO) {
-                                    NativeStore.runAutoPipelineBatch(
-                                        context = context,
-                                        workspaceId = workspaceId,
-                                        urls = parsedUrls,
-                                        useProxy = useProxyBatch,
-                                        autoSaveToWorkspace = autoSaveBatch,
-                                        onProgress = { done, total, latest ->
-                                            scope.launch(Dispatchers.Main.immediate) {
-                                                progressDone = done
-                                                progressTotal = total
-                                                liveResults = liveResults + latest
-                                            }
-                                        },
-                                    )
-                                }
-                                batchRunning = false
-                                finalSummary = summary
-                                liveResults = summary.items
-                                onPipelineCompleted(summary)
-                            }
-                        },
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(if (batchRunning) "并发提取中 ($progressDone/$progressTotal)..." else "开始批量静默提取 (${parsedUrls.size})", fontSize = 11.5.sp)
+                        Button(
+                            enabled = !batchRunning && parsedUrls.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Violet600),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f).height(36.dp),
+                            onClick = {
+                                val cancelFlag = AtomicBoolean(false)
+                                batchCancelRef = cancelFlag
+                                batchRunning = true
+                                progressDone = 0
+                                progressTotal = parsedUrls.size
+                                liveResults = emptyList()
+                                finalSummary = null
+                                scope.launch {
+                                    val summary = withContext(Dispatchers.IO) {
+                                        NativeStore.runAutoPipelineBatch(
+                                            context = context,
+                                            workspaceId = workspaceId,
+                                            urls = parsedUrls,
+                                            useProxy = useProxyBatch,
+                                            autoSaveToWorkspace = autoSaveBatch,
+                                            cancelFlag = cancelFlag,
+                                            onProgress = { done, total, latest ->
+                                                scope.launch(Dispatchers.Main.immediate) {
+                                                    progressDone = done
+                                                    progressTotal = total
+                                                    liveResults = liveResults + latest
+                                                }
+                                            },
+                                        )
+                                    }
+                                    batchRunning = false
+                                    batchCancelRef = null
+                                    finalSummary = summary
+                                    liveResults = summary.items
+                                    onPipelineCompleted(summary)
+                                }
+                            },
+                        ) {
+                            Text(if (batchRunning) "并发提取中 ($progressDone/$progressTotal)..." else "开始批量静默提取 (${parsedUrls.size})", fontSize = 11.5.sp)
+                        }
+                        if (batchRunning) {
+                            OutlinedButton(
+                                onClick = { batchCancelRef?.set(true) },
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Text("停止队列", fontSize = 11.5.sp, color = StreamForgeLightColors.Rose700)
+                            }
+                        }
                     }
 
                     if (batchRunning || progressTotal > 0) {
@@ -672,6 +693,8 @@ fun NativeAutoPipelineFullDialog(
                         ) {
                             OutlinedButton(
                                 onClick = {
+                                    val cancelFlag = AtomicBoolean(false)
+                                    batchCancelRef = cancelFlag
                                     batchRunning = true
                                     progressDone = 0
                                     progressTotal = cfFailedUrls.size
@@ -687,6 +710,7 @@ fun NativeAutoPipelineFullDialog(
                                                 urls = cfFailedUrls,
                                                 useProxy = useProxyBatch,
                                                 autoSaveToWorkspace = autoSaveBatch,
+                                                cancelFlag = cancelFlag,
                                                 onProgress = { done, total, latest ->
                                                     scope.launch(Dispatchers.Main.immediate) {
                                                         progressDone = done
@@ -697,6 +721,7 @@ fun NativeAutoPipelineFullDialog(
                                             )
                                         }
                                         batchRunning = false
+                                        batchCancelRef = null
                                         finalSummary = summary
                                         liveResults = keptSuccess + summary.items
                                         onPipelineCompleted(summary)

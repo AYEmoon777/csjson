@@ -1796,10 +1796,18 @@ private fun NativeMainShell(
                 editingSitePair = null
                 deepDebugPair = wsId to site
             },
-            onSaveDetails = { newName, newUrl ->
+            onSaveDetails = { newName, newUrl, newLang, newStatus ->
                 scope.launch {
                     val res = withContext(Dispatchers.IO) {
-                        NativeStore.updateSiteDetails(context, wsId, site.id, newName, newUrl)
+                        NativeStore.updateSiteDetails(
+                            context = context,
+                            workspaceId = wsId,
+                            siteId = site.id,
+                            rawName = newName,
+                            rawBaseUrl = newUrl,
+                            language = newLang,
+                            pluginStatus = newStatus,
+                        )
                     }
                     res.onSuccess { updated ->
                         snapshot = updated
@@ -3267,6 +3275,7 @@ private fun NativeExtractorScreen(
                     referer = quickResumeItem.referer.ifBlank { quickResumeItem.detailUrl.ifBlank { quickResumeItem.pageUrl } },
                     useProxy = quickResumeItem.useProxy,
                     maxDimPx = 180,
+                    detailUrl = quickResumeItem.detailUrl.ifBlank { quickResumeItem.pageUrl },
                 )
                 val pInfo = playlistSummaryMap[quickResumeItem.key]
                 val hasNextEp = pInfo != null && pInfo.second > 1 && pInfo.first >= 0 && pInfo.first + 1 < pInfo.second
@@ -4856,6 +4865,7 @@ private fun NativeMemoryAndHistoryScreen(
                             referer = fav.baseUrl,
                             useProxy = fav.useProxy,
                             maxDimPx = 220,
+                            detailUrl = fav.baseUrl,
                         )
                         Surface(
                             color = StreamForgeLightColors.White,
@@ -5405,6 +5415,7 @@ private fun WatchHistoryRowCard(
         referer = item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
         useProxy = item.useProxy,
         maxDimPx = 280,
+        detailUrl = item.detailUrl.ifBlank { item.pageUrl },
     )
 
     Surface(
@@ -5991,6 +6002,7 @@ private fun NativeGitHubAndSystemScreen(
     var repoText by remember(snapshot.updateRepo) { mutableStateOf(snapshot.updateRepo) }
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
+    var unreadCrashCount by remember { mutableStateOf(0) }
     var cacheSummary by remember { mutableStateOf("计算中...") }
     var autoUpdateEnabled by remember { mutableStateOf(NativeStore.isAutoUpdateCheckEnabled(context)) }
     val lastCheckAtMs = remember(isCheckingRelease) { NativeStore.getLastUpdateCheckAtMs(context) }
@@ -6003,10 +6015,12 @@ private fun NativeGitHubAndSystemScreen(
         val info = withContext(Dispatchers.IO) {
             val v = CrashLogManager.getAppVersion(context).ifBlank { "未知版本" }
             val c = CrashLogManager.getLogs(context).length()
-            v to c
+            val u = CrashLogManager.getUnreadCount(context)
+            Triple(v, c, u)
         }
         versionStr = info.first
         crashCount = info.second
+        unreadCrashCount = info.third
     }
 
     LaunchedEffect(posterCacheTick) {
@@ -6172,18 +6186,22 @@ private fun NativeGitHubAndSystemScreen(
                             modifier = Modifier.clickable { onOpenDebugLogs() },
                         )
                         Text(
-                            text = "异常日志 ›",
+                            text = if (unreadCrashCount > 0) "异常日志 ($unreadCrashCount 未读) ›" else "异常日志 ›",
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (crashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Blue600,
+                            fontWeight = if (unreadCrashCount > 0) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (unreadCrashCount > 0 || crashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Blue600,
                             modifier = Modifier.clickable { onOpenCrashLogs() },
                         )
                     }
                 }
                 Text(
-                    text = "当前版本：$versionStr · 异常日志：$crashCount 条",
+                    text = if (unreadCrashCount > 0) {
+                        "当前版本：$versionStr · 异常日志：$crashCount 条（$unreadCrashCount 条未读）"
+                    } else {
+                        "当前版本：$versionStr · 异常日志：$crashCount 条"
+                    },
                     fontSize = 11.5.sp,
-                    color = StreamForgeLightColors.Slate500,
+                    color = if (unreadCrashCount > 0) StreamForgeLightColors.Rose600 else StreamForgeLightColors.Slate500,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -6516,7 +6534,7 @@ private fun NativeSiteManageDialog(
     onOpenBrowser: () -> Unit,
     onSearchVod: () -> Unit,
     onOpenDeepDebug: () -> Unit = {},
-    onSaveDetails: (name: String, baseUrl: String) -> Unit,
+    onSaveDetails: (name: String, baseUrl: String, language: String, pluginStatus: Int) -> Unit,
     onToggleEnabled: () -> Unit,
     onToggleProxy: () -> Unit,
     onPinToTop: () -> Unit = {},
@@ -6527,6 +6545,12 @@ private fun NativeSiteManageDialog(
 ) {
     var editName by remember(site.id) { mutableStateOf(site.name) }
     var editUrl by remember(site.id) { mutableStateOf(site.baseUrl) }
+    var editLang by remember(site.id) {
+        mutableStateOf(site.rawJson.optString("language", "zh").lowercase(Locale.US).ifBlank { "zh" })
+    }
+    var editStatus by remember(site.id) {
+        mutableStateOf(site.rawJson.optInt("status", 1).coerceIn(0, 3))
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -6567,6 +6591,56 @@ private fun NativeSiteManageDialog(
                     fontSize = 11.sp,
                     color = StreamForgeLightColors.Slate500,
                 )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("插件语言", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate600)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val langOptions = listOf("zh" to "zh (中文)", "ja" to "ja (日本語)", "en" to "en (English)", "multi" to "multi (多语言)")
+                        langOptions.forEach { (code, label) ->
+                            val selected = editLang == code
+                            Surface(
+                                color = if (selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate50,
+                                border = BorderStroke(1.dp, if (selected) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.clickable { editLang = code },
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.5.sp,
+                                    color = if (selected) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate600,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("运行状态", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate600)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val statusOptions = listOf(1 to "1 正常", 2 to "2 较慢", 3 to "3 测试版", 0 to "0 维护中")
+                        statusOptions.forEach { (st, label) ->
+                            val selected = editStatus == st
+                            Surface(
+                                color = if (selected) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Slate50,
+                                border = BorderStroke(1.dp, if (selected) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier.clickable { editStatus = st },
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.5.sp,
+                                    color = if (selected) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Slate600,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -6726,7 +6800,7 @@ private fun NativeSiteManageDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSaveDetails(editName, editUrl) },
+                onClick = { onSaveDetails(editName, editUrl, editLang, editStatus) },
                 colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Slate900),
                 shape = RoundedCornerShape(8.dp),
             ) {
@@ -10582,6 +10656,14 @@ private fun NativeAutoUpdateModal(
                     )
                 }
                 if (result.body.isNotBlank()) {
+                    val cleanNoteLines = remember(result.body) {
+                        NativeStore.extractCleanReleaseNoteLines(result.body)
+                    }
+                    val displayNotes = if (cleanNoteLines.isNotEmpty()) {
+                        cleanNoteLines.joinToString("\n")
+                    } else {
+                        result.body.take(1000)
+                    }
                     Surface(
                         color = StreamForgeLightColors.Slate50,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -10589,7 +10671,7 @@ private fun NativeAutoUpdateModal(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = result.body.take(1000),
+                            text = displayNotes,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = StreamForgeLightColors.Slate700,
