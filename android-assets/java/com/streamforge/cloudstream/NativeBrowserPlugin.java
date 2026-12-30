@@ -4313,6 +4313,11 @@ public class NativeBrowserPlugin extends Plugin {
         final String tagColorsJson = call.getString("tagColorsJson", "");
         final String siteMemoryJson = call.getString("siteMemoryJson", "");
         final String updateRepo = call.getString("updateRepo", "");
+        final String githubClientId = call.getString("githubClientId", "");
+        final String githubToken = call.getString("githubToken", "");
+        final String githubRefreshToken = call.getString("githubRefreshToken", "");
+        final String githubUserLogin = call.getString("githubUserLogin", "");
+        final String githubUserName = call.getString("githubUserName", "");
 
         new Thread(new Runnable() {
             @Override
@@ -4325,7 +4330,12 @@ public class NativeBrowserPlugin extends Plugin {
                             watchHistoryJson,
                             tagColorsJson,
                             siteMemoryJson,
-                            updateRepo
+                            updateRepo,
+                            githubClientId,
+                            githubToken,
+                            githubRefreshToken,
+                            githubUserLogin,
+                            githubUserName
                     );
                     JSObject ret = new JSObject();
                     ret.put("synced", true);
@@ -4347,6 +4357,31 @@ public class NativeBrowserPlugin extends Plugin {
                 }
             }
         }, "sf-native-sync").start();
+    }
+
+    @PluginMethod
+    public void readNativeStoreSnapshot(final PluginCall call) {
+        final Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Context unavailable");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    java.util.Map<String, String> data = NativeStore.exportSnapshotForWebJson(ctx.getApplicationContext());
+                    JSObject ret = new JSObject();
+                    for (java.util.Map.Entry<String, String> entry : data.entrySet()) {
+                        ret.put(entry.getKey(), entry.getValue() != null ? entry.getValue() : "");
+                    }
+                    ret.put("ok", true);
+                    call.resolve(ret);
+                } catch (Throwable t) {
+                    call.reject("读取原生数据失败：" + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                }
+            }
+        }, "sf-native-export").start();
     }
 
     @PluginMethod

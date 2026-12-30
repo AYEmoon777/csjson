@@ -66,6 +66,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -176,6 +178,10 @@ fun NativeYoutubePlayerOverlay(
     var isYtDragging by remember { mutableStateOf(false) }
     var isPortraitFsDragging by remember { mutableStateOf(false) }
     var isMiniDragging by remember { mutableStateOf(false) }
+    var liveDragYtProgress by remember { mutableFloatStateOf(-1f) }
+    var liveDragFsProgress by remember { mutableFloatStateOf(-1f) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var attachedTextureView by remember { mutableStateOf<TextureView?>(null) }
     var customMiniRect by remember { mutableStateOf<NativePipRect?>(null) }
     var preferredMiniWidthDp by remember {
         mutableFloatStateOf(FloatingPipService.getSavedPreferredWidthDp(context).toFloat())
@@ -272,47 +278,62 @@ fun NativeYoutubePlayerOverlay(
     }
 
     fun buildYoutubeMediaSource(s: NativeYoutubePlayerSession, stripReferer: Boolean): MediaSource {
-        val effectiveReferer = if (stripReferer) "" else s.referer
-        val effectiveOrigin = if (stripReferer) "" else s.origin
-        val needLocalTunnel = s.useProxy || s.cookie.isNotBlank() || effectiveReferer.isNotBlank()
-        val finalUrl = if (needLocalTunnel) {
+        val cleanUrl = s.streamUrl.trim()
+        val effectiveReferer = if (stripReferer) "" else s.referer.trim()
+        val effectiveOrigin = if (stripReferer) "" else s.origin.trim()
+        val effectiveUa = s.userAgent.trim()
+        val effectiveCookie = s.cookie.trim()
+        val likelyHls = s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
+
+        // IMPORTANT: LocalMediaProxy.register() is a progressive single-URL proxy and does NOT
+        // rewrite relative .ts segment URLs inside .m3u8 playlists. Pass Referer/Origin/Cookie/UA
+        // directly via DefaultHttpDataSource.Factory (exact proven pipeline of NativeComposePlayerActivity)
+        // and only tunnel progressive MP4 streams when SOCKS5 proxy is actively enabled.
+        val useProgressiveTunnel = !likelyHls && s.useProxy && ProxyRouter.isEnabled()
+        val finalUrl = if (useProgressiveTunnel) {
             try {
                 LocalMediaProxy.getInstance().register(
-                    s.streamUrl,
+                    cleanUrl,
                     effectiveReferer,
                     effectiveOrigin,
-                    s.userAgent,
-                    s.cookie,
-                    s.useProxy,
-                    if (s.isHls) "stream.m3u8" else "stream.mp4",
-                ).ifBlank { s.streamUrl }
+                    effectiveUa,
+                    effectiveCookie,
+                    true,
+                    "stream.mp4",
+                ).ifBlank { cleanUrl }
             } catch (_: Throwable) {
-                s.streamUrl
+                cleanUrl
             }
         } else {
-            s.streamUrl
+            cleanUrl
         }
+
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(12000)
             .setReadTimeoutMs(18000)
-        if (!needLocalTunnel) {
-            if (s.userAgent.isNotBlank()) httpFactory.setUserAgent(s.userAgent)
-            val hdrs = HashMap<String, String>()
+        if (!useProgressiveTunnel) {
+            val hdrs = LinkedHashMap<String, String>()
             if (effectiveReferer.isNotBlank()) hdrs["Referer"] = effectiveReferer
             if (effectiveOrigin.isNotBlank()) hdrs["Origin"] = effectiveOrigin
-            if (s.cookie.isNotBlank()) hdrs["Cookie"] = s.cookie
+            if (effectiveUa.isNotBlank()) {
+                hdrs["User-Agent"] = effectiveUa
+                httpFactory.setUserAgent(effectiveUa)
+            }
+            if (effectiveCookie.isNotBlank()) hdrs["Cookie"] = effectiveCookie
             if (hdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(hdrs)
         }
+
         val itemBuilder = MediaItem.Builder().setUri(Uri.parse(finalUrl))
-        val likelyHls = s.isHls || NativeStore.isHlsStreamUrl(s.streamUrl)
         if (likelyHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             return HlsMediaSource.Factory(httpFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(itemBuilder.build())
         }
-        return DefaultMediaSourceFactory(httpFactory).createMediaSource(itemBuilder.build())
+        return DefaultMediaSourceFactory(context.applicationContext)
+            .setDataSourceFactory(httpFactory)
+            .createMediaSource(itemBuilder.build())
     }
 
     fun loadSessionIntoPlayer(s: NativeYoutubePlayerSession, stripReferer: Boolean = false) {
@@ -592,11 +613,23 @@ fun NativeYoutubePlayerOverlay(
         val viewport = NativeViewportSize(maxWidth.value, maxHeight.value)
         val aspectRatio = NativeYoutubeGeometry.sanitizeAspectRatio(videoWidth, videoHeight)
         val safeTopBarDp = max(56f, topBarBottomDp)
-        val ytP = ytProgress.value
-        val fsP = portraitFsProgress.value
+        val ytP = if (isYtDragging && liveDragYtProgress >= 0f) liveDragYtProgress else ytProgress.value
+        val fsP = if (isPortraitFsDragging && liveDragFsProgress >= 0f) liveDragFsProgress else portraitFsProgress.value
         val isMiniSettled = ytP >= 0.98f && !isYtDragging && fsP < 0.02f
         val isPortraitFsActive = fsP > 0.01f
         val isTransitioning = isYtDragging || isPortraitFsDragging || (ytP > 0.01f && ytP < 0.99f) || (fsP > 0.01f && fsP < 0.99f)
+
+        val latestIsMiniSettled by rememberUpdatedState(isMiniSettled)
+        val latestIsPortraitFsActive by rememberUpdatedState(isPortraitFsActive)
+        val latestViewport by rememberUpdatedState(viewport)
+        val latestAspectRatio by rememberUpdatedState(aspectRatio)
+        val latestSafeTopBarDp by rememberUpdatedState(safeTopBarDp)
+        val latestPreferredMiniWidth by rememberUpdatedState(preferredMiniWidthDp)
+        val latestCustomMiniRect by rememberUpdatedState(customMiniRect)
+        val latestPlaybackError by rememberUpdatedState(playbackError)
+        val latestPlaybackSpeed by rememberUpdatedState(currentPlaybackSpeed)
+        val latestVideoWidth by rememberUpdatedState(videoWidth)
+        val latestVideoHeight by rememberUpdatedState(videoHeight)
 
         val ytFrame = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
             progress = ytP,
@@ -798,6 +831,7 @@ fun NativeYoutubePlayerOverlay(
                 }
                 .width(activeW.dp)
                 .height(activeH.dp)
+                .onGloballyPositioned { stageCoords = it }
                 .then(
                     if (activeShadow > 0.05f) {
                         Modifier.shadow(
@@ -810,26 +844,35 @@ fun NativeYoutubePlayerOverlay(
                 )
                 .clip(RoundedCornerShape(activeRadius.dp))
                 .background(Color.Black)
-                .pointerInput(isMiniSettled, isPortraitFsActive, viewport, aspectRatio, safeTopBarDp) {
+                .pointerInput(Unit) {
                     var lastTapTimeMs = 0L
                     var lastTapX = 0f
                     awaitEachGesture {
                         val firstDown = awaitFirstDown(requireUnconsumed = false)
-                        val startX = firstDown.position.x
-                        val startY = firstDown.position.y
+                        val startLocalX = firstDown.position.x
+                        val startWin = stageCoords?.localToWindow(firstDown.position) ?: firstDown.position
                         val downTime = System.currentTimeMillis()
+                        val gestureMiniAtStart = latestIsMiniSettled
+                        val gestureFsAtStart = latestIsPortraitFsActive
+                        val vpStart = latestViewport
+                        val arStart = latestAspectRatio
+                        val topBarStart = latestSafeTopBarDp
+                        val prefWStart = latestPreferredMiniWidth
                         var gestureMode = "none" // "none" | "yt_pull" | "fs_pull" | "mini_drag" | "mini_pinch" | "boost2x"
                         val startYtP = ytProgress.value
                         val startFsP = portraitFsProgress.value
-                        val miniStartRect: NativePipRect = customMiniRect ?: NativeYoutubeGeometry.getYoutubeMiniRect(
-                            viewport = viewport,
-                            aspectRatio = aspectRatio,
-                            preferredWidth = preferredMiniWidthDp,
+                        val miniStartRect: NativePipRect = latestCustomMiniRect ?: NativeYoutubeGeometry.getYoutubeMiniRect(
+                            viewport = vpStart,
+                            aspectRatio = arStart,
+                            preferredWidth = prefWStart,
                         ).let { f -> NativePipRect(x = f.x, y = f.y, width = f.width) }
                         var liveMiniRect: NativePipRect = miniStartRect
+                        var prevPinchDist = -1f
+                        var prevPinchCenterWinX = 0f
+                        var prevPinchCenterWinY = 0f
 
                         // Arm YouTube long-press 2x speed boost in top-docked or portrait fullscreen mode
-                        val boostJob = if (!isMiniSettled && playbackError.isEmpty()) {
+                        val boostJob = if (!gestureMiniAtStart && latestPlaybackError.isEmpty()) {
                             scope.launch {
                                 delay(320L)
                                 if (gestureMode == "none") {
@@ -843,200 +886,265 @@ fun NativeYoutubePlayerOverlay(
                             null
                         }
 
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val pressedChanges = event.changes.filter { it.pressed }
-                            if (pressedChanges.isEmpty()) {
-                                boostJob?.cancel()
-                                if (gestureMode == "boost2x" || isSpeedBoost2x) {
-                                    isSpeedBoost2x = false
-                                    exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
-                                } else if (gestureMode == "yt_pull") {
-                                    isYtDragging = false
-                                    val f = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
-                                        progress = ytProgress.value,
-                                        viewport = viewport,
-                                        aspectRatio = aspectRatio,
-                                        topBarBottom = safeTopBarDp,
-                                        preferredMiniWidth = preferredMiniWidthDp,
-                                        customMiniRect = customMiniRect,
-                                    )
-                                    val shouldMin = NativeYoutubeGeometry.hasPlayerCrossedScreenCenter(
-                                        f.y,
-                                        f.videoHeight,
-                                        viewport.height,
-                                    )
-                                    animateYoutubeTo(if (shouldMin) 1f else 0f)
-                                } else if (gestureMode == "fs_pull") {
-                                    isPortraitFsDragging = false
-                                    animatePortraitFsTo(if (portraitFsProgress.value < 0.65f) 0f else 1f)
-                                } else if (gestureMode == "mini_drag") {
-                                    isMiniDragging = false
-                                    customMiniRect = NativeYoutubeGeometry.clampPipRect(
-                                        rect = liveMiniRect,
-                                        viewport = viewport,
-                                        aspectRatio = aspectRatio,
-                                        topSafeInset = safeTopBarDp + 4f,
-                                        bottomSafeInset = 14f,
-                                    )
-                                } else if (gestureMode == "mini_pinch") {
-                                    isMiniDragging = false
-                                    resizeBadgeText = null
-                                    val clamped = NativeYoutubeGeometry.clampPipRect(
-                                        rect = liveMiniRect,
-                                        viewport = viewport,
-                                        aspectRatio = aspectRatio,
-                                        topSafeInset = safeTopBarDp + 4f,
-                                        bottomSafeInset = 14f,
-                                    )
-                                    customMiniRect = clamped
-                                    preferredMiniWidthDp = clamped.width
-                                    FloatingPipService.savePreferredWidthDp(context, clamped.width.roundToInt())
-                                } else if (System.currentTimeMillis() - downTime < 340L) {
-                                    // Tap or Double-Tap
-                                    val now = System.currentTimeMillis()
-                                    val isDoubleTap = (now - lastTapTimeMs) < 300L && abs(startX - lastTapX) < size.width * 0.35f
-                                    if (isDoubleTap) {
-                                        lastTapTimeMs = 0L
-                                        if (isMiniSettled) {
-                                            animateYoutubeTo(0f)
-                                        } else {
-                                            val seekSec = gestureMemory.doubleTapSeekSec.coerceIn(5, 30)
-                                            if (startX < size.width * 0.42f) {
-                                                stepSeekSeconds(-seekSec)
-                                            } else if (startX > size.width * 0.58f) {
-                                                stepSeekSeconds(seekSec)
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressedChanges = event.changes.filter { it.pressed }
+                                if (pressedChanges.isEmpty()) {
+                                    boostJob?.cancel()
+                                    if (gestureMode == "boost2x" || isSpeedBoost2x) {
+                                        isSpeedBoost2x = false
+                                        exoPlayer.setPlaybackSpeed(latestPlaybackSpeed.coerceIn(0.5f, 2.0f))
+                                    } else if (gestureMode == "yt_pull") {
+                                        val finalP = if (liveDragYtProgress >= 0f) liveDragYtProgress else ytProgress.value
+                                        isYtDragging = false
+                                        liveDragYtProgress = -1f
+                                        val f = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
+                                            progress = finalP,
+                                            viewport = vpStart,
+                                            aspectRatio = arStart,
+                                            topBarBottom = topBarStart,
+                                            preferredMiniWidth = prefWStart,
+                                            customMiniRect = latestCustomMiniRect,
+                                        )
+                                        val shouldMin = NativeYoutubeGeometry.hasPlayerCrossedScreenCenter(
+                                            f.y,
+                                            f.videoHeight,
+                                            vpStart.height,
+                                        )
+                                        scope.launch {
+                                            ytProgress.snapTo(finalP)
+                                            animateYoutubeTo(if (shouldMin) 1f else 0f)
+                                        }
+                                    } else if (gestureMode == "fs_pull") {
+                                        val finalFsP = if (liveDragFsProgress >= 0f) liveDragFsProgress else portraitFsProgress.value
+                                        isPortraitFsDragging = false
+                                        liveDragFsProgress = -1f
+                                        scope.launch {
+                                            portraitFsProgress.snapTo(finalFsP)
+                                            animatePortraitFsTo(if (finalFsP < 0.65f) 0f else 1f)
+                                        }
+                                    } else if (gestureMode == "mini_drag") {
+                                        isMiniDragging = false
+                                        customMiniRect = NativeYoutubeGeometry.clampPipRect(
+                                            rect = liveMiniRect,
+                                            viewport = vpStart,
+                                            aspectRatio = arStart,
+                                            topSafeInset = topBarStart + 4f,
+                                            bottomSafeInset = 14f,
+                                        )
+                                    } else if (gestureMode == "mini_pinch") {
+                                        isMiniDragging = false
+                                        resizeBadgeText = null
+                                        val clamped = NativeYoutubeGeometry.clampPipRect(
+                                            rect = liveMiniRect,
+                                            viewport = vpStart,
+                                            aspectRatio = arStart,
+                                            topSafeInset = topBarStart + 4f,
+                                            bottomSafeInset = 14f,
+                                        )
+                                        customMiniRect = clamped
+                                        preferredMiniWidthDp = clamped.width
+                                        FloatingPipService.savePreferredWidthDp(context, clamped.width.roundToInt())
+                                    } else if (System.currentTimeMillis() - downTime < 340L) {
+                                        // Tap or Double-Tap
+                                        val now = System.currentTimeMillis()
+                                        val isDoubleTap = (now - lastTapTimeMs) < 300L && abs(startLocalX - lastTapX) < size.width * 0.35f
+                                        if (isDoubleTap) {
+                                            lastTapTimeMs = 0L
+                                            if (gestureMiniAtStart) {
+                                                animateYoutubeTo(0f)
                                             } else {
-                                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                                val seekSec = gestureMemory.doubleTapSeekSec.coerceIn(5, 30)
+                                                if (startLocalX < size.width * 0.42f) {
+                                                    stepSeekSeconds(-seekSec)
+                                                } else if (startLocalX > size.width * 0.58f) {
+                                                    stepSeekSeconds(seekSec)
+                                                } else {
+                                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                                }
                                             }
+                                        } else {
+                                            lastTapTimeMs = now
+                                            lastTapX = startLocalX
+                                            controlsVisible = !controlsVisible
+                                            hudTick++
+                                        }
+                                    }
+                                    break
+                                }
+
+                                if (gestureMode == "boost2x") {
+                                    pressedChanges.forEach { it.consume() }
+                                    continue
+                                }
+
+                                // 2-finger pinch zoom inside floating mini player using window-space positions (zero feedback jitter)
+                                if (gestureMiniAtStart && pressedChanges.size >= 2) {
+                                    boostJob?.cancel()
+                                    gestureMode = "mini_pinch"
+                                    isMiniDragging = true
+                                    val coords = stageCoords
+                                    val p0 = coords?.localToWindow(pressedChanges[0].position) ?: pressedChanges[0].position
+                                    val p1 = coords?.localToWindow(pressedChanges[1].position) ?: pressedChanges[1].position
+                                    val dist = kotlin.math.hypot((p1.x - p0.x).toDouble(), (p1.y - p0.y).toDouble()).toFloat()
+                                    val midX = (p0.x + p1.x) / 2f
+                                    val midY = (p0.y + p1.y) / 2f
+                                    if (prevPinchDist > 12f && dist > 12f) {
+                                        val zoom = (dist / prevPinchDist).coerceIn(0.8f, 1.25f)
+                                        val panX = midX - prevPinchCenterWinX
+                                        val panY = midY - prevPinchCenterWinY
+                                        val curW = liveMiniRect.width
+                                        val nextW = (curW * zoom).coerceIn(
+                                            NativeYoutubeGeometry.PIP_MIN_WIDTH,
+                                            NativeYoutubeGeometry.getMaxPipWidth(vpStart, arStart),
+                                        )
+                                        val curH = curW / arStart
+                                        val nextH = nextW / arStart
+                                        val cx = liveMiniRect.x + curW / 2f + panX / density.density
+                                        val cy = liveMiniRect.y + curH / 2f + panY / density.density
+                                        liveMiniRect = NativePipRect(
+                                            x = cx - nextW / 2f,
+                                            y = cy - nextH / 2f,
+                                            width = nextW,
+                                        )
+                                        customMiniRect = liveMiniRect
+                                        val rl = NativeYoutubeGeometry.formatAspectRatioLabel(latestVideoWidth, latestVideoHeight)
+                                        resizeBadgeText = "${nextW.roundToInt()}dp" + if (rl.isNotBlank()) " · $rl" else ""
+                                    }
+                                    prevPinchDist = dist
+                                    prevPinchCenterWinX = midX
+                                    prevPinchCenterWinY = midY
+                                    pressedChanges.forEach { it.consume() }
+                                    continue
+                                } else {
+                                    prevPinchDist = -1f
+                                }
+
+                                val ch = pressedChanges.first()
+                                // Window-space delta: completely immune to .offset/.width/.height changes on this Box!
+                                val curWin = stageCoords?.localToWindow(ch.position) ?: ch.position
+                                val dxPx = curWin.x - startWin.x
+                                val dyPx = curWin.y - startWin.y
+                                val dxDp = dxPx / density.density
+                                val dyDp = dyPx / density.density
+
+                                if (abs(dxDp) > 8f || abs(dyDp) > 8f) {
+                                    boostJob?.cancel()
+                                }
+
+                                if (gestureMode == "none") {
+                                    if (gestureMiniAtStart) {
+                                        if (abs(dxDp) > 5f || abs(dyDp) > 5f) {
+                                            gestureMode = "mini_drag"
+                                            isMiniDragging = true
+                                            controlsVisible = false
+                                        }
+                                    } else if (gestureFsAtStart) {
+                                        if (dyDp > 10f && abs(dyPx) >= abs(dxPx)) {
+                                            gestureMode = "fs_pull"
+                                            isPortraitFsDragging = true
+                                            liveDragFsProgress = startFsP
+                                            controlsVisible = false
                                         }
                                     } else {
-                                        lastTapTimeMs = now
-                                        lastTapX = startX
-                                        controlsVisible = !controlsVisible
-                                        hudTick++
+                                        if (dyDp > 6f && abs(dyPx) >= abs(dxPx) * 0.95f) {
+                                            gestureMode = "yt_pull"
+                                            isYtDragging = true
+                                            liveDragYtProgress = startYtP
+                                            controlsVisible = false
+                                        }
                                     }
                                 }
-                                break
-                            }
 
-                            if (gestureMode == "boost2x") {
-                                pressedChanges.forEach { it.consume() }
-                                continue
-                            }
-
-                            // 2-finger pinch zoom inside floating mini player
-                            if (isMiniSettled && pressedChanges.size >= 2) {
-                                boostJob?.cancel()
-                                gestureMode = "mini_pinch"
-                                isMiniDragging = true
-                                val zoom = event.calculateZoom()
-                                val pan = event.calculatePan()
-                                if (zoom != 1f || pan.x != 0f || pan.y != 0f) {
-                                    val curW = liveMiniRect.width
-                                    val nextW = (curW * zoom).coerceIn(
-                                        NativeYoutubeGeometry.PIP_MIN_WIDTH,
-                                        NativeYoutubeGeometry.getMaxPipWidth(viewport, aspectRatio),
-                                    )
-                                    val curH = curW / aspectRatio
-                                    val nextH = nextW / aspectRatio
-                                    val cx = liveMiniRect.x + curW / 2f + pan.x / density.density
-                                    val cy = liveMiniRect.y + curH / 2f + pan.y / density.density
-                                    liveMiniRect = NativePipRect(
-                                        x = cx - nextW / 2f,
-                                        y = cy - nextH / 2f,
-                                        width = nextW,
-                                    )
-                                    customMiniRect = liveMiniRect
-                                    val rl = NativeYoutubeGeometry.formatAspectRatioLabel(videoWidth, videoHeight)
-                                    resizeBadgeText = "${nextW.roundToInt()}dp" + if (rl.isNotBlank()) " · $rl" else ""
-                                    pressedChanges.forEach { it.consume() }
-                                }
-                                continue
-                            }
-
-                            val ch = pressedChanges.first()
-                            val dxPx = ch.position.x - startX
-                            val dyPx = ch.position.y - startY
-                            val dxDp = dxPx / density.density
-                            val dyDp = dyPx / density.density
-
-                            if (abs(dxDp) > 8f || abs(dyDp) > 8f) {
-                                boostJob?.cancel()
-                            }
-
-                            if (gestureMode == "none") {
-                                if (isMiniSettled) {
-                                    if (abs(dxDp) > 5f || abs(dyDp) > 5f) {
-                                        gestureMode = "mini_drag"
-                                        isMiniDragging = true
-                                        controlsVisible = false
+                                when (gestureMode) {
+                                    "yt_pull" -> {
+                                        val miniEnd = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
+                                            progress = 1f,
+                                            viewport = vpStart,
+                                            aspectRatio = arStart,
+                                            topBarBottom = topBarStart,
+                                            preferredMiniWidth = prefWStart,
+                                            customMiniRect = latestCustomMiniRect,
+                                        )
+                                        val dragRange = max(220f, miniEnd.y - topBarStart)
+                                        liveDragYtProgress = NativeYoutubeGeometry.clamp01(startYtP + dyDp / dragRange)
+                                        ch.consume()
                                     }
-                                } else if (isPortraitFsActive) {
-                                    if (dyDp > 10f && abs(dyPx) >= abs(dxPx)) {
-                                        gestureMode = "fs_pull"
-                                        isPortraitFsDragging = true
-                                        controlsVisible = false
+                                    "fs_pull" -> {
+                                        liveDragFsProgress = NativeYoutubeGeometry.clamp01(startFsP - dyDp / 260f)
+                                        ch.consume()
                                     }
-                                } else {
-                                    if (dyDp > 6f && abs(dyPx) >= abs(dxPx) * 0.95f) {
-                                        gestureMode = "yt_pull"
-                                        isYtDragging = true
-                                        controlsVisible = false
+                                    "mini_drag" -> {
+                                        val rawRect = NativePipRect(
+                                            x = miniStartRect.x + dxDp,
+                                            y = miniStartRect.y + dyDp,
+                                            width = miniStartRect.width,
+                                        )
+                                        liveMiniRect = rawRect
+                                        customMiniRect = NativeYoutubeGeometry.applyRubberBandRect(
+                                            rect = rawRect,
+                                            viewport = vpStart,
+                                            aspectRatio = arStart,
+                                            topSafeInset = topBarStart + 4f,
+                                            bottomSafeInset = 14f,
+                                        )
+                                        ch.consume()
                                     }
                                 }
                             }
-
-                            when (gestureMode) {
-                                "yt_pull" -> {
-                                    val miniEnd = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
-                                        progress = 1f,
-                                        viewport = viewport,
-                                        aspectRatio = aspectRatio,
-                                        topBarBottom = safeTopBarDp,
-                                        preferredMiniWidth = preferredMiniWidthDp,
-                                        customMiniRect = customMiniRect,
-                                    )
-                                    val dragRange = max(220f, miniEnd.y - safeTopBarDp)
-                                    val nextP = NativeYoutubeGeometry.clamp01(startYtP + dyDp / dragRange)
-                                    scope.launch { ytProgress.snapTo(nextP) }
-                                    ch.consume()
+                        } finally {
+                            boostJob?.cancel()
+                            if (isYtDragging) {
+                                val snapVal = if (liveDragYtProgress >= 0f) liveDragYtProgress else ytProgress.value
+                                isYtDragging = false
+                                liveDragYtProgress = -1f
+                                scope.launch {
+                                    ytProgress.snapTo(snapVal)
+                                    animateYoutubeTo(if (snapVal >= 0.45f) 1f else 0f)
                                 }
-                                "fs_pull" -> {
-                                    val nextP = NativeYoutubeGeometry.clamp01(startFsP - dyDp / 260f)
-                                    scope.launch { portraitFsProgress.snapTo(nextP) }
-                                    ch.consume()
+                            }
+                            if (isPortraitFsDragging) {
+                                val snapFs = if (liveDragFsProgress >= 0f) liveDragFsProgress else portraitFsProgress.value
+                                isPortraitFsDragging = false
+                                liveDragFsProgress = -1f
+                                scope.launch {
+                                    portraitFsProgress.snapTo(snapFs)
+                                    animatePortraitFsTo(if (snapFs < 0.65f) 0f else 1f)
                                 }
-                                "mini_drag" -> {
-                                    val rawRect = NativePipRect(
-                                        x = miniStartRect.x + dxDp,
-                                        y = miniStartRect.y + dyDp,
-                                        width = miniStartRect.width,
-                                    )
-                                    liveMiniRect = rawRect
-                                    customMiniRect = NativeYoutubeGeometry.applyRubberBandRect(
-                                        rect = rawRect,
-                                        viewport = viewport,
-                                        aspectRatio = aspectRatio,
-                                        topSafeInset = safeTopBarDp + 4f,
-                                        bottomSafeInset = 14f,
-                                    )
-                                    ch.consume()
-                                }
+                            }
+                            if (isMiniDragging) {
+                                isMiniDragging = false
+                                resizeBadgeText = null
+                                customMiniRect = NativeYoutubeGeometry.clampPipRect(
+                                    rect = liveMiniRect,
+                                    viewport = vpStart,
+                                    aspectRatio = arStart,
+                                    topSafeInset = topBarStart + 4f,
+                                    bottomSafeInset = 14f,
+                                )
+                            }
+                            if (isSpeedBoost2x) {
+                                isSpeedBoost2x = false
+                                exoPlayer.setPlaybackSpeed(latestPlaybackSpeed.coerceIn(0.5f, 2.0f))
                             }
                         }
                     }
                 },
         ) {
-            // 3A. Hardware TextureView bound to Media3 ExoPlayer (zero hole-punching, 60fps rounded clip)
+            // 3A. Hardware TextureView bound ONCE to Media3 ExoPlayer (never re-attached on 250ms ticks!)
             AndroidView(
                 factory = { ctx ->
                     TextureView(ctx).also { tv ->
+                        attachedTextureView = tv
                         exoPlayer.setVideoTextureView(tv)
                     }
                 },
                 update = { tv ->
-                    exoPlayer.setVideoTextureView(tv)
+                    if (attachedTextureView !== tv) {
+                        attachedTextureView = tv
+                        exoPlayer.setVideoTextureView(tv)
+                    }
                 },
                 modifier = Modifier.fillMaxSize(),
             )

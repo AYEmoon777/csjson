@@ -368,6 +368,7 @@ jobs:
           CI: 'true'
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
+          SF_GITHUB_CLIENT_ID: ${{ vars.GITHUB_CLIENT_ID }}
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -503,6 +504,19 @@ jobs:
               const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
               xml = xml.replace("</application>", `${serviceTag}    </application>`);
             }
+            const sfConfigDir = "android/app/src/main/res/values";
+            fs.mkdirSync(sfConfigDir, { recursive: true });
+            const ghClientIdRaw = (process.env.SF_GITHUB_CLIENT_ID || "").trim();
+            const ghClientIdXml = ghClientIdRaw
+              .replace(/&/g, "&amp;")
+              .replace(/</g, "&lt;")
+              .replace(/>/g, "&gt;")
+              .replace(/"/g, "&quot;");
+            fs.writeFileSync(
+              `${sfConfigDir}/sf_config.xml`,
+              `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="sf_github_client_id" translatable="false">${ghClientIdXml}</string>\n</resources>\n`,
+              "utf8"
+            );
             if (!xml.includes("com.google.android.gms.version")) {
               const gmsValuesDir = "android/app/src/main/res/values";
               const gmsValuesPath = `${gmsValuesDir}/gms.xml`;

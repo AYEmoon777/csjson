@@ -411,12 +411,31 @@ interface NativeBrowserPluginInterface {
     tagColorsJson?: string;
     siteMemoryJson?: string;
     updateRepo?: string;
+    githubClientId?: string;
+    githubToken?: string;
+    githubRefreshToken?: string;
+    githubUserLogin?: string;
+    githubUserName?: string;
   }) => Promise<{
     synced?: boolean;
     workspaceCount?: number;
     siteCount?: number;
     historyCount?: number;
     memoryCount?: number;
+  } | null>;
+  readNativeStoreSnapshot?: () => Promise<{
+    ok?: boolean;
+    workspacesJson?: string;
+    activeWorkspaceId?: string;
+    watchHistoryJson?: string;
+    tagColorsJson?: string;
+    siteMemoryJson?: string;
+    updateRepo?: string;
+    githubClientId?: string;
+    githubToken?: string;
+    githubRefreshToken?: string;
+    githubUserLogin?: string;
+    githubUserName?: string;
   } | null>;
   openNativeMainShell?: () => Promise<{ opened?: boolean } | null>;
   openNativeComposePlayer?: (options: {
@@ -2371,6 +2390,11 @@ export async function syncNativeStoreSnapshot(options: {
   tagColorsJson?: string;
   siteMemoryJson?: string;
   updateRepo?: string;
+  githubClientId?: string;
+  githubToken?: string;
+  githubRefreshToken?: string;
+  githubUserLogin?: string;
+  githubUserName?: string;
 }): Promise<NativeStoreSyncResult | null> {
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.syncNativeStoreSnapshot !== 'function') {
@@ -2385,6 +2409,44 @@ export async function syncNativeStoreSnapshot(options: {
       siteCount: typeof res.siteCount === 'number' ? res.siteCount : 0,
       historyCount: typeof res.historyCount === 'number' ? res.historyCount : 0,
       memoryCount: typeof res.memoryCount === 'number' ? res.memoryCount : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function readNativeStoreSnapshot(): Promise<{
+  workspacesJson: string;
+  activeWorkspaceId: string;
+  watchHistoryJson: string;
+  tagColorsJson: string;
+  siteMemoryJson: string;
+  updateRepo: string;
+  githubClientId: string;
+  githubToken: string;
+  githubRefreshToken: string;
+  githubUserLogin: string;
+  githubUserName: string;
+} | null> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.readNativeStoreSnapshot !== 'function') {
+    return null;
+  }
+  try {
+    const res = await plugin.readNativeStoreSnapshot();
+    if (!res?.ok) return null;
+    return {
+      workspacesJson: res.workspacesJson || '',
+      activeWorkspaceId: res.activeWorkspaceId || '',
+      watchHistoryJson: res.watchHistoryJson || '',
+      tagColorsJson: res.tagColorsJson || '',
+      siteMemoryJson: res.siteMemoryJson || '',
+      updateRepo: res.updateRepo || '',
+      githubClientId: res.githubClientId || '',
+      githubToken: res.githubToken || '',
+      githubRefreshToken: res.githubRefreshToken || '',
+      githubUserLogin: res.githubUserLogin || '',
+      githubUserName: res.githubUserName || '',
     };
   } catch {
     return null;

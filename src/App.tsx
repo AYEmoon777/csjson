@@ -73,6 +73,7 @@ import {
   isNativePlaybackSniffAvailable,
   openNativeBrowser,
   proxyAwareFetch,
+  readNativeStoreSnapshot,
   sniffNativePlayback,
   solveNativeChallenge,
 } from './lib/nativeBrowser';
@@ -200,6 +201,85 @@ export default function App() {
     triggerId: number;
   } | null>(null);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>(() => loadWatchHistory());
+
+  // Lossless Native -> Web sync when switching back from the pure-native shell on Android
+  useEffect(() => {
+    if (!isNativeBrowserAvailable()) return;
+    let disposed = false;
+    const pullFromNative = async () => {
+      try {
+        const snap = await readNativeStoreSnapshot();
+        if (disposed || !snap) return;
+        if (snap.workspacesJson && snap.workspacesJson.trim().startsWith('[')) {
+          const parsed = JSON.parse(snap.workspacesJson) as unknown;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const hasSitesOrMultiple =
+              parsed.length > 1 ||
+              parsed.some(
+                (w) =>
+                  w &&
+                  typeof w === 'object' &&
+                  Array.isArray((w as { sites?: unknown[] }).sites) &&
+                  ((w as { sites?: unknown[] }).sites?.length || 0) > 0
+              );
+            if (hasSitesOrMultiple) {
+              localStorage.setItem('cloudstream_forge_workspaces_v1', snap.workspacesJson);
+              if (snap.activeWorkspaceId) {
+                localStorage.setItem('cloudstream_forge_active_workspace_v1', snap.activeWorkspaceId);
+              }
+              const reloaded = loadInitialWorkspaces();
+              setWorkspaces(reloaded.workspaces);
+              setActiveWorkspaceId(reloaded.activeId);
+            }
+          }
+        }
+        if (snap.watchHistoryJson && snap.watchHistoryJson.trim().startsWith('[')) {
+          const parsedHist = JSON.parse(snap.watchHistoryJson) as unknown;
+          if (Array.isArray(parsedHist) && parsedHist.length > 0) {
+            localStorage.setItem('cloudstream_forge_watch_history_v1', snap.watchHistoryJson);
+            setWatchHistory(loadWatchHistory());
+          }
+        }
+        if (snap.siteMemoryJson && snap.siteMemoryJson.trim().startsWith('[')) {
+          const parsedMem = JSON.parse(snap.siteMemoryJson) as unknown;
+          if (Array.isArray(parsedMem) && parsedMem.length > 0) {
+            localStorage.setItem('cloudstream_forge_site_memory_v1', snap.siteMemoryJson);
+            setSiteMemoryRecords(loadSiteMemoryRecords());
+          }
+        }
+        if (snap.githubClientId?.trim()) {
+          localStorage.setItem('cloudstream_forge_gh_client_id_v1', snap.githubClientId.trim());
+        }
+        if (snap.githubToken?.trim()) {
+          localStorage.setItem('cloudstream_forge_gh_token_v1', snap.githubToken.trim());
+        }
+        if (snap.githubRefreshToken?.trim()) {
+          localStorage.setItem('cloudstream_forge_gh_refresh_v1', snap.githubRefreshToken.trim());
+        }
+        if (snap.githubUserLogin?.trim()) {
+          localStorage.setItem(
+            'cloudstream_forge_gh_user_v1',
+            JSON.stringify({
+              login: snap.githubUserLogin.trim(),
+              name: snap.githubUserName?.trim() || snap.githubUserLogin.trim(),
+            })
+          );
+        }
+      } catch {
+        // Ignore bridge pull errors if native plugin is unavailable
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        void pullFromNative();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
   const [posterSyncVersionByHost, setPosterSyncVersionByHost] = useState<Record<string, number>>({});
   const [pendingHistoryInspect, setPendingHistoryInspect] = useState<{
     detailUrl?: string;

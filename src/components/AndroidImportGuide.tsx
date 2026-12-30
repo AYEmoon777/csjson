@@ -2744,6 +2744,18 @@ export function AndroidImportGuide({
             onClick={() => {
               void (async () => {
                 try {
+                  let ghUserLogin = '';
+                  let ghUserName = '';
+                  try {
+                    const rawUser = localStorage.getItem(STORAGE_DIRECT_USER_KEY);
+                    if (rawUser) {
+                      const parsed = JSON.parse(rawUser) as { login?: string; name?: string };
+                      ghUserLogin = parsed.login || '';
+                      ghUserName = parsed.name || '';
+                    }
+                  } catch {
+                    // ignore malformed cached user
+                  }
                   await syncNativeStoreSnapshot({
                     workspacesJson: localStorage.getItem('cloudstream_forge_workspaces_v1') || '',
                     activeWorkspaceId: localStorage.getItem('cloudstream_forge_active_workspace_v1') || '',
@@ -2751,6 +2763,11 @@ export function AndroidImportGuide({
                     tagColorsJson: localStorage.getItem('cloudstream_forge_watch_history_tag_colors_v1') || '',
                     siteMemoryJson: localStorage.getItem('cloudstream_forge_site_memory_v1') || '',
                     updateRepo: localStorage.getItem('cloudstream_forge_update_repo_v1') || '',
+                    githubClientId: localStorage.getItem(STORAGE_CLIENT_ID_KEY)?.trim() || ENV_GITHUB_CLIENT_ID || '',
+                    githubToken: localStorage.getItem(STORAGE_DIRECT_TOKEN_KEY) || '',
+                    githubRefreshToken: localStorage.getItem(STORAGE_DIRECT_REFRESH_TOKEN_KEY) || '',
+                    githubUserLogin: ghUserLogin,
+                    githubUserName: ghUserName,
                   });
                 } catch {
                   // Continue launching native shell even if snapshot sync is unavailable

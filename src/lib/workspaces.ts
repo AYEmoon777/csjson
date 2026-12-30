@@ -168,7 +168,27 @@ export function loadInitialWorkspaces(storage?: Storage): {
         category: w.category || '综合影视',
         githubRepoName: w.githubRepoName?.trim() || DEFAULT_GITHUB_REPO_NAME,
         config: { ...DEFAULT_REPO_CONFIG, ...w.config },
-        sites: Array.isArray(w.sites) ? w.sites : [],
+        sites: Array.isArray(w.sites)
+          ? w.sites.map((rawSite) => {
+              const s = rawSite as ExtractedSiteProfile & {
+                baseUrl?: string;
+                url?: string;
+                api?: string;
+                siteUrl?: string;
+              };
+              const resolvedUrl = (
+                s.mainUrl ||
+                s.baseUrl ||
+                s.url ||
+                s.api ||
+                s.siteUrl ||
+                ''
+              ).trim();
+              return resolvedUrl && s.mainUrl !== resolvedUrl
+                ? { ...s, mainUrl: resolvedUrl }
+                : s;
+            })
+          : [],
         hostedResult:
           w.hostedResult && typeof w.hostedResult.repoJsonUrl === 'string' ? w.hostedResult : null,
         githubSyncResult:

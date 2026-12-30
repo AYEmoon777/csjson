@@ -865,11 +865,87 @@ object NativeStore {
         }
     }
 
+    /** Extracts a site's normalized HTTP(S) base URL across Web (`mainUrl`) and Native (`baseUrl`/`url`) schemas. */
+    fun readSiteUrlFromJson(s: JSONObject): String {
+        val candidates = arrayOf(
+            s.optString("mainUrl", ""),
+            s.optString("baseUrl", ""),
+            s.optString("url", ""),
+            s.optString("api", ""),
+            s.optString("siteUrl", ""),
+            s.optString("homePageUrl", ""),
+        )
+        for (raw in candidates) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) continue
+            val norm = normalizeHttpUrlInput(trimmed)
+            if (norm.isNotEmpty() && extractHost(norm).isNotEmpty()) {
+                return norm
+            }
+        }
+        return ""
+    }
+
+    /** Writes mainUrl, baseUrl, and url consistently so Web and Native stay 100% lossless in both directions. */
+    private fun ensureSiteUrlTriplet(s: JSONObject, explicitUrl: String = ""): String {
+        val resolved = explicitUrl.trim().takeIf { it.isNotEmpty() }?.let { normalizeHttpUrlInput(it) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: readSiteUrlFromJson(s)
+        if (resolved.isNotEmpty()) {
+            s.put("mainUrl", resolved)
+            s.put("baseUrl", resolved)
+            s.put("url", resolved)
+        }
+        return resolved
+    }
+
+    /** Normalizes all site objects inside a workspaces JSON array and recovers blank URLs from existing native sites by id/name. */
+    private fun normalizeWorkspacesJsonArray(
+        incoming: JSONArray,
+        existingWorkspaces: List<NativeWorkspaceItem> = emptyList(),
+    ): JSONArray {
+        val existingById = HashMap<String, String>()
+        val existingByName = HashMap<String, String>()
+        for (ws in existingWorkspaces) {
+            for (site in ws.sites) {
+                val u = site.baseUrl.trim()
+                if (u.isEmpty()) continue
+                if (site.id.isNotBlank()) existingById[site.id] = u
+                if (site.name.isNotBlank()) existingByName[site.name.lowercase(Locale.US)] = u
+            }
+        }
+        val out = JSONArray()
+        for (i in 0 until incoming.length()) {
+            val wsObj = incoming.optJSONObject(i) ?: continue
+            val wsCopy = copyJsonObject(wsObj)
+            val sitesArr = wsCopy.optJSONArray("sites") ?: JSONArray()
+            val fixedSites = JSONArray()
+            for (j in 0 until sitesArr.length()) {
+                val sObj = sitesArr.optJSONObject(j) ?: continue
+                val sCopy = copyJsonObject(sObj)
+                var url = ensureSiteUrlTriplet(sCopy)
+                if (url.isEmpty()) {
+                    val sid = sCopy.optString("id", "").trim()
+                    val sName = sCopy.optString("name", "").trim().lowercase(Locale.US)
+                    val recovered = existingById[sid] ?: existingByName[sName] ?: ""
+                    if (recovered.isNotEmpty()) {
+                        url = ensureSiteUrlTriplet(sCopy, recovered)
+                    }
+                }
+                fixedSites.put(sCopy)
+            }
+            wsCopy.put("sites", fixedSites)
+            out.put(wsCopy)
+        }
+        return out
+    }
+
     /**
      * Lossless one-tap snapshot bridge invoked from WebView before opening NativeMainActivity.
      * Safe to call from Java via `NativeStore.syncFromWebJson(...)` on a background thread.
      */
     @JvmStatic
+    @JvmOverloads
     fun syncFromWebJson(
         context: Context,
         workspacesJson: String?,
@@ -878,34 +954,48 @@ object NativeStore {
         tagColorsJson: String?,
         siteMemoryJson: String?,
         updateRepo: String?,
+        githubClientId: String? = null,
+        githubToken: String? = null,
+        githubRefreshToken: String? = null,
+        githubUserLogin: String? = null,
+        githubUserName: String? = null,
     ): NativeSyncResult {
         synchronized(ioLock) {
             val appCtx = context.applicationContext
             val storeDir = dir(appCtx)
             val prefs = appCtx.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
             val editor = prefs.edit()
+            val prevSnap = loadSnapshot(appCtx, forceReload = false)
 
             if (!workspacesJson.isNullOrBlank()) {
                 val valid = validateJsonArray(workspacesJson)
                 if (valid != null) {
-                    writeText(File(storeDir, FILE_WORKSPACES), valid.toString())
+                    val normalized = normalizeWorkspacesJsonArray(valid, prevSnap.workspaces)
+                    var incomingSiteCount = 0
+                    for (i in 0 until normalized.length()) {
+                        incomingSiteCount += normalized.optJSONObject(i)?.optJSONArray("sites")?.length() ?: 0
+                    }
+                    // Never wipe populated native workspaces with an empty Web shell snapshot
+                    if (normalized.length() > 0 && (incomingSiteCount > 0 || prevSnap.totalSiteCount == 0)) {
+                        writeText(File(storeDir, FILE_WORKSPACES), normalized.toString())
+                    }
                 }
             }
             if (!watchHistoryJson.isNullOrBlank()) {
                 val valid = validateJsonArray(watchHistoryJson)
-                if (valid != null) {
+                if (valid != null && (valid.length() > 0 || prevSnap.watchHistory.isEmpty())) {
                     writeText(File(storeDir, FILE_HISTORY), valid.toString())
                 }
             }
             if (!tagColorsJson.isNullOrBlank()) {
                 val valid = validateJsonObject(tagColorsJson)
-                if (valid != null) {
+                if (valid != null && (valid.length() > 0 || prevSnap.tagColorMap.isEmpty())) {
                     writeText(File(storeDir, FILE_TAG_COLORS), valid.toString())
                 }
             }
             if (!siteMemoryJson.isNullOrBlank()) {
                 val valid = validateJsonArray(siteMemoryJson)
-                if (valid != null) {
+                if (valid != null && (valid.length() > 0 || prevSnap.memoryRecords.isEmpty())) {
                     writeText(File(storeDir, FILE_MEMORY), valid.toString())
                 }
             }
@@ -914,6 +1004,34 @@ object NativeStore {
             }
             if (!updateRepo.isNullOrBlank()) {
                 editor.putString(KEY_UPDATE_REPO, updateRepo.trim())
+            }
+            // Carry over GitHub OAuth Client ID and login session from Web localStorage if present
+            val cleanGhClientId = githubClientId?.trim().orEmpty()
+            val cleanGhToken = githubToken?.trim().orEmpty()
+            val cleanGhRefresh = githubRefreshToken?.trim().orEmpty()
+            val cleanGhLogin = githubUserLogin?.trim().orEmpty()
+            val cleanGhName = githubUserName?.trim().orEmpty()
+            if (cleanGhClientId.isNotEmpty() || cleanGhToken.isNotEmpty() || cleanGhLogin.isNotEmpty()) {
+                NativeGitHubDirectPublisherEngine.saveSession(
+                    context = appCtx,
+                    clientId = cleanGhClientId.takeIf { it.isNotEmpty() },
+                    token = cleanGhToken.takeIf { it.isNotEmpty() },
+                    refreshToken = cleanGhRefresh.takeIf { it.isNotEmpty() },
+                    userLogin = cleanGhLogin.takeIf { it.isNotEmpty() },
+                    userName = cleanGhName.takeIf { it.isNotEmpty() },
+                )
+                if (cleanGhToken.isNotEmpty()) {
+                    val existingSyncCfg = getGitHubSyncConfig(appCtx)
+                    if (existingSyncCfg.token.isBlank()) {
+                        saveGitHubSyncConfig(
+                            context = appCtx,
+                            token = cleanGhToken,
+                            repoName = existingSyncCfg.repoName,
+                            isPrivate = existingSyncCfg.isPrivate,
+                            owner = cleanGhLogin.ifBlank { existingSyncCfg.owner },
+                        )
+                    }
+                }
             }
             editor.putLong(KEY_LAST_SYNC_MS, System.currentTimeMillis())
             editor.apply()
@@ -925,6 +1043,47 @@ object NativeStore {
                 siteCount = snap.totalSiteCount,
                 historyCount = snap.watchHistory.size,
                 memoryCount = snap.memoryRecords.size,
+            )
+        }
+    }
+
+    /** Exports the latest native store snapshot (with mainUrl/baseUrl/url guaranteed) so WebView can stay in sync when returning. */
+    @JvmStatic
+    fun exportSnapshotForWebJson(context: Context): Map<String, String> {
+        synchronized(ioLock) {
+            val appCtx = context.applicationContext
+            val snap = loadSnapshot(appCtx, forceReload = false)
+            val wsArr = JSONArray()
+            for (ws in snap.workspaces) {
+                val wsCopy = copyJsonObject(ws.rawJson)
+                val sitesArr = JSONArray()
+                for (s in ws.sites) {
+                    val sCopy = copyJsonObject(s.rawJson)
+                    ensureSiteUrlTriplet(sCopy, s.baseUrl)
+                    sitesArr.put(sCopy)
+                }
+                wsCopy.put("sites", sitesArr)
+                wsArr.put(wsCopy)
+            }
+            val histArr = JSONArray()
+            for (h in snap.watchHistory) histArr.put(h.rawJson)
+            val memArr = JSONArray()
+            for (m in snap.memoryRecords) memArr.put(m.rawJson)
+            val tagObj = JSONObject()
+            for ((k, v) in snap.tagColorMap) tagObj.put(k, v)
+            val ghSess = NativeGitHubDirectPublisherEngine.loadSavedSession(appCtx)
+            return mapOf(
+                "workspacesJson" to wsArr.toString(),
+                "activeWorkspaceId" to snap.activeWorkspaceId,
+                "watchHistoryJson" to histArr.toString(),
+                "tagColorsJson" to tagObj.toString(),
+                "siteMemoryJson" to memArr.toString(),
+                "updateRepo" to snap.updateRepo,
+                "githubClientId" to ghSess["clientId"].orEmpty(),
+                "githubToken" to ghSess["token"].orEmpty(),
+                "githubRefreshToken" to ghSess["refreshToken"].orEmpty(),
+                "githubUserLogin" to ghSess["userLogin"].orEmpty(),
+                "githubUserName" to ghSess["userName"].orEmpty(),
             )
         }
     }
@@ -1100,7 +1259,9 @@ object NativeStore {
             val wsCopy = copyJsonObject(ws.rawJson)
             val sitesArr = JSONArray()
             for (s in ws.sites) {
-                sitesArr.put(s.rawJson)
+                val sCopy = copyJsonObject(s.rawJson)
+                ensureSiteUrlTriplet(sCopy, s.baseUrl)
+                sitesArr.put(sCopy)
             }
             wsCopy.put("sites", sitesArr)
             arr.put(wsCopy)
@@ -1409,6 +1570,7 @@ object NativeStore {
             val siteJson = JSONObject().apply {
                 put("id", newSiteId)
                 put("name", cleanName)
+                put("mainUrl", baseUrl)
                 put("baseUrl", baseUrl)
                 put("url", baseUrl)
                 put("enabled", true)
@@ -1488,6 +1650,7 @@ object NativeStore {
             val newSiteJson = JSONObject().apply {
                 put("id", "mem-$nowMs-${(host.hashCode() and 0xFFFF)}")
                 put("name", cleanName)
+                put("mainUrl", baseUrl)
                 put("baseUrl", baseUrl)
                 put("url", baseUrl)
                 put("enabled", true)
@@ -1580,6 +1743,7 @@ object NativeStore {
                 val newSiteJson = JSONObject().apply {
                     put("id", "mem-$nowMs-$idx-${(host.hashCode() and 0xFFFF)}")
                     put("name", cleanName)
+                    put("mainUrl", baseUrl)
                     put("baseUrl", baseUrl)
                     put("url", baseUrl)
                     put("enabled", true)
@@ -2031,6 +2195,7 @@ object NativeStore {
         return Result.success(
             mutateWorkspaceSite(context, workspaceId, siteId) { site ->
                 site.put("name", cleanName)
+                site.put("mainUrl", baseUrl)
                 site.put("baseUrl", baseUrl)
                 site.put("url", baseUrl)
                 if (cleanLang != null) site.put("language", cleanLang)
@@ -2378,10 +2543,7 @@ object NativeStore {
                     skipped += rawObjects.size - idx
                     break
                 }
-                val rawUrl = obj.optString("baseUrl", "").ifBlank {
-                    obj.optString("url", "").ifBlank { obj.optString("mainUrl", "") }
-                }
-                val normUrl = normalizeHttpUrlInput(rawUrl)
+                val normUrl = readSiteUrlFromJson(obj)
                 val dedupeKey = normUrl.trimEnd('/').lowercase(Locale.US)
                 val host = extractHost(normUrl)
                 if (normUrl.isEmpty() || host.isEmpty() || !seenUrls.add(dedupeKey)) {
@@ -2394,6 +2556,7 @@ object NativeStore {
                     copy.put("id", "imp-$nowMs-$idx-${(host.hashCode() and 0xFFFF)}")
                 }
                 copy.put("name", cleanName)
+                copy.put("mainUrl", normUrl)
                 copy.put("baseUrl", normUrl)
                 copy.put("url", normUrl)
                 if (!copy.has("enabled")) copy.put("enabled", true)
@@ -3055,7 +3218,18 @@ object NativeStore {
             copy.put("streamType", if (isHls) "hls" else "mp4")
             if (referer.isNotBlank()) copy.put("referer", referer.trim())
             if (userAgent.isNotBlank()) copy.put("userAgent", userAgent.trim())
-            if (pageUrl.isNotBlank()) copy.put("pageUrl", pageUrl.trim())
+            val cleanPage = pageUrl.trim()
+            if (cleanPage.isNotBlank() && !isDirectMediaUrl(cleanPage)) {
+                val existingPage = copy.optString("pageUrl", "").trim()
+                val existingDetail = copy.optString("detailUrl", "").trim()
+                // Never downgrade a deep play/detail page URL back to a bare site homepage
+                if (!isBareHomepageUrl(cleanPage) || existingPage.isEmpty() || isBareHomepageUrl(existingPage)) {
+                    copy.put("pageUrl", cleanPage)
+                }
+                if (!isBareHomepageUrl(cleanPage) && (existingDetail.isEmpty() || isBareHomepageUrl(existingDetail))) {
+                    copy.put("detailUrl", cleanPage)
+                }
+            }
             copy.put("lastSource", "in_app_browser")
             copy.put("captureMethod", "browser_sniff")
             copy.put("streamLinkType", linkInfo.type)
@@ -3074,7 +3248,7 @@ object NativeStore {
     /**
      * Upserts a pure-native playback entry into watch history (zero WebView).
      * Promotes existing matching entry (by exact streamUrl, or pageUrl+episodeLabel)
-     * while preserving saved progress and tags, or inserts a new head entry.
+     * while preserving saved progress, deep play/detail URLs, and tags, or inserts a new head entry.
      * Returns (historyKey, updatedSnapshot) so playerLauncher writes back resume position.
      */
     fun recordNativeWatchHistory(
@@ -3087,12 +3261,22 @@ object NativeStore {
         episodeLabel: String = "",
         isHls: Boolean = isHlsStreamUrl(streamUrl),
         useProxy: Boolean = false,
+        detailUrl: String = "",
+        siteUrl: String = "",
     ): Pair<String, NativeAppSnapshot> {
         val cleanStream = streamUrl.trim()
-        val cleanPage = pageUrl.trim()
+        val cleanPageRaw = pageUrl.trim()
+        val cleanDetailRaw = detailUrl.trim()
+        val cleanSiteUrl = siteUrl.trim()
+        val cleanPage = cleanPageRaw.takeIf { it.isNotEmpty() && !isDirectMediaUrl(it) }
+            ?: cleanDetailRaw.takeIf { it.isNotEmpty() && !isDirectMediaUrl(it) }
+            ?: cleanSiteUrl
+        val cleanDetail = cleanDetailRaw.takeIf { it.isNotEmpty() && !isDirectMediaUrl(it) }
+            ?: cleanPage.takeIf { it.isNotEmpty() && !isBareHomepageUrl(it) }
+            ?: cleanPage
         val cleanEpisode = episodeLabel.trim()
         val cleanTitle = title.trim().ifBlank { "未命名视频" }
-        val cleanSite = siteName.trim().ifBlank { extractHost(cleanPage.ifBlank { cleanStream }) }
+        val cleanSite = siteName.trim().ifBlank { extractHost(cleanDetail.ifBlank { cleanPage.ifBlank { cleanSiteUrl.ifBlank { cleanStream } } }) }
         val cleanPoster = posterUrl.trim()
         val nowMs = System.currentTimeMillis()
         val nowIso = formatIsoUtc(nowMs)
@@ -3104,8 +3288,11 @@ object NativeStore {
             for (i in prev.indices) {
                 val item = prev[i]
                 val streamMatch = cleanStream.isNotEmpty() && item.streamUrl == cleanStream
-                val epMatch = cleanPage.isNotEmpty() && item.pageUrl == cleanPage && item.episodeLabel == cleanEpisode
-                if (streamMatch || epMatch) {
+                val epMatch = cleanPage.isNotEmpty() && !isBareHomepageUrl(cleanPage) &&
+                    item.pageUrl == cleanPage && item.episodeLabel == cleanEpisode
+                val detailMatch = cleanDetail.isNotEmpty() && !isBareHomepageUrl(cleanDetail) &&
+                    item.detailUrl == cleanDetail && item.episodeLabel == cleanEpisode
+                if (streamMatch || epMatch || detailMatch) {
                     matchIdx = i
                     break
                 }
@@ -3120,7 +3307,13 @@ object NativeStore {
                 nextObj.put("id", existing.key)
                 nextObj.put("title", cleanTitle)
                 nextObj.put("siteName", cleanSite)
-                if (cleanPage.isNotEmpty()) nextObj.put("pageUrl", cleanPage)
+                if (cleanPage.isNotEmpty() && (!isBareHomepageUrl(cleanPage) || existing.pageUrl.isBlank() || isBareHomepageUrl(existing.pageUrl))) {
+                    nextObj.put("pageUrl", cleanPage)
+                }
+                if (cleanDetail.isNotEmpty() && (!isBareHomepageUrl(cleanDetail) || existing.detailUrl.isBlank() || isBareHomepageUrl(existing.detailUrl))) {
+                    nextObj.put("detailUrl", cleanDetail)
+                }
+                if (cleanSiteUrl.isNotEmpty()) nextObj.put("siteUrl", cleanSiteUrl)
                 if (cleanStream.isNotEmpty()) nextObj.put("streamUrl", cleanStream)
                 if (cleanPoster.isNotEmpty()) nextObj.put("posterUrl", cleanPoster)
                 if (cleanEpisode.isNotEmpty()) nextObj.put("episodeLabel", cleanEpisode)
@@ -3137,7 +3330,8 @@ object NativeStore {
                     put("title", cleanTitle)
                     put("siteName", cleanSite)
                     put("pageUrl", cleanPage)
-                    put("detailUrl", cleanPage)
+                    put("detailUrl", cleanDetail)
+                    if (cleanSiteUrl.isNotEmpty()) put("siteUrl", cleanSiteUrl)
                     put("posterUrl", cleanPoster)
                     put("streamUrl", cleanStream)
                     put("episodeLabel", cleanEpisode)
@@ -6891,12 +7085,16 @@ class $className : MainAPI() {
     }
 
     private fun parseSingleSiteItem(s: JSONObject, wsIndex: Int, siteIndex: Int): NativeSiteItem {
-        val baseUrl = s.optString("baseUrl", s.optString("url", ""))
+        val baseUrl = ensureSiteUrlTriplet(s)
         val host = extractHost(baseUrl)
         val name = s.optString("name", host.ifBlank { "未命名站点" }).ifBlank { host.ifBlank { "未命名站点" } }
         val selectors = s.optJSONObject("selectors")
         val ruleCount = selectors?.length() ?: 0
-        val summaryLine = "${host.ifBlank { baseUrl }} · $ruleCount 项规则"
+        val summaryLine = if (baseUrl.isNotBlank()) {
+            "$baseUrl · $ruleCount 项规则"
+        } else {
+            "${host.ifBlank { "未配置网址" }} · $ruleCount 项规则"
+        }
         val blob = "$name $host $baseUrl".lowercase(Locale.US)
         val cmsApiUrl = s.optString("cmsApiUrl", "").trim()
         val rulesObj = s.optJSONObject("rules")
@@ -8481,23 +8679,41 @@ class $className : MainAPI() {
         return false
     }
 
-    /** Returns the best non-media webpage URL to re-sniff a watch-history entry from. */
+    /** Returns true if the URL is a bare site root/homepage (e.g. https://a.com/ or /index.html) rather than a play/detail page. */
+    fun isBareHomepageUrl(rawUrl: String): Boolean {
+        val t = rawUrl.trim()
+        if (t.isEmpty()) return true
+        return try {
+            val u = URL(t)
+            if (!u.query.isNullOrBlank()) return false
+            val p = (u.path ?: "").trim().lowercase(Locale.US).trimEnd('/')
+            p.isEmpty() || p == "/index.html" || p == "/index.htm" || p == "/index.php" || p == "/home"
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Returns the best non-media webpage URL to re-sniff a watch-history entry from, strongly preferring play/detail pages over bare site homepages. */
     fun getResumeTargetPageUrl(item: NativeWatchHistoryItem): String? {
-        val candidates = listOf(
+        val mediaRe = Regex("\\.(?:m3u8|mp4|mpd|flv|ts)(?:[?#]|$)", RegexOption.IGNORE_CASE)
+        val playPathRe = Regex("/(?:vodplay|play|watch|video|movie|episode|ep|player|embed)/|[?&](?:play|ep|episode|v|id)=", RegexOption.IGNORE_CASE)
+        val rawCandidates = listOf(
+            item.pageUrl,
             item.detailUrl,
             item.rawJson.optString("embedUrl", ""),
-            item.pageUrl,
+            item.referer,
             item.rawJson.optString("siteUrl", ""),
         )
-        for (c in candidates) {
-            val t = c.trim()
-            if ((t.startsWith("http://", true) || t.startsWith("https://", true)) &&
-                !Regex("\\.(?:m3u8|mp4|mpd)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(t)
-            ) {
-                return t
-            }
-        }
-        return null
+        val validWebUrls = rawCandidates.map { it.trim() }.filter { t ->
+            (t.startsWith("http://", true) || t.startsWith("https://", true)) && !mediaRe.containsMatchIn(t)
+        }.distinct()
+        if (validWebUrls.isEmpty()) return null
+        // 1) Prefer an explicit play/watch/episode URL
+        validWebUrls.firstOrNull { !isBareHomepageUrl(it) && playPathRe.containsMatchIn(it) }?.let { return it }
+        // 2) Next prefer any non-homepage detail/embed/referer page URL
+        validWebUrls.firstOrNull { !isBareHomepageUrl(it) }?.let { return it }
+        // 3) Final fallback: bare site homepage if that's the only webpage URL recorded
+        return validWebUrls.first()
     }
 
     /** Persists newly detected non-universal ignored stream hosts into site memory (best effort). */
@@ -11411,7 +11627,7 @@ class $className : MainAPI() {
                 val wsIdx = snap.workspaces.indexOfFirst { it.id == workspaceId }
                 if (wsIdx >= 0) {
                     val ws = snap.workspaces[wsIdx]
-                    val newUrl = siteJson.optString("baseUrl", siteJson.optString("url", "")).trim()
+                    val newUrl = readSiteUrlFromJson(siteJson)
                     val newHost = extractHost(newUrl).lowercase(Locale.US)
                     val existingIdx = ws.sites.indexOfFirst { s ->
                         (newUrl.isNotEmpty() && s.baseUrl.equals(newUrl, ignoreCase = true)) ||
@@ -11429,10 +11645,13 @@ class $className : MainAPI() {
                                 mergedJson.put(k, v)
                             }
                         }
+                        ensureSiteUrlTriplet(mergedJson, newUrl.ifBlank { old.baseUrl })
                         val updatedItem = parseSingleSiteItem(mergedJson, wsIdx, existingIdx)
                         ws.sites.mapIndexed { idx, it -> if (idx == existingIdx) updatedItem else it }
                     } else if (ws.sites.size < MAX_SITES_PER_WORKSPACE) {
-                        val addedItem = parseSingleSiteItem(copyJsonObject(siteJson), wsIdx, 0)
+                        val copy = copyJsonObject(siteJson)
+                        ensureSiteUrlTriplet(copy, newUrl)
+                        val addedItem = parseSingleSiteItem(copy, wsIdx, 0)
                         listOf(addedItem) + ws.sites
                     } else {
                         ws.sites

@@ -930,16 +930,30 @@ object NativeGitHubDirectPublisherEngine {
     const val DEVICE_VERIFY_URL = "https://github.com/login/device"
     const val OAUTH_APPS_URL = "https://github.com/settings/developers"
 
+    fun getBuildTimeClientId(context: Context): String {
+        return try {
+            val appCtx = context.applicationContext
+            val resId = appCtx.resources.getIdentifier("sf_github_client_id", "string", appCtx.packageName)
+            if (resId != 0) appCtx.getString(resId).trim() else ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     fun loadSavedSession(context: Context): Map<String, String> {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_GH_DIRECT, Context.MODE_PRIVATE)
         val legacyCfg = NativeStore.getGitHubSyncConfig(context)
         val savedTok = prefs.getString(KEY_ACCESS_TOKEN, "")?.trim().orEmpty().ifBlank { legacyCfg.token }
+        val savedClientId = prefs.getString(KEY_CLIENT_ID, "")?.trim().orEmpty()
+            .ifBlank { getBuildTimeClientId(context) }
+        val legacyOwner = legacyCfg.repoSlug.substringBefore('/', "").trim()
+        val savedLogin = prefs.getString(KEY_USER_LOGIN, "")?.trim().orEmpty().ifBlank { legacyOwner }
         return mapOf(
-            "clientId" to prefs.getString(KEY_CLIENT_ID, "")?.trim().orEmpty(),
+            "clientId" to savedClientId,
             "token" to savedTok,
             "refreshToken" to prefs.getString(KEY_REFRESH_TOKEN, "")?.trim().orEmpty(),
             "expiresAtMs" to prefs.getLong(KEY_TOKEN_EXPIRES_MS, 0L).toString(),
-            "userLogin" to prefs.getString(KEY_USER_LOGIN, "")?.trim().orEmpty(),
+            "userLogin" to savedLogin,
             "userName" to prefs.getString(KEY_USER_NAME, "")?.trim().orEmpty(),
             "repoName" to (prefs.getString(KEY_REPO_NAME, "")?.trim().orEmpty().ifBlank { DEFAULT_REPO_NAME }),
         )
