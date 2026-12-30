@@ -311,7 +311,7 @@ private fun NativeMainShell(
         snapshot = loaded
         playlistSummaryMap = pMap
         favorites = favs
-        if (loaded.updateRepo.isNotBlank()) {
+        if (loaded.updateRepo.isNotBlank() && NativeStore.isAutoUpdateCheckEnabled(context)) {
             val autoUpdate = withContext(Dispatchers.IO) {
                 try {
                     val curVer = CrashLogManager.getAppVersion(context).ifBlank { "1.0.0" }
@@ -322,6 +322,7 @@ private fun NativeMainShell(
                         useProxy = loaded.proxyConfig.enabled,
                         currentVersionCode = curBuildCode,
                     )
+                    NativeStore.recordLastUpdateCheckAtMs(context)
                     val ignored = NativeStore.getDismissedUpdateTag(context)
                     if (res.ok && res.hasUpdate && res.latestTag.isNotBlank() && res.latestTag != ignored) res else null
                 } catch (_: Throwable) {
@@ -1292,6 +1293,26 @@ private fun NativeMainShell(
                     onRequestClearMemory = {
                         showClearMemoryConfirm = true
                     },
+                    onOpenGestureMemory = {
+                        showGestureMemoryDialog = true
+                    },
+                    onOpenSelectiveBackup = {
+                        showSelectiveBackupDialog = true
+                    },
+                    onExportMemoryOnly = {
+                        val json = NativeStore.exportSelectiveBackupJson(
+                            context,
+                            NativeBackupModuleSelection(
+                                workspaces = false,
+                                history = false,
+                                favorites = false,
+                                memory = true,
+                                proxy = false,
+                                playerPrefs = false,
+                            ),
+                        )
+                        copyPlainText(context, "网站记忆库 JSON", json)
+                    },
                 )
 
                 NativeTab.REPO -> NativeRepoStudioScreen(
@@ -1471,12 +1492,14 @@ private fun NativeMainShell(
                             scope.launch {
                                 try {
                                     val res = withContext(Dispatchers.IO) {
-                                        NativeStore.checkLatestGitHubRelease(
+                                        val r = NativeStore.checkLatestGitHubRelease(
                                             rawRepo = repoText,
                                             currentVersion = versionText,
                                             useProxy = snapshot.proxyConfig.enabled,
                                             currentVersionCode = NativeStore.getInstalledVersionCode(context),
                                         )
+                                        NativeStore.recordLastUpdateCheckAtMs(context)
+                                        r
                                     }
                                     releaseResult = res
                                 } finally {
@@ -3844,6 +3867,9 @@ private fun NativeMemoryAndHistoryScreen(
     onHistoryPosterRecovered: (NativeAppSnapshot) -> Unit = {},
     onDeleteMemory: (String) -> Unit,
     onRequestClearMemory: () -> Unit,
+    onOpenGestureMemory: () -> Unit = {},
+    onOpenSelectiveBackup: () -> Unit = {},
+    onExportMemoryOnly: () -> Unit = {},
 ) {
     val activeWsHostSet = remember(snapshot.activeWorkspace) {
         val sites = snapshot.activeWorkspace?.sites ?: emptyList()
@@ -4936,7 +4962,52 @@ private fun NativeMemoryAndHistoryScreen(
                             )
                         }
                     }
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier.clickable { onOpenGestureMemory() },
+                    ) {
+                        Text(
+                            text = if (savedGestures.isNotEmpty()) "手势管理(${savedGestures.size})" else "手势管理",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate700,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            maxLines = 1,
+                        )
+                    }
+                    Surface(
+                        color = StreamForgeLightColors.Violet50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Violet100),
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier.clickable { onOpenSelectiveBackup() },
+                    ) {
+                        Text(
+                            text = "备份/恢复",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Violet700,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            maxLines = 1,
+                        )
+                    }
                     if (snapshot.memoryRecords.isNotEmpty()) {
+                        Surface(
+                            color = StreamForgeLightColors.Blue50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable { onExportMemoryOnly() },
+                        ) {
+                            Text(
+                                text = "复制记忆JSON",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                maxLines = 1,
+                            )
+                        }
                         Surface(
                             color = StreamForgeLightColors.Rose50,
                             border = BorderStroke(1.dp, StreamForgeLightColors.Rose200),
@@ -5829,6 +5900,12 @@ private fun NativeGitHubAndSystemScreen(
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
     var cacheSummary by remember { mutableStateOf("计算中...") }
+    var autoUpdateEnabled by remember { mutableStateOf(NativeStore.isAutoUpdateCheckEnabled(context)) }
+    val lastCheckAtMs = remember(isCheckingRelease) { NativeStore.getLastUpdateCheckAtMs(context) }
+    val lastCheckLabel = remember(lastCheckAtMs) {
+        if (lastCheckAtMs <= 0L) "尚未检测"
+        else java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(lastCheckAtMs))
+    }
 
     LaunchedEffect(crashLogsTick) {
         val info = withContext(Dispatchers.IO) {
@@ -6232,6 +6309,34 @@ private fun NativeGitHubAndSystemScreen(
                     ) {
                         Text("导出", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                     }
+                }
+                HorizontalDivider(color = StreamForgeLightColors.Slate100)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "启动时自动检测更新",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate800,
+                        )
+                        Text(
+                            text = "上次检测：$lastCheckLabel",
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = StreamForgeLightColors.Slate500,
+                        )
+                    }
+                    Switch(
+                        checked = autoUpdateEnabled,
+                        onCheckedChange = { enabled ->
+                            autoUpdateEnabled = enabled
+                            NativeStore.setAutoUpdateCheckEnabled(context, enabled)
+                        },
+                    )
                 }
             }
         }
@@ -7890,87 +7995,222 @@ private fun NativeProxySettingsDialog(
     )
 }
 
+private data class CrashItemUi(
+    val id: String,
+    val timestamp: String,
+    val source: String,
+    val level: String,
+    val title: String,
+    val message: String,
+    val stack: String,
+    val thread: String,
+    val device: String,
+    val appVersion: String,
+)
+
 @Composable
 private fun NativeCrashLogsDialog(
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var logText by remember { mutableStateOf("正在读取日志...") }
-    var count by remember { mutableStateOf(0) }
+    var entries by remember { mutableStateOf<List<CrashItemUi>>(emptyList()) }
+    var expandedId by remember { mutableStateOf<String?>(null) }
+    var confirmClear by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
             CrashLogManager.markRead(context)
             val arr = CrashLogManager.getLogs(context)
-            val sb = StringBuilder()
+            val list = ArrayList<CrashItemUi>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                sb.append("[").append(obj.optString("timestamp", "")).append("] ")
-                sb.append(obj.optString("title", "Error")).append('\n')
-                val msg = obj.optString("message", "")
-                if (msg.isNotBlank()) sb.append(msg).append('\n')
-                val stack = obj.optString("stack", "")
-                if (stack.isNotBlank()) sb.append(stack.take(800)).append('\n')
-                sb.append("---\n")
+                list.add(
+                    CrashItemUi(
+                        id = obj.optString("id", "crash_$i"),
+                        timestamp = obj.optString("timestamp", ""),
+                        source = obj.optString("source", "native"),
+                        level = obj.optString("level", "error"),
+                        title = obj.optString("title", "未命名异常"),
+                        message = obj.optString("message", ""),
+                        stack = obj.optString("stack", ""),
+                        thread = obj.optString("thread", ""),
+                        device = obj.optString("device", ""),
+                        appVersion = obj.optString("appVersion", ""),
+                    )
+                )
             }
-            arr.length() to if (sb.isEmpty()) "暂无异常崩溃日志。" else sb.toString()
+            list
         }
-        count = loaded.first
-        logText = loaded.second
+        entries = loaded
+        expandedId = loaded.firstOrNull()?.id
+    }
+
+    fun formatSingle(e: CrashItemUi): String = buildString {
+        append("[${e.level.uppercase(Locale.US)}] ${e.title}\n")
+        append("时间: ${e.timestamp} | 来源: ${e.source} | 版本: ${e.appVersion}\n")
+        if (e.device.isNotBlank()) append("设备: ${e.device}\n")
+        if (e.thread.isNotBlank()) append("线程: ${e.thread}\n")
+        if (e.message.isNotBlank()) append("详情: ${e.message}\n")
+        if (e.stack.isNotBlank()) append("堆栈:\n${e.stack}")
+    }.trim()
+
+    val fullText = remember(entries) {
+        if (entries.isEmpty()) "暂无异常崩溃日志。"
+        else entries.joinToString("\n\n----------------------------------------\n\n") { formatSingle(it) }
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StreamForgeLightColors.White,
         title = {
-            Text(
-                text = "原生异常日志 ($count)",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = StreamForgeLightColors.Slate900,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "原生异常日志 (${entries.size})",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Slate900,
+                )
+                Text(
+                    text = "已自动脱敏令牌与 Cookie · 点击卡片展开/折叠详情",
+                    fontSize = 10.sp,
+                    color = StreamForgeLightColors.Emerald700,
+                )
+            }
         },
         text = {
-            Surface(
-                color = StreamForgeLightColors.Slate900,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(260.dp),
-            ) {
-                Text(
-                    text = logText,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    lineHeight = 14.sp,
-                    color = Color(0xFFE2E8F0),
+            if (entries.isEmpty()) {
+                Surface(
+                    color = StreamForgeLightColors.Slate50,
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "暂无崩溃或严重错误记录。",
+                        fontSize = 12.sp,
+                        color = StreamForgeLightColors.Slate500,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            } else {
+                LazyColumn(
                     modifier = Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp),
-                )
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    itemsIndexed(entries, key = { _, item -> item.id }) { _, item ->
+                        val isExpanded = expandedId == item.id
+                        val isFatal = item.level.equals("fatal", ignoreCase = true) || item.source.contains("crash", ignoreCase = true)
+                        Surface(
+                            color = if (isFatal) StreamForgeLightColors.Rose50 else StreamForgeLightColors.Slate50,
+                            border = BorderStroke(1.dp, if (isFatal) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Slate200),
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { expandedId = if (isExpanded) null else item.id },
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(9.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = item.level.uppercase(Locale.US),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isFatal) StreamForgeLightColors.Rose700 else StreamForgeLightColors.Amber700,
+                                    )
+                                    Text(
+                                        text = item.timestamp.take(19).replace('T', ' '),
+                                        fontSize = 9.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = StreamForgeLightColors.Slate500,
+                                    )
+                                }
+                                Text(
+                                    text = item.title,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StreamForgeLightColors.Slate900,
+                                    maxLines = if (isExpanded) 4 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (isExpanded) {
+                                    Surface(
+                                        color = StreamForgeLightColors.Slate900,
+                                        shape = RoundedCornerShape(7.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(
+                                            text = buildString {
+                                                if (item.message.isNotBlank()) append(item.message)
+                                                if (item.stack.isNotBlank()) {
+                                                    if (isNotEmpty()) append("\n\n")
+                                                    append(item.stack)
+                                                }
+                                            }.ifBlank { "无堆栈详情" },
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 13.sp,
+                                            color = Color(0xFFE2E8F0),
+                                            modifier = Modifier.padding(8.dp),
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                    ) {
+                                        TextButton(
+                                            onClick = { copyPlainText(context, "单条异常报告", formatSingle(item)) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        ) {
+                                            Text("复制此条", fontSize = 11.sp, color = StreamForgeLightColors.Blue700)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (count > 0) {
+                if (entries.isNotEmpty()) {
                     TextButton(
                         onClick = {
-                            scope.launch {
-                                withContext(Dispatchers.IO) { CrashLogManager.clearLogs(context) }
-                                count = 0
-                                logText = "日志已清空。"
+                            if (!confirmClear) {
+                                confirmClear = true
+                            } else {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { CrashLogManager.clearLogs(context) }
+                                    entries = emptyList()
+                                    expandedId = null
+                                    confirmClear = false
+                                    Toast.makeText(context, "异常日志已清空", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         }
                     ) {
-                        Text("清空", fontSize = 12.sp, color = StreamForgeLightColors.Rose600)
+                        Text(
+                            text = if (confirmClear) "再点确认清空" else "清空",
+                            fontSize = 11.5.sp,
+                            fontWeight = if (confirmClear) FontWeight.Bold else FontWeight.Normal,
+                            color = StreamForgeLightColors.Rose600,
+                        )
                     }
                 }
                 Button(
-                    onClick = { copyPlainText(context, "异常日志", logText) },
+                    onClick = { copyPlainText(context, "全部异常报告", fullText) },
                     colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                 ) {
-                    Text("复制", fontSize = 12.sp)
+                    Text("复制全部", fontSize = 12.sp)
                 }
             }
         },
@@ -8175,6 +8415,7 @@ private fun NativeReleaseCheckDialog(
                                         versionTag = result.latestTag,
                                         useProxy = useProxy,
                                         expectedSha256 = result.expectedSha256,
+                                        expectedCertSha256 = result.certSha256,
                                         onProgress = { dl, tot ->
                                             scope.launch {
                                                 downloadedBytes = dl
@@ -9262,7 +9503,14 @@ private fun NativeDebugLogDialog(
     var logs by remember { mutableStateOf(NativeStore.getDebugLogs()) }
     var levelFilter by remember { mutableStateOf("ALL") }
     var query by remember { mutableStateOf("") }
+    var autoFollow by remember { mutableStateOf(true) }
+    var expandedHeight by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
     val timeFmt = remember { java.text.SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    val infoCount = remember(logs) { logs.count { it.level == "INFO" } }
+    val warnCount = remember(logs) { logs.count { it.level == "WARN" } }
+    val errorCount = remember(logs) { logs.count { it.level == "ERROR" } }
 
     val filteredLogs = remember(logs, levelFilter, query) {
         val q = query.trim().lowercase(Locale.US)
@@ -9270,6 +9518,15 @@ private fun NativeDebugLogDialog(
             val okLevel = levelFilter == "ALL" || entry.level == levelFilter
             if (!okLevel) return@filter false
             q.isEmpty() || entry.tag.lowercase(Locale.US).contains(q) || entry.message.lowercase(Locale.US).contains(q)
+        }
+    }
+
+    LaunchedEffect(filteredLogs.size, autoFollow) {
+        if (autoFollow && filteredLogs.isNotEmpty()) {
+            try {
+                listState.animateScrollToItem(filteredLogs.size - 1)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -9324,10 +9581,20 @@ private fun NativeDebugLogDialog(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    FilterChipPill("全部", active = levelFilter == "ALL", onClick = { levelFilter = "ALL" })
-                    FilterChipPill("INFO", active = levelFilter == "INFO", onClick = { levelFilter = "INFO" })
-                    FilterChipPill("WARN", active = levelFilter == "WARN", onClick = { levelFilter = "WARN" })
-                    FilterChipPill("ERROR", active = levelFilter == "ERROR", onClick = { levelFilter = "ERROR" })
+                    FilterChipPill("全部(${logs.size})", active = levelFilter == "ALL", onClick = { levelFilter = "ALL" })
+                    FilterChipPill("INFO($infoCount)", active = levelFilter == "INFO", onClick = { levelFilter = "INFO" })
+                    FilterChipPill("WARN($warnCount)", active = levelFilter == "WARN", onClick = { levelFilter = "WARN" })
+                    FilterChipPill("ERROR($errorCount)", active = levelFilter == "ERROR", onClick = { levelFilter = "ERROR" })
+                    FilterChipPill(
+                        if (autoFollow) "跟随底部" else "手动浏览",
+                        active = autoFollow,
+                        onClick = { autoFollow = !autoFollow },
+                    )
+                    FilterChipPill(
+                        if (expandedHeight) "收起高度" else "展开视图",
+                        active = expandedHeight,
+                        onClick = { expandedHeight = !expandedHeight },
+                    )
                 }
                 if (filteredLogs.isEmpty()) {
                     Text(
@@ -9337,9 +9604,10 @@ private fun NativeDebugLogDialog(
                     )
                 } else {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(290.dp),
+                            .height(if (expandedHeight) 440.dp else 290.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
                         itemsIndexed(
@@ -10178,10 +10446,11 @@ private fun NativeAutoUpdateModal(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (result.buildCode > 0 || result.expectedSha256.isNotBlank()) {
+                if (result.buildCode > 0 || result.expectedSha256.isNotBlank() || result.certSha256.isNotBlank()) {
                     val meta = buildList {
                         if (result.buildCode > 0) add("build ${result.buildCode}")
                         if (result.expectedSha256.isNotBlank()) add("SHA-256 校验 ${result.expectedSha256.take(10)}…")
+                        if (result.certSha256.isNotBlank()) add("签名指纹 ${result.certSha256.take(10)}…")
                     }.joinToString(" · ")
                     Text(
                         text = meta,
@@ -10244,6 +10513,7 @@ private fun NativeAutoUpdateModal(
                                         versionTag = result.latestTag,
                                         useProxy = useProxy,
                                         expectedSha256 = result.expectedSha256,
+                                        expectedCertSha256 = result.certSha256,
                                         onProgress = { dl, total ->
                                             val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
                                             scope.launch { progressPct = pct }

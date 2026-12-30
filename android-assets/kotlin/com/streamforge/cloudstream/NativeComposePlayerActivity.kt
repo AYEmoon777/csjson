@@ -2798,7 +2798,29 @@ private fun NativeComposePlayerScreen(
                             },
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("导出 .srt 文件")
+                            Text("导出 .srt")
+                        }
+                        OutlinedButton(
+                            enabled = subtitleHistory.isNotEmpty(),
+                            onClick = {
+                                try {
+                                    val vtt = buildVttTranscript(subtitleHistory)
+                                    val file = NativeStore.saveSubtitleTranscriptToFile(context, title, vtt, "vtt")
+                                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/vtt"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, "$title.vtt")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "导出并分享 WebVTT 字幕"))
+                                } catch (t: Throwable) {
+                                    Toast.makeText(context, "导出失败：${t.message ?: t.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("导出 .vtt")
                         }
                     }
                     if (subtitleHistory.isEmpty()) {
@@ -4153,6 +4175,31 @@ private fun buildSrtTranscript(entries: List<NativeSubtitleHistoryEntry>): Strin
             append(formatSrtTimestamp(e.startMs))
             append(" --> ")
             append(formatSrtTimestamp(max(e.endMs, e.startMs + 1000L)))
+            append('\n')
+            if (e.translated.isNotBlank()) append(e.translated).append('\n')
+            if (e.original.isNotBlank()) append(e.original).append('\n')
+            append('\n')
+        }
+    }.trimEnd()
+}
+
+private fun formatVttTimestamp(rawMs: Long): String {
+    val ms = max(0L, rawMs)
+    val hours = ms / 3_600_000L
+    val mins = (ms % 3_600_000L) / 60_000L
+    val secs = (ms % 60_000L) / 1000L
+    val remMs = ms % 1000L
+    return String.format(java.util.Locale.US, "%02d:%02d:%02d.%03d", hours, mins, secs, remMs)
+}
+
+private fun buildVttTranscript(entries: List<NativeSubtitleHistoryEntry>): String {
+    return buildString {
+        append("WEBVTT\n\n")
+        entries.forEachIndexed { idx, e ->
+            append(idx + 1).append('\n')
+            append(formatVttTimestamp(e.startMs))
+            append(" --> ")
+            append(formatVttTimestamp(max(e.endMs, e.startMs + 1000L)))
             append('\n')
             if (e.translated.isNotBlank()) append(e.translated).append('\n')
             if (e.original.isNotBlank()) append(e.original).append('\n')

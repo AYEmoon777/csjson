@@ -2,6 +2,7 @@ package com.streamforge.cloudstream
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -497,6 +498,8 @@ object NativeStore {
     private const val KEY_RECENT_SEARCHES = "recent_vod_searches"
     private const val KEY_PLAYER_SUBTITLE_PREFS = "native_player_subtitle_prefs_v1"
     private const val KEY_DISMISSED_UPDATE_TAG = "dismissed_update_tag_v1"
+    private const val KEY_AUTO_UPDATE_CHECK = "auto_update_check_enabled_v1"
+    private const val KEY_LAST_UPDATE_CHECK_MS = "last_update_check_at_ms_v1"
     private const val KEY_GESTURE_MEMORY = "native_gesture_memory_v1"
     private const val KEY_HISTORY_LAYOUT = "watch_history_layout_v1"
     private const val KEY_GH_SYNC_PRIVATE = "github_cloud_sync_private_v1"
@@ -3725,13 +3728,45 @@ class $className : MainAPI() {
         return removed
     }
 
-    /** Streams a Release APK into cacheDir/updates with redirect handling, progress updates, and ZIP header check. */
+    /** Extracts lowercase SHA-256 hex digest of an archive APK signing certificate (API 23+). */
+    fun extractApkCertSha256(context: Context, apkFile: File): String {
+        return try {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            val pkgInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return ""
+            val certBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val info = pkgInfo.signingInfo
+                val sigs = when {
+                    info == null -> null
+                    info.hasMultipleSigners() -> info.apkContentsSigners
+                    else -> info.signingCertificateHistory
+                }
+                sigs?.firstOrNull()?.toByteArray()
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.signatures?.firstOrNull()?.toByteArray()
+            }
+            if (certBytes == null || certBytes.isEmpty()) return ""
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(certBytes)
+            digest.joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** Streams a Release APK into cacheDir/updates with redirect handling, progress updates, ZIP header, SHA-256, and cert SHA-256 check. */
     fun downloadApkWithProgress(
         context: Context,
         downloadUrl: String,
         versionTag: String,
         useProxy: Boolean,
         expectedSha256: String = "",
+        expectedCertSha256: String = "",
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): Result<File> {
         val startUrl = normalizeHttpUrlInput(downloadUrl)
@@ -3832,14 +3867,26 @@ class $className : MainAPI() {
                         return Result.failure(SecurityException("安装包校验失败（SHA-256 不一致），已取消安装"))
                     }
                 }
+                val cleanExpectedCert = expectedCertSha256.trim().lowercase(Locale.US)
+                if (cleanExpectedCert.length == 64) {
+                    val actualCert = extractApkCertSha256(context, tmpFile)
+                    if (actualCert.isEmpty() || !actualCert.equals(cleanExpectedCert, ignoreCase = true)) {
+                        tmpFile.delete()
+                        return Result.failure(SecurityException("安装包签名证书 SHA-256 校验未通过，已拦截安装"))
+                    }
+                }
                 if (finalFile.exists()) finalFile.delete()
                 if (!tmpFile.renameTo(finalFile)) {
                     tmpFile.copyTo(finalFile, overwrite = true)
                     tmpFile.delete()
                 }
                 cleanupOldApkCache(context, keepFileName = finalFile.name)
-                val shaHint = if (shaDigest != null) " · SHA-256 已通过" else ""
-                appendLog("INFO", "UPD", "APK 下载完成：${finalFile.name} (${formatBytes(downloaded)}$shaHint)")
+                val shaHint = buildList {
+                    if (shaDigest != null) add("SHA-256 已通过")
+                    if (cleanExpectedCert.length == 64) add("签名证书已通过")
+                }.joinToString(" · ")
+                val suffix = if (shaHint.isNotEmpty()) " · $shaHint" else ""
+                appendLog("INFO", "UPD", "APK 下载完成：${finalFile.name} (${formatBytes(downloaded)}$suffix)")
                 return Result.success(finalFile)
             } catch (t: Throwable) {
                 try {
@@ -6363,24 +6410,615 @@ class $className : MainAPI() {
         return out
     }
 
+    /** Decodes URL-safe Base64 (auto-padded) with an optional cyclic XOR key. */
+    fun decodeBase64Xor(encoded: String, key: String = ""): String {
+        val cleaned = encoded.trim()
+            .replace('-', '+')
+            .replace('_', '/')
+            .replace(Regex("\\s+"), "")
+        if (cleaned.isEmpty()) return ""
+        val pad = when (cleaned.length % 4) {
+            2 -> "$cleaned=="
+            3 -> "$cleaned="
+            else -> cleaned
+        }
+        return try {
+            val rawBytes = Base64.decode(pad, Base64.DEFAULT)
+            if (key.isEmpty()) {
+                String(rawBytes, Charsets.UTF_8)
+            } else {
+                val keyBytes = key.toByteArray(Charsets.ISO_8859_1)
+                val out = ByteArray(rawBytes.size)
+                for (i in rawBytes.indices) {
+                    out[i] = ((rawBytes[i].toInt() and 0xFF) xor (keyBytes[i % keyBytes.size].toInt() and 0xFF)).toByte()
+                }
+                String(out, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private val KNOWN_SERVER_LINK_XOR_KEYS = listOf("KmzWa8awaallakclnu", "")
+
+    /** Extracts reversed/forward URL-safe Base64 (+ optional cyclic XOR) embed URLs from datalink / data-server-urls. */
+    fun extractEncodedServerLinks(html: String, baseUrl: String): List<String> {
+        if (html.isBlank() || (!html.contains("datalink") && !html.contains("data-server-urls"))) {
+            return emptyList()
+        }
+        val tokens = ArrayList<String>()
+        val seenTokens = HashSet<String>()
+        fun addToken(raw: String) {
+            val t = raw.trim()
+            if (t.length !in 16..512 || !seenTokens.add(t)) return
+            if (Regex("^[A-Za-z0-9+/=_-]+$").matches(t)) tokens.add(t)
+        }
+        Regex("\\bdatalink\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+            addToken(m.groupValues[1])
+        }
+        Regex("data-server-urls\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+            val unescaped = m.groupValues[1].replace("&quot;", "\"").replace("&#34;", "\"")
+            try {
+                val arr = JSONArray(unescaped)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "")
+                    if (v.isNotEmpty()) addToken(v)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        if (tokens.isEmpty()) return emptyList()
+        val urls = ArrayList<String>()
+        val seenUrls = HashSet<String>()
+        val cleanUrlRe = Regex("^https?://[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?:/[\\x21-\\x7e]*)?$")
+        val adHostRe = Regex("google|doubleclick|facebook|ads|analytics", RegexOption.IGNORE_CASE)
+        for (tok in tokens.take(12)) {
+            val rev = tok.reversed()
+            var decodedUrl = ""
+            for (key in KNOWN_SERVER_LINK_XOR_KEYS) {
+                val candRev = decodeBase64Xor(rev, key).trim()
+                if (cleanUrlRe.matches(candRev) && !adHostRe.containsMatchIn(candRev)) {
+                    decodedUrl = candRev
+                    break
+                }
+                val candFwd = decodeBase64Xor(tok, key).trim()
+                if (cleanUrlRe.matches(candFwd) && !adHostRe.containsMatchIn(candFwd)) {
+                    decodedUrl = candFwd
+                    break
+                }
+            }
+            if (decodedUrl.isNotEmpty()) {
+                val resolved = resolveRelativeHttpUrl(baseUrl, decodedUrl)
+                if (resolved.isNotEmpty() && seenUrls.add(resolved)) urls.add(resolved)
+            }
+        }
+        return urls
+    }
+
+    private fun hexStringToBytes(hex: String): ByteArray? {
+        val clean = hex.trim()
+        if (clean.length % 2 != 0 || !Regex("^[0-9a-fA-F]+$").matches(clean)) return null
+        return ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    /** Decrypts CryptoJS JSON envelope payloads ({ct, iv, s} or Base64-wrapped eyJjdCI6...) using split-token passphrases. */
+    fun decryptCryptoJsJsonEnvelope(html: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        if (!html.contains("eyJjdCI6") && !(html.contains("\"ct\"") && html.contains("\"iv\"") && html.contains("\"s\""))) {
+            return emptyList()
+        }
+        class Envelope(val ct: String, val iv: String, val s: String)
+        val envelopes = ArrayList<Envelope>()
+        fun pushObj(obj: JSONObject) {
+            val ct = obj.optString("ct", "")
+            val iv = obj.optString("iv", "")
+            val s = obj.optString("s", "")
+            if (ct.length >= 16 && iv.length == 32 && s.length == 16) {
+                envelopes.add(Envelope(ct, iv, s))
+            }
+        }
+        Regex("['\"](eyJjdCI6[A-Za-z0-9+/=]{24,8000})['\"]").findAll(html).forEach { m ->
+            val jsonStr = decodeBase64Xor(m.groupValues[1], "")
+            if (jsonStr.contains("\"ct\"")) {
+                try { pushObj(JSONObject(jsonStr)) } catch (_: Throwable) {}
+            }
+        }
+        Regex("\\{\\s*\"ct\"\\s*:\\s*\"[A-Za-z0-9+/=\\\\]{16,8000}\"\\s*,\\s*\"iv\"\\s*:\\s*\"[0-9a-fA-F]{32}\"\\s*,\\s*\"s\"\\s*:\\s*\"[0-9a-fA-F]{16}\"\\s*\\}").findAll(html).forEach { m ->
+            try { pushObj(JSONObject(m.value)) } catch (_: Throwable) {}
+        }
+        if (envelopes.isEmpty()) return emptyList()
+
+        val passCandidates = LinkedHashSet<String>()
+        Regex("(?:let|const|var)\\s+[A-Za-z0-9_\$]{1,16}\\s*=\\s*['\"]([A-Za-z0-9+/=_-]{12,128})['\"]").findAll(html).forEach { m ->
+            val v = m.groupValues[1]
+            if (v.startsWith("eyJjdCI6")) return@forEach
+            if (v.contains('+')) {
+                val parts = v.split('+')
+                if (parts.size > 1 && parts[1].length > 1) passCandidates.add(parts[1].substring(1))
+                for (p in parts) {
+                    if (p.length > 1) passCandidates.add(p.substring(1))
+                    if (p.isNotEmpty()) passCandidates.add(p)
+                }
+            }
+            passCandidates.add(v)
+        }
+        if (passCandidates.isEmpty()) return emptyList()
+
+        val out = ArrayList<String>()
+        val urlHitRe = Regex("https?://|\\.m3u8|\\.mp4|<iframe", RegexOption.IGNORE_CASE)
+        for (env in envelopes.take(4)) {
+            val salt = hexStringToBytes(env.s) ?: continue
+            val iv = hexStringToBytes(env.iv) ?: continue
+            val ctBytes = try {
+                Base64.decode(env.ct.replace("\\/", "/").trim(), Base64.DEFAULT)
+            } catch (_: Throwable) {
+                continue
+            }
+            for (pass in passCandidates.take(20)) {
+                try {
+                    val passBytes = pass.toByteArray(Charsets.UTF_8)
+                    val md5 = java.security.MessageDigest.getInstance("MD5")
+                    val derived = ByteArray(32)
+                    var offset = 0
+                    var prev = ByteArray(0)
+                    while (offset < derived.size) {
+                        md5.reset()
+                        if (prev.isNotEmpty()) md5.update(prev)
+                        md5.update(passBytes)
+                        md5.update(salt)
+                        prev = md5.digest()
+                        val take = minOf(prev.size, derived.size - offset)
+                        System.arraycopy(prev, 0, derived, offset, take)
+                        offset += take
+                    }
+                    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(derived, "AES"), IvParameterSpec(iv))
+                    val plain = String(cipher.doFinal(ctBytes), Charsets.UTF_8).trim()
+                    if (plain.isEmpty()) continue
+                    var unwrapped = plain
+                    if (plain.startsWith("\"") && plain.endsWith("\"")) {
+                        try {
+                            unwrapped = JSONArray("[$plain]").optString(0, plain)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    unwrapped = unwrapped.replace("\\/", "/").trim()
+                    if (urlHitRe.containsMatchIn(unwrapped)) {
+                        out.add(unwrapped)
+                        break
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return out
+    }
+
+    /** Detects lightweight SPA app-shell HTML documents with minimal visible body text. */
+    fun isSpaShellHtml(html: String): Boolean {
+        if (html.isBlank()) return false
+        val hasRootMount = Regex("id\\s*=\\s*['\"](?:root|app|__next|__nuxt)['\"]|<app-root\\b|window\\.__INITIAL_STATE__|__NEXT_DATA__|__NUXT__", RegexOption.IGNORE_CASE).containsMatchIn(html)
+        if (!hasRootMount) return false
+        val bodyMatch = Regex("<body[^>]*>([\\s\\S]*?)</body>", RegexOption.IGNORE_CASE).find(html)
+        val bodyHtml = bodyMatch?.groupValues?.getOrNull(1) ?: html
+        val textLen = bodyHtml
+            .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<[^>]+>"), "")
+            .replace(Regex("\\s+"), "")
+            .length
+        return textLen < 220
+    }
+
+    /** Extracts structured video items from JSON-LD (VideoObject/Movie/TVSeries/ItemList) and og:video/itemprop metadata. */
+    fun extractStructuredVideoItems(html: String, baseUrl: String, siteName: String = ""): List<NativeVodSearchItem> {
+        if (html.isBlank()) return emptyList()
+        val items = ArrayList<NativeVodSearchItem>()
+        val seenUrls = HashSet<String>()
+        val origin = extractHost(baseUrl).let { h -> if (h.isNotEmpty() && baseUrl.startsWith("http://", true)) "http://$h" else if (h.isNotEmpty()) "https://$h" else baseUrl }
+
+        fun pushStructured(titleRaw: String, rawUrl: String, rawPoster: String, badge: String, directStream: String = "") {
+            if (items.size >= 15) return
+            val title = stripHtmlTagsCompact(titleRaw, 90)
+            if (title.isEmpty()) return
+            val detail = resolveRelativeHttpUrl(baseUrl, rawUrl.ifBlank { baseUrl })
+            val key = detail.ifBlank { title }.lowercase(Locale.US)
+            if (!seenUrls.add(key)) return
+            val poster = if (rawPoster.isNotBlank()) resolveRelativeHttpUrl(baseUrl, rawPoster) else ""
+            val lines = if (directStream.isNotBlank() && isDirectMediaUrl(directStream)) {
+                listOf(
+                    NativeVodPlayLine(
+                        lineName = "直链",
+                        episodes = listOf(
+                            NativeVodEpisode(
+                                name = "播放",
+                                url = directStream,
+                                isHls = directStream.contains(".m3u8", ignoreCase = true),
+                            )
+                        ),
+                        hasDirectStream = true,
+                    )
+                )
+            } else emptyList()
+            items.add(
+                NativeVodSearchItem(
+                    id = "ld_${items.size}_${kotlin.math.abs(key.hashCode()) % 99999}",
+                    title = title,
+                    posterUrl = poster,
+                    remarks = badge,
+                    typeName = badge,
+                    year = "",
+                    area = "",
+                    playLines = lines,
+                    sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
+                    sourceBaseUrl = origin,
+                    detailUrl = detail,
+                    engineTag = "JSON-LD",
+                )
+            )
+        }
+
+        fun walkJson(node: Any?, depth: Int) {
+            if (node == null || depth > 8 || items.size >= 15) return
+            when (node) {
+                is JSONArray -> {
+                    for (i in 0 until minOf(node.length(), 40)) walkJson(node.opt(i), depth + 1)
+                }
+                is JSONObject -> {
+                    val type = node.optString("@type", "")
+                    if (Regex("VideoObject|Movie|TVSeries|TVEpisode", RegexOption.IGNORE_CASE).containsMatchIn(type)) {
+                        val imgAny = node.opt("thumbnailUrl") ?: node.opt("image")
+                        val img = when (imgAny) {
+                            is String -> imgAny
+                            is JSONArray -> imgAny.optString(0, "")
+                            is JSONObject -> imgAny.optString("url", "")
+                            else -> ""
+                        }
+                        val contentUrl = node.optString("contentUrl", "")
+                        val targetUrl = node.optString("url", "").ifBlank { contentUrl.ifBlank { baseUrl } }
+                        pushStructured(node.optString("name", ""), targetUrl, img, type, contentUrl)
+                    }
+                    val listArr = node.optJSONArray("itemListElement")
+                    if (listArr != null) {
+                        for (i in 0 until minOf(listArr.length(), 30)) {
+                            val elem = listArr.optJSONObject(i) ?: continue
+                            val nested = elem.optJSONObject("item") ?: elem
+                            pushStructured(
+                                nested.optString("name", ""),
+                                nested.optString("url", elem.optString("url", "")),
+                                nested.optString("image", ""),
+                                "ItemList",
+                            )
+                        }
+                    }
+                    node.optJSONArray("@graph")?.let { walkJson(it, depth + 1) }
+                }
+            }
+        }
+
+        Regex("<script[^>]+type\\s*=\\s*['\"]application/ld\\+json['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE).findAll(html).forEach { m ->
+            val raw = m.groupValues[1].trim()
+            if (raw.isEmpty()) return@forEach
+            try {
+                if (raw.startsWith("[")) walkJson(JSONArray(raw), 0)
+                else if (raw.startsWith("{")) walkJson(JSONObject(raw), 0)
+            } catch (_: Throwable) {
+            }
+        }
+
+        val ogVideo = Regex("<meta[^>]+(?:property|name)\\s*=\\s*['\"]og:video(?::url|:secure_url)?['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val itempropContent = Regex("<(?:meta|link)[^>]+itemprop\\s*=\\s*['\"]contentUrl['\"][^>]+(?:content|href)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val directMetaStream = ogVideo.ifBlank { itempropContent }
+        if (directMetaStream.isNotBlank() && items.isEmpty()) {
+            val ogTitle = Regex("<meta[^>]+property\\s*=\\s*['\"]og:title['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?: Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val ogImg = META_IMG_REGEX.find(html)?.groupValues?.getOrNull(1).orEmpty()
+            if (ogTitle.isNotBlank()) {
+                pushStructured(ogTitle, baseUrl, ogImg, "OG-Video", resolveRelativeHttpUrl(baseUrl, directMetaStream))
+            }
+        }
+        return items
+    }
+
+    /** Parses RSS (<item>), Atom (<entry>), and Sitemap (<url><loc>) XML feeds into searchable VOD items. */
+    fun extractItemsFromXmlFeed(xml: String, baseUrl: String, siteName: String = "", keyword: String = ""): List<NativeVodSearchItem> {
+        val trimmed = xml.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val hasXml = trimmed.contains("<item", true) || trimmed.contains("<entry", true) || trimmed.contains("<loc>", true)
+        if (!hasXml) return emptyList()
+        val cleanKw = keyword.trim().lowercase(Locale.US)
+        val origin = try {
+            val u = URL(baseUrl)
+            "${u.protocol}://${u.authority}"
+        } catch (_: Throwable) {
+            baseUrl.trimEnd('/')
+        }
+        fun decodeTag(raw: String): String = raw
+            .replace(Regex("^<!\\[CDATA\\["), "")
+            .replace(Regex("\\]\\]>$"), "")
+            .replace(Regex("<[^>]+>"), "")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        fun matchesKw(vararg fields: String): Boolean {
+            if (cleanKw.isEmpty()) return true
+            return fields.any { it.lowercase(Locale.US).contains(cleanKw) }
+        }
+        fun rewriteOrigin(rawLink: String): String {
+            return try {
+                val parsed = URL(URL(origin), rawLink)
+                val q = if (parsed.query.isNullOrEmpty()) "" else "?${parsed.query}"
+                "$origin${parsed.path}$q"
+            } catch (_: Throwable) {
+                resolveRelativeHttpUrl(origin, rawLink)
+            }
+        }
+        val results = ArrayList<NativeVodSearchItem>()
+        val seen = HashSet<String>()
+
+        Regex("<(?:item|entry)\\b[^>]*>([\\s\\S]*?)</(?:item|entry)>", RegexOption.IGNORE_CASE).findAll(trimmed).forEach { m ->
+            if (results.size >= 20) return@forEach
+            val block = m.groupValues[1]
+            val title = decodeTag(Regex("<title[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE).find(block)?.groupValues?.getOrNull(1).orEmpty())
+            val rawLink = decodeTag(
+                Regex("<link[^>]*>([\\s\\S]*?)</link>", RegexOption.IGNORE_CASE).find(block)?.groupValues?.getOrNull(1)
+                    ?: Regex("<link[^>]+href\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE).find(block)?.groupValues?.getOrNull(1).orEmpty()
+            )
+            val author = decodeTag(Regex("<author[^>]*>([\\s\\S]*?)</author>", RegexOption.IGNORE_CASE).find(block)?.groupValues?.getOrNull(1).orEmpty())
+            val desc = decodeTag(Regex("<(?:description|summary)[^>]*>([\\s\\S]*?)</(?:description|summary)>", RegexOption.IGNORE_CASE).find(block)?.groupValues?.getOrNull(1).orEmpty())
+            if (title.isEmpty() || rawLink.isEmpty()) return@forEach
+            if (!matchesKw(title, author, desc.take(160))) return@forEach
+            val normUrl = rewriteOrigin(rawLink)
+            if (normUrl.isEmpty() || !seen.add(normUrl)) return@forEach
+            results.add(
+                NativeVodSearchItem(
+                    id = "rss_${results.size}_${kotlin.math.abs(normUrl.hashCode()) % 99999}",
+                    title = title.take(90),
+                    posterUrl = "",
+                    remarks = if (block.contains("<entry", true)) "Atom" else "RSS",
+                    typeName = "RSS",
+                    year = "",
+                    area = "",
+                    playLines = emptyList(),
+                    sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
+                    sourceBaseUrl = origin,
+                    detailUrl = normUrl,
+                    plot = desc.take(260),
+                    engineTag = "RSS",
+                )
+            )
+        }
+        if (results.isNotEmpty()) return results
+
+        val vodPathRe = Regex("/(vod|video|movie|watch|play|detail|anime|series|tv|drama)\\b", RegexOption.IGNORE_CASE)
+        Regex("<url\\b[^>]*>[\\s\\S]*?<loc>([^<]+)</loc>[\\s\\S]*?</url>", RegexOption.IGNORE_CASE).findAll(trimmed).forEach { m ->
+            if (results.size >= 15) return@forEach
+            val loc = decodeTag(m.groupValues[1])
+            if (loc.isEmpty() || !vodPathRe.containsMatchIn(loc)) return@forEach
+            val slug = try {
+                URLDecoder.decode(URL(loc).path.trimEnd('/').substringAfterLast('/'), "UTF-8")
+            } catch (_: Throwable) {
+                loc.substringAfterLast('/')
+            }
+            if (!matchesKw(slug, loc)) return@forEach
+            val normUrl = rewriteOrigin(loc)
+            if (!seen.add(normUrl)) return@forEach
+            results.add(
+                NativeVodSearchItem(
+                    id = "sitemap_${results.size}",
+                    title = slug.take(70),
+                    posterUrl = "",
+                    remarks = "Sitemap",
+                    typeName = "Sitemap",
+                    year = "",
+                    area = "",
+                    playLines = emptyList(),
+                    sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
+                    sourceBaseUrl = origin,
+                    detailUrl = normUrl,
+                    engineTag = "SITEMAP",
+                )
+            )
+        }
+        return results
+    }
+
+    /** Detects simple client-side JS password-gate cookies (`setCookie('k','v')` / `document.cookie='k=v'`). */
+    fun extractJsCookieGate(rawHtml: String): String? {
+        val html = rawHtml.trim()
+        if (html.isEmpty() || html.length > 25_000 || html.startsWith("{") || html.startsWith("[")) return null
+        val looksLikeGate = Regex("请输入密码访问|password-container|checkPassword|访问密码|密码验证|accessPassword", RegexOption.IGNORE_CASE)
+            .containsMatchIn(html)
+        if (!looksLikeGate) return null
+        Regex("setCookie\\s*\\(\\s*['\"]([A-Za-z0-9_.-]{1,40})['\"]\\s*,\\s*['\"]([A-Za-z0-9_.-]{1,80})['\"]", RegexOption.IGNORE_CASE)
+            .find(html)?.let { return "${it.groupValues[1]}=${it.groupValues[2]}" }
+        Regex("document\\.cookie\\s*=\\s*['\"]([A-Za-z0-9_.-]{1,40}=[A-Za-z0-9_.-]{1,80})(?:[;\\s\"']|\$)", RegexOption.IGNORE_CASE)
+            .find(html)?.let { return it.groupValues[1] }
+        return null
+    }
+
+    /** Solves simple arithmetic CAPTCHA prompts (`a + b`, `a - b`, `a * b`, `a ÷ b`). */
+    fun solveSimpleMathCaptcha(question: String): Int? {
+        val m = Regex("(\\d+)\\s*([+\\-*×xX/÷])\\s*(\\d+)").find(question) ?: return null
+        val a = m.groupValues[1].toIntOrNull() ?: return null
+        val b = m.groupValues[3].toIntOrNull() ?: return null
+        return when (m.groupValues[2]) {
+            "+" -> a + b
+            "-" -> a - b
+            "*", "×", "x", "X" -> a * b
+            "/", "÷" -> if (b == 0) null else a / b
+            else -> null
+        }
+    }
+
+    /** Infers an alphabetical slug detail URL template (e.g. `/video/{slug}.html`) from sample detail URLs. */
+    fun inferSlugDetailPatternFromUrls(urls: List<String>, baseUrl: String): String? {
+        val origin = try {
+            val u = URL(baseUrl)
+            "${u.protocol}://${u.authority}"
+        } catch (_: Throwable) {
+            return null
+        }
+        val pathRe = Regex("^(\\/(?:video|voddetail|detail|movie|movies|film|drama|tv|series|anime|bangumi|vod)\\/)([a-z][a-z0-9_-]{2,64})(\\.html?)?$", RegexOption.IGNORE_CASE)
+        val counts = HashMap<String, Int>()
+        for (raw in urls) {
+            val pathname = try {
+                val u = URL(URL(origin), raw.trim())
+                if (!"${u.protocol}://${u.authority}".equals(origin, ignoreCase = true)) continue
+                u.path
+            } catch (_: Throwable) {
+                continue
+            }
+            val m = pathRe.find(pathname) ?: continue
+            val slug = m.groupValues[2]
+            if (!Regex("[a-z]{2,}", RegexOption.IGNORE_CASE).containsMatchIn(slug)) continue
+            val pat = "${m.groupValues[1]}{slug}${m.groupValues[3]}"
+            counts[pat] = (counts[pat] ?: 0) + 1
+        }
+        return counts.maxByOrNull { it.value }?.key
+    }
+
+    /** Generates normalized alphanumeric/hyphenated slug candidates (plus sequel variants) for direct detail probing. */
+    fun buildQuerySlugCandidates(rawQuery: String): List<String> {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val slugs = ArrayList<String>()
+        fun push(s: String) {
+            val clean = s.lowercase(Locale.US)
+                .replace(Regex("^[-_]+|[-_]+$"), "")
+                .replace(Regex("-{2,}"), "-")
+            if (clean.length >= 2 && Regex("^[a-z0-9][a-z0-9_-]{1,63}$").matches(clean) && !slugs.contains(clean)) {
+                slugs.add(clean)
+            }
+        }
+        val asciiWords = trimmed.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), " ").trim()
+        if (asciiWords.isNotEmpty()) {
+            val hyphen = asciiWords.replace(Regex("\\s+"), "-")
+            val joined = asciiWords.replace(Regex("\\s+"), "")
+            push(hyphen)
+            push(joined)
+            if (!Regex("\\d$").containsMatchIn(joined)) {
+                push("${hyphen}2")
+                push("${joined}2")
+            }
+        }
+        return slugs.take(6)
+    }
+
+    /** Probes inferred direct detail URLs (`/{prefix}/{slug}.html`) to bypass search CAPTCHAs. */
+    fun probeDirectSlugSearch(
+        slugPattern: String,
+        rawQuery: String,
+        baseUrl: String,
+        siteName: String = "",
+        useProxy: Boolean = false,
+        cookie: String = "",
+    ): List<NativeVodSearchItem> {
+        val slugs = buildQuerySlugCandidates(rawQuery)
+        if (slugs.isEmpty() || !slugPattern.contains("{slug}")) return emptyList()
+        val origin = try {
+            val u = URL(baseUrl)
+            "${u.protocol}://${u.authority}"
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val items = ArrayList<NativeVodSearchItem>()
+        val seen = HashSet<String>()
+        for (slug in slugs) {
+            val rel = slugPattern.replace("{slug}", slug)
+            val targetUrl = if (rel.startsWith("http://", true) || rel.startsWith("https://", true)) rel else "$origin${if (rel.startsWith("/")) rel else "/$rel"}"
+            var conn: HttpURLConnection? = null
+            try {
+                val activeConn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
+                conn = activeConn
+                activeConn.requestMethod = "GET"
+                activeConn.instanceFollowRedirects = true
+                activeConn.connectTimeout = 4500
+                activeConn.readTimeout = 5500
+                activeConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                activeConn.setRequestProperty("Referer", "$origin/")
+                if (cookie.isNotBlank()) activeConn.setRequestProperty("Cookie", cookie)
+                if (activeConn.responseCode !in 200..299) continue
+                val html = readBoundedUtf8(activeConn.inputStream ?: continue, 300_000)
+                val finalUrl = activeConn.url?.toString() ?: targetUrl
+                val structured = extractStructuredVideoItems(html, finalUrl, siteName).firstOrNull()
+                if (structured != null && seen.add(structured.detailUrl)) {
+                    items.add(structured)
+                    continue
+                }
+                val streams = extractEmbeddedStreamsFromHtml(html, finalUrl)
+                val title = META_IMG_REGEX.let {
+                    Regex("<meta[^>]+property\\s*=\\s*['\"]og:title['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)
+                        ?: Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+                }?.let { stripHtmlTagsCompact(it, 90) }.orEmpty()
+                if (title.isNotEmpty() && streams.isNotEmpty() && seen.add(finalUrl)) {
+                    items.add(
+                        NativeVodSearchItem(
+                            id = "slug_${items.size}",
+                            title = title,
+                            posterUrl = META_IMG_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { resolveRelativeHttpUrl(finalUrl, it) }.orEmpty(),
+                            remarks = "Slug直达",
+                            typeName = "直达",
+                            year = "",
+                            area = "",
+                            playLines = listOf(
+                                NativeVodPlayLine(
+                                    lineName = "直达线路",
+                                    episodes = streams.take(10).mapIndexed { i, u ->
+                                        NativeVodEpisode(
+                                            name = "第${i + 1}源",
+                                            url = u,
+                                            isHls = u.contains(".m3u8", ignoreCase = true),
+                                        )
+                                    },
+                                    hasDirectStream = streams.any { isDirectMediaUrl(it) },
+                                )
+                            ),
+                            sourceSiteName = siteName.ifBlank { extractHost(origin) },
+                            sourceBaseUrl = origin,
+                            detailUrl = finalUrl,
+                            engineTag = "SLUG",
+                        )
+                    )
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return items
+    }
+
     fun extractEmbeddedStreamsFromHtml(html: String, baseUrl: String): List<String> {
         if (html.isBlank()) return emptyList()
         val found = LinkedHashSet<String>()
 
-        // Collect extra decoded script payloads (rocket-lazyload, Dean Edwards packer, fromCharCode, CryptoJS AES)
-        val scanTargets = ArrayList<String>(8)
+        // Collect extra decoded script payloads (rocket-lazyload, Dean Edwards packer, fromCharCode, CryptoJS AES & JSON envelope)
+        val scanTargets = ArrayList<String>(10)
         scanTargets.add(html)
         scanTargets.addAll(decodeRocketLazyScripts(html))
         scanTargets.addAll(unpackDeanEdwardsPacker(html))
         scanTargets.addAll(decodeFromCharCodeBlocks(html))
         scanTargets.addAll(decryptCryptoJsAesBlocks(html))
+        scanTargets.addAll(decryptCryptoJsJsonEnvelope(html))
         val combinedExtras = if (scanTargets.size > 1) scanTargets.subList(1, scanTargets.size).toList() else emptyList()
         combinedExtras.forEach { extra ->
             if (extra.contains("function(p,a,c,k,e,")) scanTargets.addAll(unpackDeanEdwardsPacker(extra))
         }
 
-        // 0. StreamTape robotlink / norobotlink assembly
+        // 0. StreamTape robotlink / norobotlink assembly & WP-Script/RetroTube encoded server links
         extractStreamTapeUrl(html)?.let { found.add(it) }
+        extractEncodedServerLinks(html, baseUrl).forEach { found.add(it) }
 
         for (source in scanTargets) {
             // 1. MacCMS player_aaaa JSON object
@@ -6868,6 +7506,36 @@ class $className : MainAPI() {
                         latencyMs = latency,
                         items = htmlItems,
                         total = htmlItems.size,
+                    )
+                }
+
+                // 3. Structured JSON-LD / og:video fallback
+                val ldItems = extractStructuredVideoItems(html, finalUrl, siteName)
+                if (ldItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "JSONLD_VOD", "${siteName.ifBlank { extractHost(base) }} 结构化命中 ${ldItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "JSON-LD 命中 ${ldItems.size} 部 · ${latency}ms",
+                        endpointUrl = "",
+                        latencyMs = latency,
+                        items = ldItems,
+                        total = ldItems.size,
+                    )
+                }
+
+                // 4. RSS / Atom / Sitemap XML feed fallback
+                val xmlItems = extractItemsFromXmlFeed(html, finalUrl, siteName, cleanKw)
+                if (xmlItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "XML_VOD", "${siteName.ifBlank { extractHost(base) }} XML/RSS 命中 ${xmlItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "RSS/XML 命中 ${xmlItems.size} 部 · ${latency}ms",
+                        endpointUrl = "",
+                        latencyMs = latency,
+                        items = xmlItems,
+                        total = xmlItems.size,
                     )
                 }
             } catch (_: Throwable) {
@@ -7540,6 +8208,34 @@ class $className : MainAPI() {
             .apply()
     }
 
+    fun isAutoUpdateCheckEnabled(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_UPDATE_CHECK, true)
+    }
+
+    fun setAutoUpdateCheckEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_UPDATE_CHECK, enabled)
+            .apply()
+    }
+
+    fun getLastUpdateCheckAtMs(context: Context): Long {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getLong(KEY_LAST_UPDATE_CHECK_MS, 0L)
+    }
+
+    fun recordLastUpdateCheckAtMs(context: Context, tsMs: Long = System.currentTimeMillis()) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LAST_UPDATE_CHECK_MS, tsMs)
+            .apply()
+    }
+
     fun exportSelectiveBackupJson(context: Context, sel: NativeBackupModuleSelection): String {
         val snap = loadSnapshot(context)
         val root = JSONObject().apply {
@@ -7855,14 +8551,18 @@ class $className : MainAPI() {
         saveGestureMemory(context, cur.copy(preferredSpeedByHost = nextMap))
     }
 
-    fun saveSrtTranscriptToFile(context: Context, baseTitle: String, srtContent: String): File {
+    fun saveSubtitleTranscriptToFile(context: Context, baseTitle: String, content: String, ext: String = "srt"): File {
         val exportDir = File(context.applicationContext.cacheDir, "subtitle_exports")
         if (!exportDir.exists()) exportDir.mkdirs()
         val safeName = baseTitle.replace(Regex("[^A-Za-z0-9\\u4e00-\\u9fa5_-]+"), "_").take(36).ifBlank { "subtitles" }
-        val out = File(exportDir, "${safeName}_${System.currentTimeMillis()}.srt")
-        out.writeText(srtContent, Charsets.UTF_8)
+        val safeExt = if (ext.equals("vtt", ignoreCase = true)) "vtt" else "srt"
+        val out = File(exportDir, "${safeName}_${System.currentTimeMillis()}.$safeExt")
+        out.writeText(content, Charsets.UTF_8)
         return out
     }
+
+    fun saveSrtTranscriptToFile(context: Context, baseTitle: String, srtContent: String): File =
+        saveSubtitleTranscriptToFile(context, baseTitle, srtContent, "srt")
 
     fun analyzeSmartBrain(context: Context): NativeSmartBrainReport {
         val snap = loadSnapshot(context)
