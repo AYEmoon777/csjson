@@ -218,4 +218,75 @@ object StreamForgeIcons {
             strokePath("M2 12l10 5 10-5")
         }
     }
+
+    val Pause: ImageVector by lazy {
+        lucideIcon("Pause") {
+            strokePath("M6 4h4v16H6z")
+            strokePath("M14 4h4v16h-4z")
+        }
+    }
+
+    val ChevronDown: ImageVector by lazy {
+        lucideIcon("ChevronDown") {
+            strokePath("M6 9l6 6 6-6")
+        }
+    }
+
+    val Maximize2: ImageVector by lazy {
+        lucideIcon("Maximize2") {
+            strokePath("M15 3h6v6")
+            strokePath("M9 21H3v-6")
+            strokePath("M21 3l-7 7")
+            strokePath("M3 21l7-7")
+        }
+    }
+
+    val Minimize2: ImageVector by lazy {
+        lucideIcon("Minimize2") {
+            strokePath("M4 14h6v6")
+            strokePath("M20 10h-6V4")
+            strokePath("M14 10l7-7")
+            strokePath("M3 21l7-7")
+        }
+    }
+
+    val Rewind: ImageVector by lazy {
+        lucideIcon("Rewind") {
+            strokePath("M11 19l-9-7 9-7v14z")
+            strokePath("M22 19l-9-7 9-7v14z")
+        }
+    }
+
+    val FastForward: ImageVector by lazy {
+        lucideIcon("FastForward") {
+            strokePath("M13 19l9-7-9-7v14z")
+            strokePath("M2 19l9-7-9-7v14z")
+        }
+    }
+
+    val Volume2: ImageVector by lazy {
+        lucideIcon("Volume2") {
+            strokePath("M11 5L6 9H2v6h4l5 4V5z")
+            strokePath("M15.54 8.46a5 5 0 0 1 0 7.07")
+            strokePath("M19.07 4.93a10 10 0 0 1 0 14.14")
+        }
+    }
+
+    val VolumeX: ImageVector by lazy {
+        lucideIcon("VolumeX") {
+            strokePath("M11 5L6 9H2v6h4l5 4V5z")
+            strokePath("M23 9l-6 6")
+            strokePath("M17 9l6 6")
+        }
+    }
+
+    val Captions: ImageVector by lazy {
+        lucideIcon("Captions") {
+            strokePath("M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z")
+            strokePath("M7 15h4")
+            strokePath("M15 15h2")
+            strokePath("M7 11h2")
+            strokePath("M13 11h4")
+        }
+    }
 }

@@ -58,6 +58,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,7 +72,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.core.content.FileProvider
@@ -257,11 +260,22 @@ private fun NativeMainShell(
     var showManualExtractorLab by remember { mutableStateOf(false) }
     var pendingBrowserCaptureCallback by remember { mutableStateOf<((NativeBrowserCaptureResult?) -> Unit)?>(null) }
 
+    val density = LocalDensity.current
+    var topBarBottomDp by remember { mutableFloatStateOf(96f) }
+    var youtubeSession by remember { mutableStateOf<NativeYoutubePlayerSession?>(null) }
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
     var playerPrefs by remember { mutableStateOf(NativePlayerPrefs()) }
     var playlistSummaryMap by remember { mutableStateOf<Map<String, Pair<Int, Int>>>(emptyMap()) }
     var favorites by remember { mutableStateOf<List<NativeFavoriteItem>>(emptyList()) }
+
+    // YouTube-style auto-minimize when navigating away from the player's origin tab
+    LaunchedEffect(activeTab) {
+        val cur = youtubeSession
+        if (cur != null && !cur.minimized && activeTab.name != cur.originTabName) {
+            youtubeSession = cur.copy(minimized = true)
+        }
+    }
     val favoriteKeySet = remember(favorites) {
         val set = HashSet<String>(favorites.size * 2)
         for (f in favorites) {
@@ -470,10 +484,61 @@ private fun NativeMainShell(
                         }
                         snapshot = updated
                         playlistSummaryMap = pMap
+                        val activeYt = youtubeSession
+                        if (activeYt != null && activeYt.historyKey == histKey) {
+                            val nextStream = returnedUrl.ifBlank { activeYt.streamUrl }
+                            val nextEpLabel = returnedEp.ifBlank { activeYt.episodeLabel }
+                            val nextEpIndex = if (returnedEpIdx >= 0) returnedEpIdx else activeYt.episodeIndex
+                            val nextTitle = if (nextEpLabel.isNotBlank() && !activeYt.baseTitle.contains(nextEpLabel)) {
+                                "${activeYt.baseTitle} · $nextEpLabel"
+                            } else {
+                                activeYt.title
+                            }
+                            youtubeSession = activeYt.copy(
+                                streamUrl = nextStream,
+                                title = nextTitle,
+                                episodeLabel = nextEpLabel,
+                                episodeIndex = nextEpIndex,
+                                isHls = returnedIsHls ?: activeYt.isHls,
+                                startPositionMs = posMs,
+                                enterNonce = System.currentTimeMillis(),
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    fun openLandscapeComposePlayer(s: NativeYoutubePlayerSession, startPosMs: Long) {
+        activePlaybackHistoryKey = s.historyKey.ifBlank { null }
+        val savedItem = snapshot.watchHistory.firstOrNull { it.key == s.historyKey }
+        activePlaybackDurationMs = ((savedItem?.durationSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+        val headersObj = org.json.JSONObject().apply {
+            if (s.referer.isNotBlank()) put("Referer", s.referer)
+            if (s.origin.isNotBlank()) put("Origin", s.origin)
+            if (s.userAgent.isNotBlank()) put("User-Agent", s.userAgent)
+            if (s.cookie.isNotBlank()) put("Cookie", s.cookie)
+        }
+        val headersJson = if (headersObj.length() > 0) headersObj.toString() else ""
+        val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
+            putExtra(NativeComposePlayerActivity.EXTRA_URL, s.streamUrl)
+            putExtra(NativeComposePlayerActivity.EXTRA_TITLE, s.title.ifBlank { "原生播放" })
+            putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, s.baseTitle.ifBlank { "原生播放" })
+            putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, s.pageUrl.ifBlank { s.detailUrl })
+            putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, s.useProxy)
+            putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, s.isHls)
+            if (s.playlistJson.isNotBlank()) {
+                putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, s.playlistJson)
+                putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, s.episodeIndex)
+            }
+            putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, startPosMs.coerceAtLeast(0L))
+            if (headersJson.isNotBlank()) {
+                putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
+            }
+            applyPlayerPrefs(this, playerPrefs)
+        }
+        playerLauncher.launch(intent)
     }
 
     fun launchPlayerWithHistory(
@@ -519,31 +584,42 @@ private fun NativeMainShell(
                 snapshot = updatedSnap
                 playlistSummaryMap = nextPMap
                 val savedItem = updatedSnap.watchHistory.firstOrNull { it.key == histKey }
-                activePlaybackHistoryKey = histKey
-                activePlaybackDurationMs = ((savedItem?.durationSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
-                val headersJson = savedItem?.let { NativeStore.buildHeadersJson(it) } ?: ""
-                val displayTitle = if (episodeLabel.isNotBlank()) "$title · $episodeLabel" else title
-                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                    putExtra(NativeComposePlayerActivity.EXTRA_URL, cleanStream)
-                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
-                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, title.ifBlank { "原生播放" })
-                    putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, pageUrl)
-                    putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, useProxy)
-                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
-                    if (playlistJson.isNotBlank()) {
-                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, playlistJson)
-                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, episodeIndex)
-                    }
-                    putExtra(
-                        NativeComposePlayerActivity.EXTRA_START_POSITION_MS,
-                        ((savedItem?.currentTimeSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L),
-                    )
-                    if (headersJson.isNotBlank()) {
-                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
-                    }
-                    applyPlayerPrefs(this, playerPrefs)
+                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                    streamUrl = cleanStream,
+                    rawReferer = savedItem?.referer.orEmpty(),
+                    rawOrigin = savedItem?.origin.orEmpty(),
+                    pageUrl = pageUrl.ifBlank { savedItem?.pageUrl.orEmpty() },
+                    userAgent = savedItem?.userAgent.orEmpty(),
+                )
+                val displayTitle = if (episodeLabel.isNotBlank() && !title.contains(episodeLabel)) {
+                    "$title · $episodeLabel"
+                } else {
+                    title
                 }
-                playerLauncher.launch(intent)
+                val startPosMs = ((savedItem?.currentTimeSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+                youtubeSession = NativeYoutubePlayerSession(
+                    historyKey = histKey,
+                    title = displayTitle.ifBlank { "原生播放" },
+                    baseTitle = title.ifBlank { "原生播放" },
+                    siteName = siteName.ifBlank { savedItem?.siteName.orEmpty() },
+                    streamUrl = cleanStream,
+                    pageUrl = pageUrl.ifBlank { savedItem?.pageUrl.orEmpty() },
+                    detailUrl = savedItem?.detailUrl.orEmpty(),
+                    posterUrl = posterUrl.ifBlank { savedItem?.posterUrl.orEmpty() },
+                    referer = bestHeaders["Referer"].orEmpty(),
+                    origin = bestHeaders["Origin"].orEmpty(),
+                    userAgent = bestHeaders["User-Agent"].orEmpty(),
+                    cookie = savedItem?.rawJson?.optString("cookie", "").orEmpty(),
+                    isHls = isHls,
+                    useProxy = useProxy,
+                    startPositionMs = startPosMs,
+                    episodeLabel = episodeLabel,
+                    playlistJson = playlistJson,
+                    episodeIndex = episodeIndex,
+                    originTabName = activeTab.name,
+                    minimized = false,
+                    enterNonce = System.currentTimeMillis(),
+                )
             }
         }
     }
@@ -725,9 +801,13 @@ private fun NativeMainShell(
                 val savedPlaylist = withContext(Dispatchers.IO) {
                     NativeStore.getHistoryPlaylist(context, item.key)
                 }
-                activePlaybackHistoryKey = item.key
-                activePlaybackDurationMs = (item.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
-                val headersJson = NativeStore.buildHeadersJson(item)
+                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                    streamUrl = item.streamUrl,
+                    rawReferer = item.referer,
+                    rawOrigin = item.origin,
+                    pageUrl = item.pageUrl.ifBlank { item.detailUrl },
+                    userAgent = item.userAgent,
+                )
                 val baseTitle = savedPlaylist?.baseTitle?.ifBlank { item.title } ?: item.title
                 val displayTitle = if (item.episodeLabel.isNotBlank() && !item.title.contains(item.episodeLabel)) {
                     "${baseTitle} · ${item.episodeLabel}"
@@ -739,24 +819,29 @@ private fun NativeMainShell(
                 } else {
                     (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L)
                 }
-                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                    putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
-                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
-                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
-                    putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, item.pageUrl.ifBlank { item.detailUrl })
-                    putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, item.useProxy || snapshot.proxyConfig.enabled)
-                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
-                    if (savedPlaylist != null && savedPlaylist.playlistJson.isNotBlank()) {
-                        putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
-                        putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, savedPlaylist.episodeIndex)
-                    }
-                    putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, startPosMs)
-                    if (headersJson.isNotEmpty()) {
-                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
-                    }
-                    applyPlayerPrefs(this, playerPrefs)
-                }
-                playerLauncher.launch(intent)
+                youtubeSession = NativeYoutubePlayerSession(
+                    historyKey = item.key,
+                    title = displayTitle.ifBlank { "原生播放" },
+                    baseTitle = baseTitle.ifBlank { "原生播放" },
+                    siteName = item.siteName,
+                    streamUrl = item.streamUrl,
+                    pageUrl = item.pageUrl,
+                    detailUrl = item.detailUrl,
+                    posterUrl = item.posterUrl,
+                    referer = bestHeaders["Referer"].orEmpty(),
+                    origin = bestHeaders["Origin"].orEmpty(),
+                    userAgent = bestHeaders["User-Agent"].orEmpty(),
+                    cookie = item.rawJson.optString("cookie", ""),
+                    isHls = item.isHls,
+                    useProxy = item.useProxy || snapshot.proxyConfig.enabled,
+                    startPositionMs = startPosMs,
+                    episodeLabel = item.episodeLabel,
+                    playlistJson = savedPlaylist?.playlistJson.orEmpty(),
+                    episodeIndex = savedPlaylist?.episodeIndex ?: -1,
+                    originTabName = activeTab.name,
+                    minimized = false,
+                    enterNonce = System.currentTimeMillis(),
+                )
             }
         } else if (item.pageUrl.isNotBlank()) {
             onOpenInAppBrowser(item.pageUrl)
@@ -799,24 +884,37 @@ private fun NativeMainShell(
                 }
                 snapshot = updated
                 playlistSummaryMap = pMap
-                activePlaybackHistoryKey = item.key
-                activePlaybackDurationMs = 0L
-                val headersJson = NativeStore.buildHeadersJson(item)
+                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                    streamUrl = nextUrl,
+                    rawReferer = item.referer,
+                    rawOrigin = item.origin,
+                    pageUrl = item.pageUrl.ifBlank { item.detailUrl },
+                    userAgent = item.userAgent,
+                )
                 val baseTitle = savedPlaylist.baseTitle.ifBlank { item.title }
-                val intent = Intent(context, NativeComposePlayerActivity::class.java).apply {
-                    putExtra(NativeComposePlayerActivity.EXTRA_URL, nextUrl)
-                    putExtra(NativeComposePlayerActivity.EXTRA_TITLE, "$baseTitle · $nextName")
-                    putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
-                    putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, nextIsHls)
-                    putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
-                    putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, nextIdx)
-                    putExtra(NativeComposePlayerActivity.EXTRA_START_POSITION_MS, 0L)
-                    if (headersJson.isNotEmpty()) {
-                        putExtra(NativeComposePlayerActivity.EXTRA_HEADERS_JSON, headersJson)
-                    }
-                    applyPlayerPrefs(this, playerPrefs)
-                }
-                playerLauncher.launch(intent)
+                youtubeSession = NativeYoutubePlayerSession(
+                    historyKey = item.key,
+                    title = "$baseTitle · $nextName",
+                    baseTitle = baseTitle.ifBlank { "原生播放" },
+                    siteName = item.siteName,
+                    streamUrl = nextUrl,
+                    pageUrl = item.pageUrl,
+                    detailUrl = item.detailUrl,
+                    posterUrl = item.posterUrl,
+                    referer = bestHeaders["Referer"].orEmpty(),
+                    origin = bestHeaders["Origin"].orEmpty(),
+                    userAgent = bestHeaders["User-Agent"].orEmpty(),
+                    cookie = item.rawJson.optString("cookie", ""),
+                    isHls = nextIsHls,
+                    useProxy = item.useProxy || snapshot.proxyConfig.enabled,
+                    startPositionMs = 0L,
+                    episodeLabel = nextName,
+                    playlistJson = savedPlaylist.playlistJson,
+                    episodeIndex = nextIdx,
+                    originTabName = activeTab.name,
+                    minimized = false,
+                    enterNonce = System.currentTimeMillis(),
+                )
             }
         }
     }
@@ -997,21 +1095,31 @@ private fun NativeMainShell(
         if (editingHistoryKey == null) null else snapshot.watchHistory.firstOrNull { it.key == editingHistoryKey }
     }
 
-    Scaffold(
-        containerColor = StreamForgeLightColors.Slate50,
-        topBar = {
-            NativeTopBar(
-                activeTab = activeTab,
-                onSelectTab = { activeTab = it },
-                proxyConfig = snapshot.proxyConfig,
-                historyCount = snapshot.watchHistory.size,
-                canBackup = canBackup,
-                onOpenProxy = { showProxyDialog = true },
-                onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
-                onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
-            )
-        },
-    ) { innerPadding ->
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = StreamForgeLightColors.Slate50,
+            topBar = {
+                Box(
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        val measured = coords.size.height / density.density
+                        if (measured >= 48f) {
+                            topBarBottomDp = measured
+                        }
+                    },
+                ) {
+                    NativeTopBar(
+                        activeTab = activeTab,
+                        onSelectTab = { activeTab = it },
+                        proxyConfig = snapshot.proxyConfig,
+                        historyCount = snapshot.watchHistory.size,
+                        canBackup = canBackup,
+                        onOpenProxy = { showProxyDialog = true },
+                        onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
+                        onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
+                    )
+                }
+            },
+        ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1713,6 +1821,86 @@ private fun NativeMainShell(
                     },
                 )
             }
+        }
+    }
+
+        youtubeSession?.let { activeYt ->
+            NativeYoutubePlayerOverlay(
+                session = activeYt,
+                snapshot = snapshot,
+                playerPrefs = playerPrefs,
+                topBarBottomDp = topBarBottomDp,
+                onMinimizedChange = { isMin ->
+                    val cur = youtubeSession ?: return@NativeYoutubePlayerOverlay
+                    if (cur.minimized != isMin) {
+                        youtubeSession = if (!isMin) {
+                            cur.copy(minimized = false, originTabName = activeTab.name)
+                        } else {
+                            cur.copy(minimized = true)
+                        }
+                    }
+                },
+                onUpdateSession = { nextSession ->
+                    youtubeSession = nextSession
+                    if (nextSession.historyKey.isNotBlank() && nextSession.episodeIndex >= 0) {
+                        scope.launch {
+                            val (updated, pMap) = withContext(Dispatchers.IO) {
+                                NativeStore.updateHistoryPlaylistIndex(context, nextSession.historyKey, nextSession.episodeIndex)
+                                val snap = NativeStore.updateWatchProgress(
+                                    context = context,
+                                    itemKey = nextSession.historyKey,
+                                    positionMs = nextSession.startPositionMs,
+                                    durationMs = 0L,
+                                    episodeLabel = nextSession.episodeLabel,
+                                    streamUrl = nextSession.streamUrl,
+                                    isHls = nextSession.isHls,
+                                )
+                                snap to NativeStore.getSavedPlaylistSummaryMap(context)
+                            }
+                            snapshot = updated
+                            playlistSummaryMap = pMap
+                        }
+                    }
+                },
+                onPersistProgress = { histKey, posMs, durMs, epLabel, stUrl, hlsFlag ->
+                    if (histKey.isNotBlank()) {
+                        scope.launch {
+                            val updated = withContext(Dispatchers.IO) {
+                                NativeStore.updateWatchProgress(
+                                    context = context,
+                                    itemKey = histKey,
+                                    positionMs = posMs,
+                                    durationMs = durMs,
+                                    episodeLabel = epLabel,
+                                    streamUrl = stUrl,
+                                    isHls = hlsFlag,
+                                )
+                            }
+                            snapshot = updated
+                        }
+                    }
+                },
+                onUpdateTags = { histKey, nextTags ->
+                    scope.launch {
+                        val updated = withContext(Dispatchers.IO) {
+                            NativeStore.updateWatchHistoryTags(context, histKey, nextTags)
+                        }
+                        snapshot = updated
+                    }
+                },
+                onSwitchHistoryItem = { nextItem ->
+                    resumeHistoryItem(nextItem, fromStart = false)
+                },
+                onOpenLandscapeFullscreen = { curSession, curPosMs ->
+                    openLandscapeComposePlayer(curSession, curPosMs)
+                },
+                onOpenAsrSettings = { openNativeAsrControlPanel() },
+                onOpenInBrowser = onOpenInAppBrowser,
+                onRecaptureHistoryItem = { targetItem ->
+                    recaptureHistoryItemViaBrowser(targetItem)
+                },
+                onClose = { youtubeSession = null },
+            )
         }
     }
 
