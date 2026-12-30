@@ -245,7 +245,13 @@ private fun NativeMainShell(
     var showGestureMemoryDialog by remember { mutableStateOf(false) }
     var showSmartBrainDialog by remember { mutableStateOf(false) }
     var deepDebugPair by remember { mutableStateOf<Pair<String, NativeSiteItem>?>(null) }
+    var showSilentSniffDialog by remember { mutableStateOf(false) }
+    var pendingImportZipPair by remember { mutableStateOf<Pair<String, ByteArray>?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
+    var gitHubPublishTargetWs by remember { mutableStateOf<NativeWorkspaceItem?>(null) }
+    var showGitHubPublishModal by remember { mutableStateOf(false) }
+    var qrCodeDialogPair by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showManualExtractorLab by remember { mutableStateOf(false) }
 
     var activePlaybackHistoryKey by remember { mutableStateOf<String?>(null) }
     var activePlaybackDurationMs by remember { mutableStateOf(0L) }
@@ -456,6 +462,8 @@ private fun NativeMainShell(
                     putExtra(NativeComposePlayerActivity.EXTRA_URL, cleanStream)
                     putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
                     putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, title.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, pageUrl)
+                    putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, useProxy)
                     putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, isHls)
                     if (playlistJson.isNotBlank()) {
                         putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, playlistJson)
@@ -494,6 +502,8 @@ private fun NativeMainShell(
                     putExtra(NativeComposePlayerActivity.EXTRA_URL, item.streamUrl)
                     putExtra(NativeComposePlayerActivity.EXTRA_TITLE, displayTitle.ifBlank { "原生播放" })
                     putExtra(NativeComposePlayerActivity.EXTRA_BASE_TITLE, baseTitle.ifBlank { "原生播放" })
+                    putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, item.pageUrl.ifBlank { item.detailUrl })
+                    putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, item.useProxy || snapshot.proxyConfig.enabled)
                     putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, item.isHls)
                     if (savedPlaylist != null && savedPlaylist.playlistJson.isNotBlank()) {
                         putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, savedPlaylist.playlistJson)
@@ -627,6 +637,34 @@ private fun NativeMainShell(
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }.onFailure { err ->
                     Toast.makeText(context, "恢复失败：${err.message ?: "格式无效"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val repoZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    try {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        if (bytes == null || bytes.isEmpty()) {
+                            Result.failure(IllegalStateException("无法读取所选压缩包文件"))
+                        } else {
+                            val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "repository.zip" } ?: "repository.zip"
+                            Result.success(name to bytes)
+                        }
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    }
+                }
+                res.onSuccess { pair ->
+                    pendingImportZipPair = pair
+                    showImportSourcesDialog = true
+                }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "读取压缩包失败", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -819,6 +857,9 @@ private fun NativeMainShell(
                     onOpenAutoPipeline = { initialUrl ->
                         autoPipelineInitialUrl = initialUrl
                         showAutoPipelineDialog = true
+                    },
+                    onOpenManualLab = {
+                        showManualExtractorLab = true
                     },
                     onEnableAllSites = { wsId ->
                         scope.launch {
@@ -1134,10 +1175,15 @@ private fun NativeMainShell(
                     onOpenCodegen = { ws ->
                         codegenWorkspace = ws
                     },
+                    onShowQr = { ws ->
+                        val url = NativeStore.buildPublishedRepoRawUrl(context, ws)
+                            .ifBlank { NativeStore.resolveWorkspaceRepoJsonUrl(ws) }
+                        qrCodeDialogPair = url to ws.label
+                    },
                     onExportZip = { ws ->
                         scope.launch {
                             val zipBytes = withContext(Dispatchers.IO) {
-                                NativeStore.exportWorkspaceZipBytes(ws)
+                                NativeStore.exportFullGradleRepoZipBytes(ws)
                             }
                             pendingExportZipBytes = zipBytes
                             val safeSlug = ws.id.replace(Regex("[^A-Za-z0-9._-]+"), "-").trim('-').ifBlank { "workspace" }
@@ -1148,26 +1194,8 @@ private fun NativeMainShell(
                         editingWorkspace = ws
                     },
                     onPublishWorkspace = { ws ->
-                        if (publishingWorkspaceId == null) {
-                            publishingWorkspaceId = ws.id
-                            scope.launch {
-                                try {
-                                    val res = withContext(Dispatchers.IO) {
-                                        NativeStore.publishWorkspaceToGitHub(
-                                            context = context,
-                                            workspace = ws,
-                                            useProxy = snapshot.proxyConfig.enabled,
-                                        )
-                                    }
-                                    cloudSyncStatus = res.ok to res.message
-                                    statusBanner = res.message
-                                    if (res.ok) cloudSyncTick++
-                                    Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
-                                } finally {
-                                    publishingWorkspaceId = null
-                                }
-                            }
-                        }
+                        gitHubPublishTargetWs = ws
+                        showGitHubPublishModal = true
                     },
                 )
 
@@ -1221,6 +1249,11 @@ private fun NativeMainShell(
                         } else {
                             Toast.makeText(context, "当前仓库暂无站点，请先在「提取」页添加站点", Toast.LENGTH_SHORT).show()
                         }
+                    },
+                    onOpenSilentSniff = { showSilentSniffDialog = true },
+                    onOpenGitHubDirectPublish = {
+                        gitHubPublishTargetWs = snapshot.activeWorkspace ?: snapshot.workspaces.firstOrNull()
+                        showGitHubPublishModal = true
                     },
                     onRefreshSnapshot = {
                         scope.launch {
@@ -1351,6 +1384,20 @@ private fun NativeMainShell(
     if (showProxyDialog) {
         NativeProxySettingsDialog(
             initial = snapshot.proxyConfig,
+            activeWorkspace = snapshot.activeWorkspace,
+            onBatchSetWorkspaceProxy = { wsId, targetUseProxy ->
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.batchSetWorkspaceProxy(context, wsId, targetUseProxy)
+                    }
+                    snapshot = updated
+                    Toast.makeText(
+                        context,
+                        if (targetUseProxy) "当前仓库已全部设为走代理" else "当前仓库已全部设为默认直连",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            },
             onDismiss = { showProxyDialog = false },
             onSave = { updatedCfg ->
                 showProxyDialog = false
@@ -1960,28 +2007,55 @@ private fun NativeMainShell(
     }
 
     if (showImportSourcesDialog) {
-        val activeWsId = snapshot.activeWorkspace?.id ?: ""
-        NativeImportSourcesDialog(
-            workspaceLabel = snapshot.activeWorkspace?.label ?: "综合影视",
+        NativeRepoImportModal(
+            workspaces = snapshot.workspaces,
+            activeWorkspaceLabel = snapshot.activeWorkspace?.label ?: "综合影视",
             globalProxyEnabled = snapshot.proxyConfig.enabled,
-            onDismiss = { showImportSourcesDialog = false },
-            onImport = { rawInput, useProxy, onDone ->
-                scope.launch {
-                    val res = withContext(Dispatchers.IO) {
-                        NativeStore.importSitesFromUrlOrJson(
-                            context = context,
-                            targetWorkspaceId = activeWsId,
-                            rawInput = rawInput,
-                            useProxy = useProxy,
-                        )
-                    }
-                    if (res.ok && res.snapshot != null) {
-                        snapshot = res.snapshot
-                        statusBanner = res.message
-                    }
-                    onDone(res)
-                }
+            preloadedZipBytes = pendingImportZipPair,
+            onRequestPickZipFile = {
+                repoZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*"))
             },
+            onImported = { updatedSnap, msg ->
+                snapshot = updatedSnap
+                statusBanner = msg
+                pendingImportZipPair = null
+                showImportSourcesDialog = false
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = {
+                pendingImportZipPair = null
+                showImportSourcesDialog = false
+            },
+        )
+    }
+
+    if (showSilentSniffDialog) {
+        NativeSilentSniffAndAdblockDialog(
+            initialUrl = prefilledQuickUrl?.second.orEmpty(),
+            globalProxyEnabled = snapshot.proxyConfig.enabled,
+            onPlayStream = { streamUrl, streamTitle, referer, _, isHls, useProxy ->
+                showSilentSniffDialog = false
+                val hostLabel = try {
+                    java.net.URL(referer.ifBlank { streamUrl }).host.orEmpty().ifBlank { "静默嗅探" }
+                } catch (_: Throwable) {
+                    "静默嗅探"
+                }
+                launchPlayerWithHistory(
+                    title = streamTitle.ifBlank { "静默嗅探直链" },
+                    siteName = hostLabel,
+                    pageUrl = referer.ifBlank { streamUrl },
+                    streamUrl = streamUrl,
+                    posterUrl = "",
+                    episodeLabel = "静默嗅探",
+                    isHls = isHls,
+                    useProxy = useProxy,
+                )
+            },
+            onOpenInAppBrowser = { url ->
+                showSilentSniffDialog = false
+                onOpenInAppBrowser(url)
+            },
+            onDismiss = { showSilentSniffDialog = false },
         )
     }
 
@@ -2267,27 +2341,74 @@ private fun NativeMainShell(
 
     val cgWs = codegenWorkspace
     if (cgWs != null) {
-        NativeProviderCodegenDialog(
+        NativeFullRepoStudioDeliverablesDialog(
             workspace = cgWs,
-            onDismiss = { codegenWorkspace = null },
             onCopyCode = { fileName, code ->
                 copyPlainText(context, fileName, code)
             },
-            onSaveKotlinFile = { fileName, code ->
+            onSaveFile = { fileName, code ->
                 pendingExportJson = code
                 exportJsonLauncher.launch(fileName)
             },
-            onExportWorkspaceZip = { ws ->
+            onExportFullGradleZip = { ws ->
                 codegenWorkspace = null
                 scope.launch {
                     val zipBytes = withContext(Dispatchers.IO) {
-                        NativeStore.exportWorkspaceZipBytes(ws)
+                        NativeStore.exportFullGradleRepoZipBytes(ws)
                     }
                     pendingExportZipBytes = zipBytes
                     val safeSlug = ws.id.replace(Regex("[^A-Za-z0-9._-]+"), "-").trim('-').ifBlank { "workspace" }
                     exportZipLauncher.launch("cloudstream-repo-$safeSlug.zip")
                 }
             },
+            onOpenQr = { repoJsonUrl, title ->
+                codegenWorkspace = null
+                qrCodeDialogPair = repoJsonUrl to title
+            },
+            onDismiss = { codegenWorkspace = null },
+        )
+    }
+
+    if (showGitHubPublishModal) {
+        NativeGitHubPublishAndMonitorDialog(
+            workspaces = snapshot.workspaces,
+            initialWorkspace = gitHubPublishTargetWs ?: snapshot.activeWorkspace,
+            useProxy = snapshot.proxyConfig.enabled,
+            onOpenQr = { repoJsonUrl, title ->
+                qrCodeDialogPair = repoJsonUrl to title
+            },
+            onPublishedSuccess = { out ->
+                cloudSyncStatus = out.ok to out.message
+                statusBanner = out.message
+                cloudSyncTick++
+            },
+            onDismiss = { showGitHubPublishModal = false },
+        )
+    }
+
+    val qrTarget = qrCodeDialogPair
+    if (qrTarget != null) {
+        NativeQrCodeDialog(
+            initialRepoJsonUrl = qrTarget.first,
+            workspaceTitle = qrTarget.second,
+            onDismiss = { qrCodeDialogPair = null },
+        )
+    }
+
+    if (showManualExtractorLab) {
+        val targetWsId = snapshot.activeWorkspace?.id ?: snapshot.workspaces.firstOrNull()?.id.orEmpty()
+        NativeManualExtractorLabDialog(
+            workspaceId = targetWsId,
+            useProxy = snapshot.proxyConfig.enabled,
+            onOpenInAppBrowser = { url ->
+                showManualExtractorLab = false
+                onOpenInAppBrowser(url)
+            },
+            onWorkspaceUpdated = { updatedSnap, msg ->
+                snapshot = updatedSnap
+                statusBanner = msg
+            },
+            onDismiss = { showManualExtractorLab = false },
         )
     }
 
@@ -2615,6 +2736,7 @@ private fun NativeExtractorScreen(
     onOpenBatchProbe: () -> Unit,
     onOpenVerifyQueue: () -> Unit,
     onOpenAutoPipeline: (String) -> Unit,
+    onOpenManualLab: () -> Unit = {},
     onEnableAllSites: (String) -> Unit,
     onRequestPruneDisabled: () -> Unit,
     onProbeUrl: (String) -> Unit,
@@ -3022,6 +3144,22 @@ private fun NativeExtractorScreen(
                             Text("自动提取", fontSize = 11.sp, color = StreamForgeLightColors.Violet700, maxLines = 1)
                         }
                         OutlinedButton(
+                            onClick = onOpenManualLab,
+                            modifier = Modifier.height(36.dp),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Violet300),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        ) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Wrench,
+                                contentDescription = null,
+                                tint = StreamForgeLightColors.Violet700,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("示例/实验台", fontSize = 11.sp, color = StreamForgeLightColors.Violet700, maxLines = 1)
+                        }
+                        OutlinedButton(
                             onClick = onOpenBatchProbe,
                             enabled = activeWs != null && activeWs.sites.any { it.enabled },
                             modifier = Modifier.height(36.dp),
@@ -3176,19 +3314,20 @@ private fun NativeExtractorScreen(
                                 Text("导入源 JSON / 链接", fontSize = 11.5.sp)
                             }
                             OutlinedButton(
+                                onClick = onOpenManualLab,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Violet300),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Text("3套示例 / 实验台", fontSize = 11.5.sp, color = StreamForgeLightColors.Violet700)
+                            }
+                            OutlinedButton(
                                 onClick = onOpenRestore,
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.height(36.dp),
                             ) {
-                                Icon(
-                                    imageVector = StreamForgeIcons.Upload,
-                                    contentDescription = null,
-                                    tint = StreamForgeLightColors.Slate700,
-                                    modifier = Modifier.size(13.5.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("恢复备份", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                                Text("恢复", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
                             }
                         }
                     }
@@ -4712,6 +4851,7 @@ private fun NativeRepoStudioScreen(
     onShareSources: (NativeWorkspaceItem) -> Unit,
     onSaveSourcesFile: (NativeWorkspaceItem) -> Unit,
     onOpenCodegen: (NativeWorkspaceItem) -> Unit,
+    onShowQr: (NativeWorkspaceItem) -> Unit = {},
     onExportZip: (NativeWorkspaceItem) -> Unit,
     onEditWorkspace: (NativeWorkspaceItem) -> Unit,
     onPublishWorkspace: (NativeWorkspaceItem) -> Unit,
@@ -4828,7 +4968,16 @@ private fun NativeRepoStudioScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Violet300),
                             ) {
-                                Text(".kt 源码", fontSize = 11.sp, color = StreamForgeLightColors.Violet700, maxLines = 1)
+                                Text("源码/工作流", fontSize = 11.sp, color = StreamForgeLightColors.Violet700, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onShowQr(ws) },
+                                modifier = Modifier.height(34.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                            ) {
+                                Text("二维码", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { onExportZip(ws) },
@@ -4837,7 +4986,7 @@ private fun NativeRepoStudioScreen(
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
                             ) {
-                                Text("导出 ZIP", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700, maxLines = 1)
+                                Text("整库 ZIP", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700, maxLines = 1)
                             }
                             Button(
                                 onClick = { onCopySources(ws) },
@@ -4975,6 +5124,8 @@ private fun NativeGitHubAndSystemScreen(
     onOpenGestureMemory: () -> Unit = {},
     onOpenSmartBrain: () -> Unit = {},
     onOpenDeepWorkbench: () -> Unit = {},
+    onOpenSilentSniff: () -> Unit = {},
+    onOpenGitHubDirectPublish: () -> Unit = {},
     onRefreshSnapshot: () -> Unit,
     onCheckRelease: (String, String) -> Unit,
     onSaveCloudConfig: (token: String, repoSlug: String, branch: String) -> Unit,
@@ -5053,13 +5204,13 @@ private fun NativeGitHubAndSystemScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "纯原生无 WebView 架构（Phase 33 · 全功能深度对齐）",
+                    text = "纯原生无 WebView 架构（Phase 34 · 100% 全功能完整对齐）",
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.Bold,
                     color = StreamForgeLightColors.Blue700,
                 )
                 Text(
-                    text = "与 Web 端全功能完整对齐：真实原画无损抽帧/灯箱/视觉高光精华连播、网页点击手势记忆、PKCS#12 真证书签发导出、SmartBrain DNA 迁移学习与传输策略、工坊深度调试台（请求头/规则测试/7 阶段解密）、实时字幕精细样式与多通道云翻译回退。",
+                    text = "与 Web 端 100% 全功能对齐：多线路选集自动爬取与分集抽屉、视频规格/时效诊断与多清晰度切换、多外部播放器选择与本机代理隧道、.zip/多格式仓库包可视化导入、播放器内历史快切、静默嗅探与反广告屏蔽、无损抽帧/高光连播、手势记忆、PKCS#12 真证书、SmartBrain DNA 与深度调试台。",
                     fontSize = 11.5.sp,
                     lineHeight = 16.5.sp,
                     color = StreamForgeLightColors.Slate700,
@@ -5286,22 +5437,56 @@ private fun NativeGitHubAndSystemScreen(
                         Text("Keystore 真证书签发", fontSize = 11.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
                     }
                 }
-                OutlinedButton(
-                    onClick = onOpenDeepWorkbench,
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenDeepWorkbench,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = "工坊深度调试台",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Blue700,
+                            maxLines = 1,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenSilentSniff,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            text = "静默嗅探与反屏蔽",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Emerald700,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Button(
+                    onClick = onOpenGitHubDirectPublish,
+                    colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Slate900),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(36.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        .height(38.dp),
                 ) {
-                    Text(
-                        text = "工坊深度调试台（请求头 / 规则测试 / 7 阶段直链解密）",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StreamForgeLightColors.Blue700,
-                        maxLines = 1,
-                    )
+                    Icon(StreamForgeIcons.Upload, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("GitHub 插件源仓发布与 .cs3 编译监控", fontSize = 11.5.sp)
                 }
             }
         }
@@ -6402,6 +6587,8 @@ private fun NativeHistoryManageDialog(
 @Composable
 private fun NativeProxySettingsDialog(
     initial: NativeProxyConfig,
+    activeWorkspace: NativeWorkspaceItem? = null,
+    onBatchSetWorkspaceProxy: (workspaceId: String, useProxy: Boolean) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
     onSave: (NativeProxyConfig) -> Unit,
 ) {
@@ -6415,6 +6602,10 @@ private fun NativeProxySettingsDialog(
     var testMessage by remember { mutableStateOf<String?>(null) }
     var testOk by remember { mutableStateOf(false) }
 
+    val wsProxyCount = remember(activeWorkspace) { activeWorkspace?.sites?.count { it.useProxy } ?: 0 }
+    val wsTotalCount = activeWorkspace?.sites?.size ?: 0
+    val wsDirectCount = (wsTotalCount - wsProxyCount).coerceAtLeast(0)
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = StreamForgeLightColors.White,
@@ -6425,7 +6616,7 @@ private fun NativeProxySettingsDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "SOCKS5 代理设置",
+                    text = "SOCKS5 代理与分流策略",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = StreamForgeLightColors.Slate900,
@@ -6434,7 +6625,13 @@ private fun NativeProxySettingsDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 430.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 OutlinedTextField(
                     value = host,
                     onValueChange = { host = it },
@@ -6493,6 +6690,51 @@ private fun NativeProxySettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (activeWorkspace != null && wsTotalCount > 0) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(9.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "按站分流（${activeWorkspace.label}）：走代理 $wsProxyCount 站 / 直连 $wsDirectCount 站",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Slate700,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onBatchSetWorkspaceProxy(activeWorkspace.id, true) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text("全部走代理", fontSize = 10.5.sp, color = StreamForgeLightColors.Violet700)
+                                }
+                                OutlinedButton(
+                                    onClick = { onBatchSetWorkspaceProxy(activeWorkspace.id, false) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(30.dp),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    shape = RoundedCornerShape(6.dp),
+                                ) {
+                                    Text("全部默认直连", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (testMessage != null) {
                     Surface(
                         color = if (testOk) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Rose50,
@@ -6519,27 +6761,23 @@ private fun NativeProxySettingsDialog(
                     enabled = !testing,
                     onClick = {
                         testing = true
-                        testMessage = "正在测试 SOCKS5 握手..."
+                        testMessage = "正在实测 SOCKS5 握手与 HTTPS 出口连通性..."
                         val testHost = host.trim().ifBlank { "127.0.0.1" }
                         val testPort = portStr.toIntOrNull()?.coerceIn(1, 65535) ?: 10808
                         val testUser = username.trim()
                         val testPass = password
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                ProxyRouter.testSocks5Handshake(testHost, testPort, testUser, testPass, 4000)
+                            val rep = withContext(Dispatchers.IO) {
+                                NativeProxyFullTester.testDraftSocks5AndHttps(testHost, testPort, testUser, testPass, 5500)
                             }
                             testing = false
-                            testOk = res.ok
-                            testMessage = if (res.ok) {
-                                "${res.message} (${res.latencyMs}ms)"
-                            } else {
-                                res.message
-                            }
+                            testOk = rep.ok
+                            testMessage = rep.message + if (rep.exitIp.isNotBlank()) "\n出口 IP：${rep.exitIp}" else ""
                         }
                     },
                     shape = RoundedCornerShape(8.dp),
                 ) {
-                    Text(if (testing) "测试中..." else "测速", fontSize = 12.sp, color = StreamForgeLightColors.Violet700)
+                    Text(if (testing) "全链路测速中..." else "全链路测速", fontSize = 12.sp, color = StreamForgeLightColors.Violet700)
                 }
                 Button(
                     onClick = {
@@ -7728,105 +7966,6 @@ private fun NativeVodSearchDialog(
 }
 
 @Composable
-private fun NativeImportSourcesDialog(
-    workspaceLabel: String,
-    globalProxyEnabled: Boolean,
-    onDismiss: () -> Unit,
-    onImport: (String, Boolean, (NativeImportSitesResult) -> Unit) -> Unit,
-) {
-    var inputText by remember { mutableStateOf("") }
-    var useProxy by remember { mutableStateOf(globalProxyEnabled) }
-    var isImporting by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-
-    AlertDialog(
-        onDismissRequest = { if (!isImporting) onDismiss() },
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "导入站点源（免 WebView）",
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = StreamForgeLightColors.Slate900,
-                )
-                Text(
-                    text = "目标仓库：$workspaceLabel · 支持 sources.json 链接或粘贴 JSON 数组",
-                    fontSize = 10.5.sp,
-                    color = StreamForgeLightColors.Slate500,
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = { inputText = it },
-                    placeholder = {
-                        Text(
-                            text = "粘贴 https://.../sources.json 或 JSON 站点数组...",
-                            fontSize = 11.5.sp,
-                            color = StreamForgeLightColors.Slate400,
-                        )
-                    },
-                    minLines = 3,
-                    maxLines = 6,
-                    textStyle = TextStyle(fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, color = StreamForgeLightColors.Slate900),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "走本机代理拉取并标记新站点",
-                        fontSize = 11.5.sp,
-                        color = StreamForgeLightColors.Slate700,
-                    )
-                    Switch(
-                        checked = useProxy,
-                        onCheckedChange = { useProxy = it },
-                    )
-                }
-                feedback?.let { (ok, msg) ->
-                    Text(
-                        text = msg,
-                        fontSize = 11.sp,
-                        color = if (ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = !isImporting && inputText.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                shape = RoundedCornerShape(8.dp),
-                onClick = {
-                    isImporting = true
-                    feedback = null
-                    onImport(inputText, useProxy) { res ->
-                        isImporting = false
-                        feedback = res.ok to res.message
-                    }
-                },
-            ) {
-                Text(if (isImporting) "导入中..." else "解析并导入", fontSize = 12.sp)
-            }
-        },
-        dismissButton = {
-            TextButton(
-                enabled = !isImporting,
-                onClick = onDismiss,
-            ) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
-}
-
-@Composable
 private fun NativeBatchProbeDialog(
     workspaceLabel: String,
     sites: List<NativeSiteItem>,
@@ -8513,149 +8652,6 @@ private fun NativeAutoPipelineDialog(
                 enabled = !running,
                 onClick = onDismiss,
             ) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
-}
-
-@Composable
-private fun NativeProviderCodegenDialog(
-    workspace: NativeWorkspaceItem,
-    onDismiss: () -> Unit,
-    onCopyCode: (fileName: String, code: String) -> Unit,
-    onSaveKotlinFile: (fileName: String, code: String) -> Unit,
-    onExportWorkspaceZip: (NativeWorkspaceItem) -> Unit,
-) {
-    var selectedSiteId by remember(workspace.id) {
-        mutableStateOf(workspace.sites.firstOrNull()?.id ?: "")
-    }
-    val selectedSite = remember(workspace.sites, selectedSiteId) {
-        workspace.sites.firstOrNull { it.id == selectedSiteId } ?: workspace.sites.firstOrNull()
-    }
-    val generatedCode = remember(workspace, selectedSite) {
-        if (selectedSite != null) {
-            NativeStore.buildCloudStreamKotlinProvider(workspace, selectedSite)
-        } else {
-            "// 当前仓库暂无站点，请先添加站点后再生成 CloudStream Provider 源码。"
-        }
-    }
-    val fileName = remember(selectedSite) {
-        val raw = (selectedSite?.name ?: "StreamForge").replace(Regex("[^A-Za-z0-9]+"), "")
-        (if (raw.isBlank()) "StreamForge" else raw.take(28)) + "Provider.kt"
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "CloudStream Provider 源码生成",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = StreamForgeLightColors.Slate900,
-                )
-                Text(
-                    text = "${workspace.label} · $fileName",
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = StreamForgeLightColors.Slate500,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (workspace.sites.size > 1) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        workspace.sites.forEach { site ->
-                            val active = site.id == selectedSite?.id
-                            Surface(
-                                color = if (active) StreamForgeLightColors.Violet600 else StreamForgeLightColors.Slate100,
-                                border = BorderStroke(
-                                    1.dp,
-                                    if (active) StreamForgeLightColors.Violet600 else StreamForgeLightColors.Slate200,
-                                ),
-                                shape = RoundedCornerShape(7.dp),
-                                modifier = Modifier.clickable { selectedSiteId = site.id },
-                            ) {
-                                Text(
-                                    text = site.name.ifBlank { site.host },
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (active) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    }
-                }
-                Surface(
-                    color = StreamForgeLightColors.Slate900,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(270.dp),
-                ) {
-                    Text(
-                        text = generatedCode,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 9.5.sp,
-                        lineHeight = 13.5.sp,
-                        color = Color(0xFFE2E8F0),
-                        modifier = Modifier
-                            .verticalScroll(rememberScrollState())
-                            .padding(10.dp),
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { onExportWorkspaceZip(workspace) },
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
-                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    Text("整库 ZIP", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700)
-                }
-                if (selectedSite != null) {
-                    OutlinedButton(
-                        onClick = { onSaveKotlinFile(fileName, generatedCode) },
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text("存 .kt", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
-                    }
-                    Button(
-                        onClick = { onCopyCode(fileName, generatedCode) },
-                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text("复制源码", fontSize = 11.sp)
-                    }
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
                 Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
             }
         },

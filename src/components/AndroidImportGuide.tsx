@@ -2733,10 +2733,10 @@ export function AndroidImportGuide({
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <Smartphone className="w-4 h-4 text-blue-600 shrink-0" aria-hidden="true" />
-              <span>纯原生无 WebView 界面（Phase 33 · 全功能深度对齐）</span>
+              <span>纯原生无 WebView 界面（Phase 34 · 100% 全功能完整对齐）</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              已与 Web 端全功能完整对齐：真实原画无损抽帧/缩放灯箱/视觉高光精华连播、网页点击手势记忆、PKCS#12 真证书签发、SmartBrain DNA 迁移学习与传输策略、工坊深度调试台（请求头/规则测试/7 阶段解密）、实时字幕精细样式与云翻译回退。
+              已与 Web 端 100% 全功能对齐：多线路选集自动爬取与分集抽屉、视频规格/时效诊断与多清晰度切换、多外部播放器选择与本机代理隧道、.zip/多格式仓库包可视化导入、播放器内历史快切、静默嗅探与反广告屏蔽引擎、无损抽帧/高光连播、手势记忆、PKCS#12 真证书签发、SmartBrain DNA 与深度调试台。
             </p>
           </div>
           <button

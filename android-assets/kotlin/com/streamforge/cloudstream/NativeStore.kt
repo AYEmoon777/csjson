@@ -1132,6 +1132,138 @@ object NativeStore {
         }
     }
 
+    fun applyImportedWorkspacePackage(
+        context: Context,
+        imported: NativeParsedRepoImport,
+        selectedSiteIds: Set<String>,
+        mode: String, // "new" | "merge" | "replace"
+        overrideLabel: String,
+        overrideRepoName: String,
+        markUseProxy: Boolean = false,
+    ): Result<Pair<NativeAppSnapshot, String>> {
+        val chosenPreviews = imported.sites.filter { selectedSiteIds.isEmpty() || selectedSiteIds.contains(it.id) }
+        if (chosenPreviews.isEmpty()) {
+            return Result.failure(IllegalArgumentException("请至少勾选 1 个站点进行导入"))
+        }
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val nowMs = System.currentTimeMillis()
+
+            fun toSiteItem(p: NativeImportedSitePreview, idx: Int): NativeSiteItem {
+                val raw = copyJsonObject(p.rawJson)
+                if (markUseProxy) raw.put("useProxy", true)
+                val siteId = raw.optString("id", "").ifBlank { "imp-$nowMs-$idx" }
+                raw.put("id", siteId)
+                raw.put("name", p.name)
+                if (raw.optString("baseUrl", "").isBlank()) raw.put("baseUrl", p.mainUrl)
+                if (raw.optString("url", "").isBlank()) raw.put("url", p.mainUrl)
+                raw.put("enabled", p.enabled)
+                if (p.playbackVerified) raw.put("playableVerified", true)
+                return parseSingleSiteItem(raw, snap.workspaces.size, idx)
+            }
+
+            if (mode == "new") {
+                val cleanLabel = overrideLabel.trim().ifBlank { imported.label }.take(32)
+                val cleanRepo = overrideRepoName.trim().ifBlank { imported.githubRepoName }.take(80)
+                val newId = "ws-$nowMs-${(cleanLabel.hashCode() and 0xFFFF)}"
+                val newSites = chosenPreviews.mapIndexed { idx, p -> toSiteItem(p, idx) }
+                val cfgObj = JSONObject().apply {
+                    put("name", cleanLabel)
+                    if (imported.description.isNotBlank()) put("description", imported.description)
+                    put("author", imported.author.ifBlank { "CloudStreamForge" })
+                    if (imported.repositoryUrl.isNotBlank()) put("repositoryUrl", imported.repositoryUrl)
+                    if (imported.baseRawUrl.isNotBlank()) put("baseRawUrl", imported.baseRawUrl)
+                    put("manifestVersion", 1)
+                    put("apiVersion", 1)
+                }
+                val sitesArr = JSONArray().apply { newSites.forEach { put(it.rawJson) } }
+                val wsRaw = JSONObject().apply {
+                    put("id", newId)
+                    put("label", cleanLabel)
+                    put("category", imported.category.ifBlank { "综合影视" })
+                    put("githubRepoName", cleanRepo)
+                    put("config", cfgObj)
+                    put("sites", sitesArr)
+                }
+                val newWs = NativeWorkspaceItem(
+                    id = newId,
+                    label = cleanLabel,
+                    category = imported.category.ifBlank { "综合影视" },
+                    githubRepoName = cleanRepo,
+                    config = cfgObj,
+                    sites = newSites,
+                    rawJson = wsRaw,
+                )
+                val nextWorkspaces = snap.workspaces + newWs
+                persistWorkspacesFromSnapshot(context, nextWorkspaces)
+                context.applicationContext
+                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_ACTIVE_WS, newId)
+                    .apply()
+                val nextSnap = patchWorkspacesSnapshot(context, nextWorkspaces, newId)
+                return Result.success(nextSnap to "已新建仓库「$cleanLabel」并导入 ${newSites.size} 个站点")
+            }
+
+            val activeWs = snap.activeWorkspace ?: snap.workspaces.firstOrNull()
+                ?: return Result.failure(IllegalStateException("当前没有可用仓库，请先选择「新建独立仓库」"))
+
+            if (mode == "replace") {
+                val newSites = chosenPreviews.mapIndexed { idx, p -> toSiteItem(p, idx) }
+                val cleanLabel = overrideLabel.trim().ifBlank { imported.label.ifBlank { activeWs.label } }.take(32)
+                val nextWorkspaces = snap.workspaces.map { ws ->
+                    if (ws.id != activeWs.id) return@map ws
+                    val nextCfg = copyJsonObject(ws.config).apply {
+                        put("name", cleanLabel)
+                        if (imported.description.isNotBlank()) put("description", imported.description)
+                        if (imported.author.isNotBlank()) put("author", imported.author)
+                        if (imported.baseRawUrl.isNotBlank()) put("baseRawUrl", imported.baseRawUrl)
+                    }
+                    val sitesArr = JSONArray().apply { newSites.forEach { put(it.rawJson) } }
+                    val nextRaw = copyJsonObject(ws.rawJson).apply {
+                        put("label", cleanLabel)
+                        put("config", nextCfg)
+                        put("sites", sitesArr)
+                    }
+                    ws.copy(label = cleanLabel, config = nextCfg, sites = newSites, rawJson = nextRaw)
+                }
+                persistWorkspacesFromSnapshot(context, nextWorkspaces)
+                val nextSnap = patchWorkspacesSnapshot(context, nextWorkspaces, activeWs.id)
+                return Result.success(nextSnap to "已用 ${newSites.size} 个站点覆盖仓库「$cleanLabel」")
+            }
+
+            // mode == "merge" (dedupe by normalized mainUrl)
+            val byOrigin = LinkedHashMap<String, NativeSiteItem>()
+            for (s in activeWs.sites) {
+                byOrigin[s.baseUrl.trimEnd('/').lowercase(Locale.US)] = s
+            }
+            var replacedCount = 0
+            var addedCount = 0
+            chosenPreviews.forEachIndexed { idx, p ->
+                val key = p.mainUrl.trimEnd('/').lowercase(Locale.US)
+                val existing = byOrigin[key]
+                val item = toSiteItem(p, idx)
+                if (existing != null) {
+                    replacedCount++
+                    byOrigin[key] = item.copy(id = existing.id)
+                } else {
+                    addedCount++
+                    byOrigin[key] = item
+                }
+            }
+            val mergedSites = byOrigin.values.toList()
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                if (ws.id != activeWs.id) return@map ws
+                val sitesArr = JSONArray().apply { mergedSites.forEach { put(it.rawJson) } }
+                val nextRaw = copyJsonObject(ws.rawJson).apply { put("sites", sitesArr) }
+                ws.copy(sites = mergedSites, rawJson = nextRaw)
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            val nextSnap = patchWorkspacesSnapshot(context, nextWorkspaces, activeWs.id)
+            return Result.success(nextSnap to "已合并至「${activeWs.label}」：新增 $addedCount 站，更新 $replacedCount 站")
+        }
+    }
+
     fun addSite(
         context: Context,
         workspaceId: String,
@@ -1611,6 +1743,37 @@ object NativeStore {
                     if (site.enabled != enabled) {
                         val copy = copyJsonObject(site.rawJson)
                         copy.put("enabled", enabled)
+                        wsChanged = true
+                        changed = true
+                        parseSingleSiteItem(copy, wsIdx, siteIdx)
+                    } else {
+                        site
+                    }
+                }
+                if (wsChanged) ws.copy(sites = nextSites) else ws
+            }
+            if (!changed) return snap
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            return patchWorkspacesSnapshot(context, nextWorkspaces)
+        }
+    }
+
+    /** Atomically updates useProxy on every site in a workspace in one disk write. */
+    fun batchSetWorkspaceProxy(
+        context: Context,
+        workspaceId: String,
+        useProxy: Boolean,
+    ): NativeAppSnapshot {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val nextWorkspaces = snap.workspaces.mapIndexed { wsIdx, ws ->
+                if (ws.id != workspaceId) return@mapIndexed ws
+                var wsChanged = false
+                val nextSites = ws.sites.mapIndexed { siteIdx, site ->
+                    if (site.useProxy != useProxy) {
+                        val copy = copyJsonObject(site.rawJson)
+                        copy.put("useProxy", useProxy)
                         wsChanged = true
                         changed = true
                         parseSingleSiteItem(copy, wsIdx, siteIdx)
@@ -3174,6 +3337,58 @@ class $className : MainAPI() {
                 }
                 addUtf8Entry("providers/$base.kt", buildCloudStreamKotlinProvider(workspace, site))
             }
+        }
+        return baos.toByteArray()
+    }
+
+    /**
+     * Full Gradle + CloudStream .cs3 multi-module repository ZIP (matching Web exporter.ts),
+     * containing settings.gradle.kts, build.gradle.kts, gradle.properties, .github/workflows/build.yml,
+     * repo.json, plugins.json, sources.json, and each enabled site's Kotlin Provider + Plugin entry.
+     */
+    fun exportFullGradleRepoZipBytes(
+        workspace: NativeWorkspaceItem,
+        authorOverride: String = "",
+    ): ByteArray {
+        val baos = ByteArrayOutputStream(64 * 1024)
+        ZipOutputStream(baos).use { zos ->
+            fun addUtf8Entry(path: String, text: String) {
+                zos.putNextEntry(ZipEntry(path))
+                zos.write(text.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            val author = authorOverride.trim().ifBlank {
+                workspace.config.optString("author", "CloudStreamForge").ifBlank { "CloudStreamForge" }
+            }
+            val enabledSites = workspace.sites.filter { it.enabled }
+            val usedNames = HashSet<String>()
+            val folders = ArrayList<String>(enabledSites.size)
+            enabledSites.forEach { site ->
+                var base = toSafeKotlinClassName(site.rawJson.optString("internalName", site.name), site.id)
+                var suffix = 2
+                while (!usedNames.add(base)) {
+                    base = toSafeKotlinClassName(site.name, site.id) + suffix
+                    suffix++
+                }
+                folders.add(base)
+                val pkgSlug = base.lowercase(Locale.US)
+                val ktProvider = buildCloudStreamKotlinProvider(workspace, site)
+                    .replace(Regex("^package\\s+[^\\n]+", RegexOption.MULTILINE), "package com.cloudstream.custom.$pkgSlug")
+                    .replace(Regex("\\bclass\\s+[A-Za-z0-9_]+Provider\\b"), "class ${base}Provider")
+                val ktPlugin = NativeWorkflowTemplates.generateKotlinPluginEntry(pkgSlug, base)
+                val buildKts = NativeWorkflowTemplates.generateProviderBuildGradle(site, author)
+                addUtf8Entry("$base/build.gradle.kts", buildKts)
+                addUtf8Entry("$base/src/main/AndroidManifest.xml", NativeWorkflowTemplates.generateProviderManifest())
+                addUtf8Entry("$base/src/main/kotlin/com/cloudstream/custom/$pkgSlug/${base}.kt", ktProvider)
+                addUtf8Entry("$base/src/main/kotlin/com/cloudstream/custom/$pkgSlug/${base}Plugin.kt", ktPlugin)
+            }
+            addUtf8Entry("settings.gradle.kts", NativeWorkflowTemplates.generateRootSettingsGradle(folders))
+            addUtf8Entry("build.gradle.kts", NativeWorkflowTemplates.generateRootBuildGradle())
+            addUtf8Entry("gradle.properties", NativeWorkflowTemplates.generateGradleProperties())
+            addUtf8Entry(".github/workflows/build.yml", NativeWorkflowTemplates.generateCs3BuildWorkflowYaml())
+            addUtf8Entry("repo.json", buildRepoJson(workspace))
+            addUtf8Entry("plugins.json", buildPluginsJson(workspace))
+            addUtf8Entry("sources.json", buildSourcesJson(workspace))
         }
         return baos.toByteArray()
     }

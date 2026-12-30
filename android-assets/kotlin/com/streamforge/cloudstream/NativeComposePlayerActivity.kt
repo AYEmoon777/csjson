@@ -14,7 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Rational
-import android.view.SurfaceView
+import android.view.TextureView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -37,6 +37,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -96,12 +99,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -182,6 +187,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_PLAYBACK_SPEED = "playbackSpeed"
         const val EXTRA_ASPECT_MODE = "aspectMode"
         const val EXTRA_INTRO_SKIP_SEC = "introSkipSec"
+        const val EXTRA_PAGE_URL = "pageUrl"
+        const val EXTRA_USE_PROXY = "useProxy"
 
         const val RESULT_POSITION_MS = "positionMs"
         const val RESULT_DURATION_MS = "durationMs"
@@ -246,7 +253,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val currentTitleState = mutableStateOf("原生播放")
     private val currentEpisodeIndexState = mutableIntStateOf(-1)
     private var currentStreamUrl: String = ""
+    private val currentStreamUrlState = mutableStateOf("")
     private var currentIsHls: Boolean = false
+    private val currentIsHlsState = mutableStateOf(false)
+    private val currentPageUrlState = mutableStateOf("")
+    private var currentUseProxy: Boolean = false
     private var currentReferer: String = ""
     private var currentUserAgent: String = ""
     private var currentCookie: String = ""
@@ -307,6 +318,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         currentEpisodeIndexState.intValue = initialIdx
         currentTitleState.value = title
         currentStreamUrl = streamUrl
+        currentStreamUrlState.value = streamUrl
+        currentPageUrlState.value = intent.getStringExtra(EXTRA_PAGE_URL)?.trim().orEmpty()
+        currentUseProxy = intent.getBooleanExtra(EXTRA_USE_PROXY, false)
         val headersMap = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
         currentReferer = headersMap.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
         currentUserAgent = headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
@@ -315,6 +329,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val isHlsHint = intent.getBooleanExtra(EXTRA_IS_HLS, false) ||
             streamUrl.lowercase().contains(".m3u8")
         currentIsHls = isHlsHint
+        currentIsHlsState.value = isHlsHint
 
         subtitleEnabledState.value = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, false)
         subtitleModeState.value = intent.getStringExtra(EXTRA_SUBTITLE_MODE)?.takeIf {
@@ -493,13 +508,19 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     onSetVolumeLevel = { level -> applyVolumeLevel(level) },
                     onCopyStreamUrl = { copyCurrentStreamUrl() },
                     onReloadStream = { reloadCurrentStream() },
-                    streamUrl = currentStreamUrl,
+                    streamUrl = currentStreamUrlState.value,
+                    pageUrl = currentPageUrlState.value,
+                    useProxy = currentUseProxy,
+                    episodeUrls = playlist.map { it.url },
                     streamHeaders = buildMap {
                         if (currentReferer.isNotBlank()) put("Referer", currentReferer)
                         if (currentUserAgent.isNotBlank()) put("User-Agent", currentUserAgent)
                         if (currentCookie.isNotBlank()) put("Cookie", currentCookie)
                     },
-                    isHlsStream = currentIsHls,
+                    isHlsStream = currentIsHlsState.value,
+                    onSwitchDirectStream = { u, t, p, hls, ref, ua, ck, pos ->
+                        switchDirectStreamInPlace(u, t, p, hls, ref, ua, ck, pos)
+                    },
                     onOpenExternalPlayer = { openInExternalPlayer() },
                     onLaunchFloatingOverlay = { launchFloatingOverlayPip() },
                     onVideoSizeChanged = { w, h ->
@@ -804,7 +825,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val isHls = ep.isHls || ep.url.contains(".m3u8", ignoreCase = true)
         currentEpisodeIndexState.intValue = targetIndex
         currentStreamUrl = ep.url
+        currentStreamUrlState.value = ep.url
         currentIsHls = isHls
+        currentIsHlsState.value = isHls
         currentTitleState.value = if (baseTitleText.isNotBlank()) "$baseTitleText · ${ep.name}" else ep.name
         try {
             player.setSeekParameters(if (isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
@@ -816,6 +839,67 @@ class NativeComposePlayerActivity : ComponentActivity() {
             subtitleEngine?.onSeek()
         } catch (t: Throwable) {
             CrashLogManager.recordThrowable(this, "compose_player", "error", "switchToEpisode", t, Thread.currentThread().name)
+        }
+    }
+
+    /** Switches the live ExoPlayer instance in place to a new HLS variant, crawled episode, or watch history item. */
+    private fun switchDirectStreamInPlace(
+        newUrl: String,
+        newTitle: String,
+        newPageUrl: String,
+        isHls: Boolean,
+        referer: String,
+        userAgent: String,
+        cookie: String,
+        startPositionMs: Long = 0L,
+    ) {
+        val player = exoPlayer ?: return
+        val cleanUrl = newUrl.trim()
+        if (cleanUrl.isEmpty()) return
+        val effectiveHls = isHls || cleanUrl.contains(".m3u8", ignoreCase = true)
+        currentStreamUrl = cleanUrl
+        currentStreamUrlState.value = cleanUrl
+        currentIsHls = effectiveHls
+        currentIsHlsState.value = effectiveHls
+        if (newTitle.isNotBlank()) {
+            currentTitleState.value = newTitle.trim()
+        }
+        if (newPageUrl.isNotBlank()) {
+            currentPageUrlState.value = newPageUrl.trim()
+        }
+        if (referer.isNotBlank()) currentReferer = referer.trim()
+        if (userAgent.isNotBlank()) currentUserAgent = userAgent.trim()
+        if (cookie.isNotBlank()) currentCookie = cookie.trim()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12000)
+            .setReadTimeoutMs(18000)
+        val hdrs = LinkedHashMap<String, String>()
+        if (currentReferer.isNotBlank()) hdrs["Referer"] = currentReferer
+        if (currentUserAgent.isNotBlank()) {
+            hdrs["User-Agent"] = currentUserAgent
+            httpFactory.setUserAgent(currentUserAgent)
+        }
+        if (currentCookie.isNotBlank()) hdrs["Cookie"] = currentCookie
+        if (hdrs.isNotEmpty()) {
+            httpFactory.setDefaultRequestProperties(hdrs)
+        }
+        cachedHttpFactory = httpFactory
+        try {
+            player.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            player.setPlaybackSpeed(playbackSpeedState.floatValue)
+            player.setMediaSource(buildMediaSource(cleanUrl, effectiveHls, httpFactory))
+            if (startPositionMs > 0L) {
+                player.seekTo(startPositionMs)
+            } else {
+                player.seekTo(0L)
+            }
+            player.playWhenReady = true
+            player.prepare()
+            subtitleEngine?.onSeek()
+        } catch (t: Throwable) {
+            CrashLogManager.recordThrowable(this, "compose_player", "error", "switchDirectStreamInPlace", t, Thread.currentThread().name)
         }
     }
 
@@ -949,8 +1033,12 @@ private fun NativeComposePlayerScreen(
     onCopyStreamUrl: () -> Boolean = { false },
     onReloadStream: () -> Unit = {},
     streamUrl: String = "",
+    pageUrl: String = "",
+    useProxy: Boolean = false,
+    episodeUrls: List<String> = emptyList(),
     streamHeaders: Map<String, String> = emptyMap(),
     isHlsStream: Boolean = false,
+    onSwitchDirectStream: (url: String, title: String, pageUrl: String, isHls: Boolean, referer: String, ua: String, cookie: String, startPositionMs: Long) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onOpenExternalPlayer: () -> Boolean = { false },
     onLaunchFloatingOverlay: () -> Boolean = { false },
     onVideoSizeChanged: (Int, Int) -> Unit,
@@ -1001,6 +1089,46 @@ private fun NativeComposePlayerScreen(
     var showEpisodeSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var showInfoSheet by remember { mutableStateOf(false) }
+    var showSpecsDiagSheet by remember { mutableStateOf(false) }
+    var showExternalPlayerSheet by remember { mutableStateOf(false) }
+    var showHistorySheet by remember { mutableStateOf(false) }
+    var showAudioVideoBookmarkSheet by remember { mutableStateOf(false) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    val audioController = remember { NativePlayerAudioController() }
+    var boostPercent by remember { mutableIntStateOf(100) }
+    var eqPreset by remember { mutableStateOf("default") }
+    var videoMirrorH by remember { mutableStateOf(false) }
+    var videoFlipV by remember { mutableStateOf(false) }
+    var videoRotateDeg by remember { mutableIntStateOf(0) }
+    var videoZoom by remember { mutableFloatStateOf(1f) }
+    var videoPanX by remember { mutableFloatStateOf(0f) }
+    var videoPanY by remember { mutableFloatStateOf(0f) }
+    val captureKeyframeScreenshot: () -> Unit = captureKeyframe@{
+        val tv = textureViewRef
+        val bmp = try { tv?.getBitmap() } catch (_: Throwable) { null }
+        if (bmp == null) {
+            seekToast = "当前画面尚未渲染完成"
+            return@captureKeyframe
+        }
+        playerScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                try {
+                    NativeBookmarkAndScreenshotEngine.savePlayerBitmapToGallery(context, bmp, title)
+                } finally {
+                    try { bmp.recycle() } catch (_: Throwable) {}
+                }
+            }
+            seekToast = res.getOrElse { "截图失败：${it.message ?: "存储异常"}" }
+        }
+    }
+    var discoveredCatalog by remember(pageUrl, episodeUrls) {
+        mutableStateOf(
+            NativeSeriesCatalogEngine.buildCatalogFromSimplePlaylist(
+                episodes = episodeNames.zip(episodeUrls),
+                activeUrl = streamUrl,
+            )
+        )
+    }
     var subtitleHistory by remember { mutableStateOf<List<NativeSubtitleHistoryEntry>>(emptyList()) }
 
     LaunchedEffect(Unit) {
@@ -1066,7 +1194,16 @@ private fun NativeComposePlayerScreen(
     val currentSleepAfterEpisode by rememberUpdatedState(sleepAfterEpisode)
 
     DisposableEffect(player) {
+        try {
+            if (player.audioSessionId > 0) {
+                audioController.bindSession(player.audioSessionId)
+            }
+        } catch (_: Throwable) {}
         val listener = object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) {
+                audioController.bindSession(audioSessionId)
+            }
+
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
             }
@@ -1120,6 +1257,10 @@ private fun NativeComposePlayerScreen(
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)
+            audioController.release()
+            try {
+                player.clearVideoTextureView(textureViewRef)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -1141,8 +1282,9 @@ private fun NativeComposePlayerScreen(
         showEpisodeSheet,
         showSleepSheet,
         showInfoSheet,
+        showAudioVideoBookmarkSheet,
     ) {
-        if (controlsVisible && isPlaying && !showSubtitleSheet && !showSubtitleHistorySheet && !showVideoSlicesSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet) {
+        if (controlsVisible && isPlaying && !showSubtitleSheet && !showSubtitleHistorySheet && !showVideoSlicesSheet && !showEpisodeSheet && !showSleepSheet && !showInfoSheet && !showAudioVideoBookmarkSheet) {
             delay((gestureMemory.autoHideControlsSec * 1000L).coerceIn(2000L, 10000L))
             controlsVisible = false
         }
@@ -1248,10 +1390,39 @@ private fun NativeComposePlayerScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        // 1. Hardware Video SurfaceView sized cleanly to video aspect ratio or full-bleed crop
+        // 1. Hardware Video TextureView supporting mirror/flip/rotate/pinch-zoom & keyframe screenshot
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
+                .clipToBounds()
+                .pointerInput(controlsLocked, inPipMode) {
+                    awaitEachGesture {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (controlsLocked || inPipMode) {
+                                if (pressed.isEmpty()) break
+                                continue
+                            }
+                            if (pressed.size >= 2) {
+                                val zc = event.calculateZoom()
+                                val pc = event.calculatePan()
+                                if (zc != 1f || pc != Offset.Zero) {
+                                    videoZoom = (videoZoom * zc).coerceIn(0.5f, 3.0f)
+                                    if (videoZoom > 1.02f) {
+                                        videoPanX = (videoPanX + pc.x).coerceIn(-600f, 600f)
+                                        videoPanY = (videoPanY + pc.y).coerceIn(-400f, 400f)
+                                    } else {
+                                        videoPanX = 0f
+                                        videoPanY = 0f
+                                    }
+                                    pressed.forEach { it.consume() }
+                                }
+                            }
+                            if (pressed.isEmpty()) break
+                        }
+                    }
+                }
                 .pointerInput(controlsLocked, inPipMode, gestureMemory) {
                     detectTapGestures(
                         onPress = {
@@ -1424,14 +1595,30 @@ private fun NativeComposePlayerScreen(
 
             AndroidView(
                 factory = { ctx ->
-                    SurfaceView(ctx).apply {
+                    TextureView(ctx).apply {
                         keepScreenOn = true
-                        player.setVideoSurfaceView(this)
+                        tag = player
+                        textureViewRef = this
+                        player.setVideoTextureView(this)
+                    }
+                },
+                update = { tv ->
+                    textureViewRef = tv
+                    if (tv.tag != player) {
+                        tv.tag = player
+                        player.setVideoTextureView(tv)
                     }
                 },
                 modifier = Modifier
                     .width(surfaceW)
-                    .height(surfaceH),
+                    .height(surfaceH)
+                    .graphicsLayer {
+                        scaleX = videoZoom * (if (videoMirrorH) -1f else 1f)
+                        scaleY = videoZoom * (if (videoFlipV) -1f else 1f)
+                        rotationZ = videoRotateDeg.toFloat()
+                        translationX = videoPanX
+                        translationY = videoPanY
+                    },
             )
         }
 
@@ -1813,6 +2000,19 @@ private fun NativeComposePlayerScreen(
                             ) {
                                 Text("下一集", color = if (hasNextEpisode) Color.White else Color(0xFF64748B))
                             }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    showEpisodeSheet = true
+                                    hudInteractionTick++
+                                },
+                            ) {
+                                val crawledCount = discoveredCatalog?.totalEpisodes ?: 0
+                                Text(
+                                    text = if (crawledCount > 1) "选集 ($crawledCount)" else "选集/爬取",
+                                    color = if (crawledCount > 1) StreamForgeColors.ReadyGreen else Color.White,
+                                )
+                            }
                         }
                         OutlinedButton(
                             onClick = {
@@ -1964,6 +2164,50 @@ private fun NativeComposePlayerScreen(
                                 text = sleepLabel,
                                 color = if (sleepTimerActive || sleepAfterEpisode) StreamForgeColors.ReadyGreen else Color.White,
                             )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                captureKeyframeScreenshot()
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("截图", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showAudioVideoBookmarkSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            val activeBoostOrEq = boostPercent > 100 || eqPreset != "default" || videoMirrorH || videoFlipV || videoRotateDeg != 0 || videoZoom > 1.02f
+                            Text(
+                                text = "音画/书签",
+                                color = if (activeBoostOrEq) StreamForgeColors.ReadyGreen else Color.White,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showSpecsDiagSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("画质/诊断", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showHistorySheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("历史", color = Color.White)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showExternalPlayerSheet = true
+                                hudInteractionTick++
+                            },
+                        ) {
+                            Text("外部", color = Color.White)
                         }
                         OutlinedButton(
                             onClick = {
@@ -2549,114 +2793,111 @@ private fun NativeComposePlayerScreen(
             )
         }
 
-        // 8. In-Player Material 3 ModalBottomSheet for Instant Episode Switching (Zero Relaunch)
-        if (showEpisodeSheet && !inPipMode && episodeNames.size > 1) {
-            val epSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            val episodeRows = remember(episodeNames) {
-                episodeNames.mapIndexed { idx, name -> idx to name }.chunked(3)
-            }
-            ModalBottomSheet(
-                onDismissRequest = { showEpisodeSheet = false },
-                sheetState = epSheetState,
-                containerColor = MaterialTheme.colorScheme.surface,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "快速选集（共 ${episodeNames.size} 集）",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (episodeIndex in episodeNames.indices) {
-                                    "当前播放：${episodeNames[episodeIndex]} · 点选原地无缝切换"
-                                } else {
-                                    "点选任意剧集原地无缝切换"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        TextButton(onClick = { showEpisodeSheet = false }) {
-                            Text("关闭")
-                        }
+        // 8. In-Player Full-Parity Series Episode Crawler & Multi-Line Paginated Drawer (Item 1)
+        if (showEpisodeSheet && !inPipMode) {
+            val activeRef = streamHeaders["Referer"] ?: streamHeaders["referer"] ?: ""
+            val activeUa = streamHeaders["User-Agent"] ?: streamHeaders["user-agent"] ?: ""
+            val activeCookie = streamHeaders["Cookie"] ?: streamHeaders["cookie"] ?: ""
+            val cachedUrlSet = remember(episodeUrls) { episodeUrls.toSet() }
+            NativeSeriesEpisodeSheet(
+                initialCatalog = discoveredCatalog,
+                pageUrl = pageUrl.ifBlank { activeRef },
+                activeEpisodeUrl = streamUrl,
+                streamHeaders = streamHeaders,
+                useProxy = useProxy,
+                cachedUrls = cachedUrlSet,
+                onSelectEpisode = { ep, sourceLabel ->
+                    val matchedIdx = episodeUrls.indexOfFirst {
+                        NativeSeriesCatalogEngine.normalizeComparableEpisodeUrl(it) ==
+                            NativeSeriesCatalogEngine.normalizeComparableEpisodeUrl(ep.url)
                     }
-                    HorizontalDivider()
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 360.dp),
-                        contentPadding = PaddingValues(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        itemsIndexed(
-                            items = episodeRows,
-                            key = { rowIdx, _ -> rowIdx },
-                        ) { _, rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                rowItems.forEach { (epIdx, epName) ->
-                                    val isCurrent = epIdx == episodeIndex
-                                    if (isCurrent) {
-                                        Button(
-                                            onClick = { showEpisodeSheet = false },
-                                            modifier = Modifier.weight(1f),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                        ) {
-                                            Text(
-                                                text = epName,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = {
-                                                onSelectEpisode(epIdx)
-                                                positionMs = 0L
-                                                durationMs = 0L
-                                                playbackError = ""
-                                                isBuffering = true
-                                                seekToast = "切换至：$epName"
-                                                showEpisodeSheet = false
-                                                hudInteractionTick++
-                                            },
-                                            modifier = Modifier.weight(1f),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
-                                        ) {
-                                            Text(
-                                                text = epName,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                    if (matchedIdx >= 0) {
+                        onSelectEpisode(matchedIdx)
+                        positionMs = 0L
+                        durationMs = 0L
+                        playbackError = ""
+                        isBuffering = true
+                        seekToast = "切换至：${ep.label}"
+                        showEpisodeSheet = false
+                        hudInteractionTick++
+                    } else {
+                        val lowerUrl = ep.url.lowercase()
+                        val looksDirect = lowerUrl.contains(".m3u8") ||
+                            lowerUrl.contains(".mp4") ||
+                            lowerUrl.contains(".mkv") ||
+                            lowerUrl.contains(".webm") ||
+                            lowerUrl.contains(".flv") ||
+                            lowerUrl.contains(".mpd") ||
+                            lowerUrl.contains(".ts")
+                        val baseTitle = title.substringBefore(" · ").ifBlank { title }
+                        val nextTitle = "$baseTitle · ${ep.label}"
+                        if (looksDirect) {
+                            onSwitchDirectStream(
+                                ep.url,
+                                nextTitle,
+                                pageUrl,
+                                lowerUrl.contains(".m3u8"),
+                                activeRef,
+                                activeUa,
+                                activeCookie,
+                                0L,
+                            )
+                            positionMs = 0L
+                            durationMs = 0L
+                            playbackError = ""
+                            isBuffering = true
+                            seekToast = "切换至：${ep.label}（$sourceLabel）"
+                            showEpisodeSheet = false
+                            hudInteractionTick++
+                        } else {
+                            // Crawled episode webpage URL -> run silent sniff + 7-stage decrypt right inside player
+                            playerScope.launch {
+                                seekToast = "正在极速解析 ${ep.label}..."
+                                val report = withContext(Dispatchers.IO) {
+                                    NativeSilentSniffAndAdblockEngine.runNativeSilentSniffPipeline(
+                                        context = context,
+                                        targetUrl = ep.url,
+                                        title = nextTitle,
+                                        useProxy = useProxy,
+                                    )
                                 }
-                                repeat(3 - rowItems.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                                val best = report.bestRoute
+                                if (best != null && best.streamUrl.isNotBlank()) {
+                                    onSwitchDirectStream(
+                                        best.streamUrl,
+                                        nextTitle,
+                                        ep.url,
+                                        best.streamType.equals("hls", ignoreCase = true) ||
+                                            best.streamUrl.contains(".m3u8", ignoreCase = true),
+                                        best.referer.ifBlank { ep.url },
+                                        best.userAgent.ifBlank { activeUa },
+                                        best.cookie.ifBlank { activeCookie },
+                                        0L,
+                                    )
+                                    positionMs = 0L
+                                    durationMs = 0L
+                                    playbackError = ""
+                                    isBuffering = true
+                                    seekToast = "已解析并切至 ${ep.label}（${best.serverLabel}）"
+                                    showEpisodeSheet = false
+                                    hudInteractionTick++
+                                } else {
+                                    seekToast = if (report.challengeDetected) {
+                                        "${ep.label} 触发人机验证，请通过内置浏览器打开"
+                                    } else {
+                                        "${ep.label} 未解析到直链，可尝试切换线路"
+                                    }
+                                    showEpisodeSheet = false
                                 }
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                }
-            }
+                },
+                onCatalogDiscovered = { cat ->
+                    discoveredCatalog = cat
+                },
+                onDismiss = { showEpisodeSheet = false },
+            )
         }
 
         // 9. In-Player Material 3 Sleep Timer ModalBottomSheet
@@ -3129,9 +3370,7 @@ private fun NativeComposePlayerScreen(
                         OutlinedButton(
                             onClick = {
                                 showInfoSheet = false
-                                if (!onOpenExternalPlayer()) {
-                                    seekToast = "未找到可用的外部播放器"
-                                }
+                                showExternalPlayerSheet = true
                             },
                         ) {
                             Text("外部播放器")
@@ -3150,6 +3389,173 @@ private fun NativeComposePlayerScreen(
                     Spacer(modifier = Modifier.height(6.dp))
                 }
             }
+        }
+
+        // 11. Full VideoTitleInfoCard + VideoSpecs + StreamLinkProfile + Container & Quality Ladder Sheet (Item 2)
+        if (showSpecsDiagSheet && !inPipMode) {
+            val vFmt = player.videoFormat
+            val epLabelText = if (episodeIndex in episodeNames.indices) {
+                episodeNames[episodeIndex]
+            } else {
+                title.substringAfter(" · ", "").takeIf { it != title }.orEmpty()
+            }
+            val activeRef = streamHeaders["Referer"] ?: streamHeaders["referer"] ?: ""
+            val activeUa = streamHeaders["User-Agent"] ?: streamHeaders["user-agent"] ?: ""
+            val activeCookie = streamHeaders["Cookie"] ?: streamHeaders["cookie"] ?: ""
+            NativeVideoInfoAndSpecsSheet(
+                title = title,
+                episodeLabel = epLabelText,
+                streamUrl = streamUrl,
+                isHls = isHlsStream,
+                videoWidth = vFmt?.width?.takeIf { it > 0 } ?: 0,
+                videoHeight = vFmt?.height?.takeIf { it > 0 } ?: 0,
+                videoCodec = listOfNotNull(
+                    vFmt?.codecs?.takeIf { it.isNotBlank() },
+                    vFmt?.sampleMimeType?.takeIf { it.isNotBlank() },
+                ).joinToString(" "),
+                videoFps = vFmt?.frameRate?.takeIf { it > 0f && it.isFinite() } ?: 0f,
+                videoBitrateBps = vFmt?.bitrate?.takeIf { it > 0 }?.toLong() ?: 0L,
+                durationMs = durationMs,
+                streamHeaders = streamHeaders,
+                useProxy = useProxy,
+                onSwitchVariantUrl = { variantUrl, qualityLabel ->
+                    val resumeAt = max(0L, player.currentPosition)
+                    onSwitchDirectStream(
+                        variantUrl,
+                        title,
+                        pageUrl,
+                        variantUrl.contains(".m3u8", ignoreCase = true) || isHlsStream,
+                        activeRef,
+                        activeUa,
+                        activeCookie,
+                        resumeAt,
+                    )
+                    playbackError = ""
+                    isBuffering = true
+                    seekToast = "已切换画质：$qualityLabel"
+                    showSpecsDiagSheet = false
+                },
+                onCopyStreamUrl = onCopyStreamUrl,
+                onReloadStream = {
+                    playbackError = ""
+                    isBuffering = true
+                    seekToast = "正在重连刷新流..."
+                    showSpecsDiagSheet = false
+                    onReloadStream()
+                },
+                onOpenExternalPicker = {
+                    showSpecsDiagSheet = false
+                    showExternalPlayerSheet = true
+                },
+                onLaunchFloatingOverlay = onLaunchFloatingOverlay,
+                onToast = { msg -> seekToast = msg },
+                onDismiss = { showSpecsDiagSheet = false },
+            )
+        }
+
+        // 12. Full Multi-External Player Picker Sheet (Item 3)
+        if (showExternalPlayerSheet && !inPipMode) {
+            val activeRef = streamHeaders["Referer"] ?: streamHeaders["referer"] ?: ""
+            val activeUa = streamHeaders["User-Agent"] ?: streamHeaders["user-agent"] ?: ""
+            val activeCookie = streamHeaders["Cookie"] ?: streamHeaders["cookie"] ?: ""
+            NativeExternalPlayerPickerSheet(
+                streamUrl = streamUrl,
+                title = title,
+                isHls = isHlsStream,
+                referer = activeRef,
+                userAgent = activeUa,
+                cookie = activeCookie,
+                positionMs = max(0L, player.currentPosition),
+                useProxy = useProxy,
+                onLaunched = { msg -> seekToast = msg },
+                onDismiss = { showExternalPlayerSheet = false },
+            )
+        }
+
+        // 13. Full In-Player HistoryBottomSheet Quick Switcher (Item 5A)
+        if (showHistorySheet && !inPipMode) {
+            val siteHost = remember(pageUrl, streamUrl) {
+                try {
+                    Uri.parse(pageUrl.ifBlank { streamUrl }).host.orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+            NativePlayerHistoryBottomSheet(
+                currentTitle = title,
+                currentSiteHost = siteHost,
+                onSelectHistoryItem = { hist ->
+                    if (hist.streamUrl.isNotBlank()) {
+                        val resumeAt = (hist.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                        val display = if (hist.episodeLabel.isNotBlank() && !hist.title.contains(hist.episodeLabel)) {
+                            "${hist.title} · ${hist.episodeLabel}"
+                        } else hist.title
+                        onSwitchDirectStream(
+                            hist.streamUrl,
+                            display,
+                            hist.pageUrl,
+                            hist.isHls,
+                            hist.referer,
+                            hist.userAgent,
+                            hist.rawJson.optString("cookie", ""),
+                            resumeAt,
+                        )
+                        positionMs = resumeAt
+                        durationMs = (hist.durationSeconds * 1000.0).toLong().coerceAtLeast(0L)
+                        playbackError = ""
+                        isBuffering = true
+                        seekToast = "已快切至：$display"
+                        showHistorySheet = false
+                        hudInteractionTick++
+                    } else {
+                        seekToast = "该记录暂无直连流地址"
+                    }
+                },
+                onDismiss = { showHistorySheet = false },
+            )
+        }
+
+        // 14. In-Player Audio Gain / 5-Band EQ / Track Switcher / Video Transforms / Screenshot / Bookmarks
+        if (showAudioVideoBookmarkSheet && !inPipMode) {
+            NativePlayerAudioVideoAndBookmarkSheet(
+                player = player,
+                videoKey = streamUrl.ifBlank { pageUrl.ifBlank { title } },
+                currentPositionMs = positionMs,
+                boostPercent = boostPercent,
+                onBoostPercentChange = { pct ->
+                    boostPercent = pct
+                    audioController.setLoudnessPercent(pct)
+                },
+                eqPreset = eqPreset,
+                onEqPresetChange = { id ->
+                    eqPreset = id
+                    audioController.applyEqualizerPreset(id)
+                },
+                mirrorH = videoMirrorH,
+                onToggleMirrorH = { videoMirrorH = !videoMirrorH },
+                flipV = videoFlipV,
+                onToggleFlipV = { videoFlipV = !videoFlipV },
+                rotateDeg = videoRotateDeg,
+                onRotate90 = { videoRotateDeg = (videoRotateDeg + 90) % 360 },
+                videoZoom = videoZoom,
+                onResetTransform = {
+                    videoMirrorH = false
+                    videoFlipV = false
+                    videoRotateDeg = 0
+                    videoZoom = 1f
+                    videoPanX = 0f
+                    videoPanY = 0f
+                    seekToast = "已重置画面变换"
+                },
+                onTakeScreenshot = captureKeyframeScreenshot,
+                onSeekToMs = { target ->
+                    player.seekTo(target)
+                    subtitleEngine.onSeek()
+                    positionMs = target
+                },
+                onToast = { msg -> seekToast = msg },
+                onDismiss = { showAudioVideoBookmarkSheet = false },
+            )
         }
     }
 }
