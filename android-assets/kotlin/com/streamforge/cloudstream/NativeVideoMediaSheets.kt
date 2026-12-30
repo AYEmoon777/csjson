@@ -363,6 +363,17 @@ fun NativeVideoSlicesAndReelSheet(
                                         )
                                     }
                                     slicingActive = false
+                                    if (res.capturedCount > 0) {
+                                        val totalSlicesNow = slices.size + res.capturedCount
+                                        withContext(Dispatchers.IO) {
+                                            NativeStore.markWatchHistorySlicedByStreamOrTitle(
+                                                context = context,
+                                                streamUrl = streamUrl,
+                                                videoTitle = videoTitle,
+                                                sliceCount = totalSlicesNow,
+                                            )
+                                        }
+                                    }
                                     if (!res.error.isNullOrBlank()) {
                                         sliceError = res.error
                                         sliceStatusText = ""

@@ -36,6 +36,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -528,6 +529,8 @@ private fun NativeAsrControlScreen(
     var asrThreads by remember { mutableIntStateOf(initialAsrThreads) }
     var streamingChunkMs by remember { mutableIntStateOf(initialStreamingChunkMs) }
     var streamingOverlapMs by remember { mutableIntStateOf(initialStreamingOverlapMs) }
+    val asrPrefs = remember { context.getSharedPreferences("sf_asr_control_prefs", android.content.Context.MODE_PRIVATE) }
+    var animeCustomUrl by remember { mutableStateOf(asrPrefs.getString("anime_custom_url", "") ?: "") }
     var snapshot by remember { mutableStateOf(emptyNativeAsrSnapshot()) }
     var confirmDeleteKey by remember { mutableStateOf("") }
 
@@ -1226,16 +1229,22 @@ private fun NativeAsrControlScreen(
                                 snapshot = snapshot,
                                 selectedPrecision = selectedPrecision,
                                 confirmDeleteKey = confirmDeleteKey,
+                                animeCustomUrl = animeCustomUrl,
+                                onAnimeCustomUrlChange = { url ->
+                                    animeCustomUrl = url
+                                    asrPrefs.edit().putString("anime_custom_url", url.trim()).apply()
+                                },
                                 onSelectPrecision = {
                                     selectedPrecision = it
                                     confirmDeleteKey = ""
                                 },
                                 onDownload = { precision ->
+                                    val customUrl = if (isAnime) animeCustomUrl.trim() else ""
                                     SherpaLocalRecognizer.startModelDownload(
                                         context,
                                         precision,
                                         variant,
-                                        "",
+                                        customUrl,
                                         githubRepo,
                                     )
                                 },
@@ -1716,6 +1725,8 @@ private fun SherpaDetailSection(
     snapshot: NativeAsrSnapshot,
     selectedPrecision: String,
     confirmDeleteKey: String,
+    animeCustomUrl: String = "",
+    onAnimeCustomUrlChange: (String) -> Unit = {},
     onSelectPrecision: (String) -> Unit,
     onDownload: (String) -> Unit,
     onDelete: (String) -> Unit,
@@ -1761,6 +1772,18 @@ private fun SherpaDetailSection(
                     .height(30.dp),
             )
         }
+    }
+
+    if (isAnime) {
+        OutlinedTextField(
+            value = animeCustomUrl,
+            onValueChange = onAnimeCustomUrlChange,
+            label = { Text("自定义 Anime-JA ONNX 下载直链（可选）", fontSize = 11.sp) },
+            placeholder = { Text("留空则自动从绑定仓库 Releases 拉取", fontSize = 10.5.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            textStyle = LocalTextStyle.current.copy(fontSize = 11.5.sp),
+        )
     }
 
     Row(

@@ -1680,13 +1680,24 @@ fun WatchHistoryGridCard(
     onDelete: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cardContext = LocalContext.current
+    val cardScope = rememberCoroutineScope()
     val pct = remember(item.progressRatio) { ((item.progressRatio.coerceIn(0.0, 1.0)) * 100.0).toInt() }
     val relTime = remember(item.updatedAtMs) { NativeStore.formatRelativeTime(item.updatedAtMs) }
+    val detailTarget = item.detailUrl.ifBlank { item.pageUrl }
     val poster = rememberRemotePoster(
         url = item.posterUrl,
-        referer = item.referer.ifBlank { item.detailUrl.ifBlank { item.pageUrl } },
+        referer = item.referer.ifBlank { detailTarget },
         useProxy = item.useProxy,
         maxDimPx = 320,
+        detailUrl = detailTarget,
+        onPosterRecovered = { recoveredUrl ->
+            if (recoveredUrl.isNotBlank() && recoveredUrl != item.posterUrl) {
+                cardScope.launch(Dispatchers.IO) {
+                    NativeStore.updateWatchHistoryPoster(cardContext, item.key, recoveredUrl)
+                }
+            }
+        },
     )
     val durationLabel = remember(item.currentTimeSeconds, item.durationSeconds, item.completed) {
         when {
@@ -1788,6 +1799,25 @@ fun WatchHistoryGridCard(
                         ) {
                             Text("代理", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.White)
                         }
+                    }
+                }
+
+                val slicedCount = item.rawJson.optInt("sliceCount", 0)
+                if (item.rawJson.optBoolean("hasSlices", false) || slicedCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(StreamForgeLightColors.Violet600.copy(alpha = 0.9f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = if (slicedCount > 0) "已切${slicedCount}" else "已切片",
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.White,
+                        )
                     }
                 }
 

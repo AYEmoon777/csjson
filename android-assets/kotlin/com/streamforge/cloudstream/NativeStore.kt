@@ -58,6 +58,10 @@ data class NativeSiteItem(
     val cmsApiUrl: String = "",
     val searchVerified: Boolean = false,
     val playbackTrailerOnly: Boolean = false,
+    val homePageUrl: String = "",
+    val searchTemplateLocked: Boolean = false,
+    val dynamicPlayerEndpoint: String = "",
+    val searchUrlTemplate: String = "",
 )
 
 data class NativeWorkspaceItem(
@@ -112,6 +116,15 @@ data class NativeMemoryItem(
     val updatedAt: String,
     val searchBlob: String,
     val rawJson: JSONObject,
+    val successCount: Int = 0,
+    val lastVerifiedAt: String = "",
+    val searchUrlTemplate: String = "",
+    val searchMethod: String = "GET",
+    val dynamicPlayerEndpoint: String = "",
+    val dynamicPlayerMethod: String = "POST",
+    val dynamicPlayerEncryption: String = "",
+    val homePageUrl: String = "",
+    val searchTemplateLocked: Boolean = false,
 )
 
 data class NativeProxyConfig(
@@ -152,6 +165,7 @@ data class NativeReleaseCheckResult(
     val buildCode: Int = 0,
     val expectedSha256: String = "",
     val certSha256: String = "",
+    val publishedAt: String = "",
 )
 
 data class NativeProbeResult(
@@ -209,6 +223,8 @@ data class NativeVodSearchItem(
     val plot: String = "",
     val detailUrl: String = "",
     val engineTag: String = "CMS",
+    val posterFallbacks: List<String> = emptyList(),
+    val releaseDate: String = "",
 )
 
 data class NativeVodCategory(
@@ -336,6 +352,7 @@ data class NativeAutoExtractResult(
     val ruleCount: Int = 0,
     val message: String = "",
     val siteJson: JSONObject? = null,
+    val dynamicPlayer: JSONObject? = null,
 )
 
 data class NativeAutoPipelineSummary(
@@ -1735,6 +1752,185 @@ object NativeStore {
         }
     }
 
+    /** Normalizes a non-root custom site entry URL; returns empty when pointing at same-origin root "/". */
+    fun normalizeHomePageUrl(raw: String?, mainUrl: String): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        if (Regex("^(?:javascript|data|vbscript|file):", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) return ""
+        val baseSafe = if (mainUrl.startsWith("http://", ignoreCase = true) || mainUrl.startsWith("https://", ignoreCase = true)) {
+            mainUrl
+        } else {
+            "https://$mainUrl"
+        }
+        val baseParsed = try {
+            URL(baseSafe)
+        } catch (_: Throwable) {
+            return ""
+        }
+        val basePort = if (baseParsed.port > 0 && baseParsed.port != baseParsed.defaultPort) ":${baseParsed.port}" else ""
+        val baseOrigin = "${baseParsed.protocol}://${baseParsed.host}$basePort"
+        val candidate = when {
+            trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("//") -> "${baseParsed.protocol}:$trimmed"
+            trimmed.startsWith("/") -> "$baseOrigin$trimmed"
+            else -> "$baseOrigin/$trimmed"
+        }
+        return try {
+            val parsed = URL(candidate)
+            if (!parsed.protocol.equals("http", ignoreCase = true) && !parsed.protocol.equals("https", ignoreCase = true)) return ""
+            val pPort = if (parsed.port > 0 && parsed.port != parsed.defaultPort) ":${parsed.port}" else ""
+            val pOrigin = "${parsed.protocol}://${parsed.host}$pPort"
+            val pPath = parsed.path?.ifEmpty { "/" } ?: "/"
+            val pQuery = parsed.query?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+            val isSameOrigin = pOrigin.equals(baseOrigin, ignoreCase = true)
+            val isRoot = (pPath == "/" || pPath.isEmpty()) && pQuery.isEmpty()
+            if (isSameOrigin && isRoot) "" else "$pOrigin$pPath$pQuery"
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** Returns the site's effective home URL (custom non-root homePageUrl if valid, otherwise baseUrl). */
+    fun resolveSiteHomeUrl(site: NativeSiteItem): String {
+        return normalizeHomePageUrl(site.homePageUrl, site.baseUrl).ifBlank { site.baseUrl }
+    }
+
+    /** Toggles or sets whether a site's search URL template is locked against auto-overwrite. */
+    fun setSiteSearchTemplateLocked(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        locked: Boolean,
+    ): NativeAppSnapshot {
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            if (locked) {
+                site.put("searchTemplateLocked", true)
+            } else {
+                site.remove("searchTemplateLocked")
+            }
+            site.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+            site
+        }
+    }
+
+    /**
+     * Detects AJAX/dynamic player endpoints (e.g. /ajax/player, /api/embed), rotating token/key variables,
+     * XOR/Base64 encryption flags, and episode attributes from detail page HTML/JS.
+     */
+    fun detectDynamicPlayerConfig(detailHtml: String, extraScriptText: String = ""): JSONObject? {
+        if (detailHtml.isEmpty() && extraScriptText.isEmpty()) return null
+        val combined = "$detailHtml\n$extraScriptText"
+        val endpointRe = Regex(
+            "(?:url\\s*:\\s*|fetch\\s*\\(\\s*|\\$\\.?(?:post|ajax|get)\\s*\\(\\s*|(?:var|let|const)\\s+[a-zA-Z0-9_]*(?:url|api|endpoint)[a-zA-Z0-9_]*\\s*=\\s*|data-(?:url|api|endpoint)\\s*=\\s*)['\"](\\/(?:ajax|api|player)\\/(?:v\\d+\\/)?(?:(?:get|new|load|fetch|show|switch|v\\d+)[_-]?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['\"]",
+            RegexOption.IGNORE_CASE,
+        )
+        val endpointMatch = endpointRe.find(combined) ?: return null
+        val endpoint = endpointMatch.groupValues[1]
+        val start = (endpointMatch.range.first - 200).coerceAtLeast(0)
+        val end = (endpointMatch.range.first + 900).coerceAtMost(combined.length)
+        val ctx = combined.substring(start, end)
+        val method = if (Regex("\\b(?:type|method)\\s*:\\s*['\"]GET['\"]", RegexOption.IGNORE_CASE).containsMatchIn(ctx)) "GET" else "POST"
+        val tokenParamMatch =
+            Regex("([a-zA-Z0-9_]+)\\s*:\\s*window\\.([a-zA-Z0-9_]+)").find(ctx)
+                ?: Regex("\\b(pt|token|csrf|_token|t)\\s*:\\s*([a-zA-Z_\$][a-zA-Z0-9_\$]*)", RegexOption.IGNORE_CASE).find(ctx)
+        val htmlTokenVarMatch = Regex("(?:window\\.|var\\s+|let\\s+|const\\s+)(__[a-zA-Z0-9_]*pt|__token|__player_token|_pt)\\s*=\\s*['\"][^'\"]+['\"]").find(detailHtml)
+        val tokenVar = tokenParamMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+            ?: htmlTokenVarMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val tokenParam = tokenParamMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: if (tokenVar != null) "pt" else null
+        val usesXor = Regex("xorDecrypt|charCodeAt\\s*\\([^)]+\\)\\s*\\^", RegexOption.IGNORE_CASE).containsMatchIn(combined) &&
+            Regex("atob\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+        val usesBase64 = !usesXor && Regex("atob\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(ctx)
+        val encField = Regex("\\b(?:item|res|data|resp|json)\\.([a-zA-Z0-9_]*enc[a-zA-Z0-9_]*|player_html|embed_html|iframe_url|player_url|embed_url|player|html|embed|iframe|video|src|url|link|source|content|result|data)\\b", RegexOption.IGNORE_CASE)
+            .find(ctx)?.groupValues?.getOrNull(1)
+            ?: if (usesXor) "player_enc" else "html"
+        val keyVar = Regex("window\\.([a-zA-Z0-9_]*pk|__key|__player_key|_pk)\\b").find(ctx)?.groupValues?.getOrNull(1)
+            ?: Regex("(?:window\\.|var\\s+|let\\s+|const\\s+)(__[a-zA-Z0-9_]*pk|__key|__player_key|_pk)\\s*=\\s*['\"][^'\"]+['\"]").find(detailHtml)?.groupValues?.getOrNull(1)
+        val nextTokenField = Regex("\\b(?:item|res|data|resp|json)\\.(next_?pt|nextPt|next_?token|nextToken)\\b", RegexOption.IGNORE_CASE).find(ctx)?.groupValues?.getOrNull(1)
+        val nextKeyField = Regex("\\b(?:item|res|data|resp|json)\\.(next_?pk|nextPk|next_?key|nextKey)\\b", RegexOption.IGNORE_CASE).find(ctx)?.groupValues?.getOrNull(1)
+        val filmIdParam = Regex("\\b(filmId|film_id|videoId|video_id|movieId|movie_id|sourceId|id|key)\\s*:").find(ctx)?.groupValues?.getOrNull(1) ?: "filmId"
+        val episodeParam = Regex("\\b(episode|ep|epId|episode_id|server|player)\\s*:").find(ctx)?.groupValues?.getOrNull(1) ?: "episode"
+        val filmIdAttr = when {
+            Regex("data-source\\s*=\\s*[\"'][^\"']+[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-source"
+            Regex("data-film\\s*=\\s*[\"'][^\"']+[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-film"
+            Regex("data-movie\\s*=\\s*[\"'][^\"']+[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-movie"
+            Regex("data-video\\s*=\\s*[\"'][^\"']+[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-video"
+            Regex("data-key\\s*=\\s*[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-key"
+            else -> "data-id"
+        }
+        val episodeAttr = when {
+            Regex("data-episode\\s*=\\s*[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-episode"
+            Regex("data-ep\\s*=\\s*[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-ep"
+            Regex("data-server\\s*=\\s*[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-server"
+            Regex("data-player\\s*=\\s*[\"']", RegexOption.IGNORE_CASE).containsMatchIn(detailHtml) -> "data-player"
+            else -> "data-id"
+        }
+        val encryption = when {
+            usesXor -> "xor"
+            usesBase64 -> "base64"
+            else -> "plain"
+        }
+        return JSONObject().apply {
+            put("endpoint", endpoint)
+            put("method", method)
+            put("encryption", encryption)
+            put("encField", encField)
+            put("filmIdParam", filmIdParam)
+            put("episodeParam", episodeParam)
+            put("filmIdAttr", filmIdAttr)
+            put("episodeAttr", episodeAttr)
+            if (tokenVar != null) put("tokenVar", tokenVar)
+            if (tokenParam != null) put("tokenParam", tokenParam)
+            if (keyVar != null) put("keyVar", keyVar)
+            if (nextTokenField != null) put("nextTokenField", nextTokenField)
+            if (nextKeyField != null) put("nextKeyField", nextKeyField)
+        }
+    }
+
+    /** Builds and persists a playback-verification suggestedSitePatch (dynamicPlayer, streamHints, autoCookie, requiresWebView). */
+    fun buildAndApplySuggestedSitePatch(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        detailHtml: String,
+        bestStreamUrl: String = "",
+        bestStreamType: String = "",
+        usedBrowserSniff: Boolean = false,
+        autoCookie: String = "",
+    ): Pair<Int, NativeAppSnapshot> {
+        val detectedDyn = detectDynamicPlayerConfig(detailHtml)
+        var patchedFields = 0
+        val nextSnap = mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            val patchObj = JSONObject()
+            val cleanCookie = autoCookie.trim()
+            if (cleanCookie.isNotEmpty() && !cleanCookie.contains("cf_clearance=", ignoreCase = true)) {
+                patchObj.put("autoCookie", cleanCookie)
+                site.put("autoCookie", cleanCookie)
+                patchedFields++
+            }
+            if (detectedDyn != null) {
+                patchObj.put("dynamicPlayer", JSONObject(detectedDyn.toString()))
+                site.put("dynamicPlayer", detectedDyn)
+                patchedFields++
+            }
+            if (bestStreamUrl.isNotBlank() || bestStreamType.isNotBlank()) {
+                val hints = site.optJSONObject("streamHints") ?: JSONObject()
+                if (bestStreamType.isNotBlank()) hints.put("preferredType", bestStreamType.lowercase(Locale.US))
+                if (bestStreamUrl.isNotBlank()) hints.put("sampleUrl", bestStreamUrl.take(400))
+                patchObj.put("streamHints", JSONObject(hints.toString()))
+                site.put("streamHints", hints)
+                patchedFields++
+            }
+            val requiresWv = usedBrowserSniff && detectedDyn == null
+            patchObj.put("requiresWebView", requiresWv)
+            site.put("requiresWebView", requiresWv)
+            site.put("suggestedSitePatch", patchObj)
+            site.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+            site
+        }
+        return patchedFields to nextSnap
+    }
+
     fun updateSiteDetails(
         context: Context,
         workspaceId: String,
@@ -1743,6 +1939,9 @@ object NativeStore {
         rawBaseUrl: String,
         language: String? = null,
         pluginStatus: Int? = null,
+        homePageUrl: String? = null,
+        searchUrlTemplate: String? = null,
+        searchTemplateLocked: Boolean? = null,
     ): Result<NativeAppSnapshot> {
         val baseUrl = normalizeHttpUrlInput(rawBaseUrl)
         val host = extractHost(baseUrl)
@@ -1759,6 +1958,26 @@ object NativeStore {
                 site.put("url", baseUrl)
                 if (cleanLang != null) site.put("language", cleanLang)
                 if (cleanStatus != null) site.put("status", cleanStatus)
+                if (homePageUrl != null) {
+                    val normHome = normalizeHomePageUrl(homePageUrl, baseUrl)
+                    if (normHome.isNotEmpty()) site.put("homePageUrl", normHome) else site.remove("homePageUrl")
+                }
+                if (searchTemplateLocked != null) {
+                    if (searchTemplateLocked) site.put("searchTemplateLocked", true) else site.remove("searchTemplateLocked")
+                }
+                val isCurrentlyLocked = searchTemplateLocked ?: site.optBoolean("searchTemplateLocked", false)
+                if (searchUrlTemplate != null && !(isCurrentlyLocked && site.optString("searchUrlTemplate", "").isNotBlank() && searchTemplateLocked == null)) {
+                    val cleanTpl = searchUrlTemplate.trim()
+                    if (cleanTpl.isNotEmpty()) {
+                        site.put("searchUrlTemplate", cleanTpl)
+                        val rules = site.optJSONObject("rules") ?: JSONObject()
+                        rules.put("searchUrlTemplate", cleanTpl)
+                        site.put("rules", rules)
+                    } else if (!isCurrentlyLocked) {
+                        site.remove("searchUrlTemplate")
+                    }
+                }
+                site.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
                 site
             }
         )
@@ -2512,6 +2731,43 @@ object NativeStore {
             }
             copy
         }
+    }
+
+    /** Persists a recovered valid poster URL back to the watch history item so future loads avoid the dead URL. */
+    fun updateWatchHistoryPoster(context: Context, itemKey: String, newPosterUrl: String): NativeAppSnapshot {
+        val clean = normalizeHttpUrlInput(newPosterUrl)
+        if (clean.isEmpty()) return loadSnapshot(context)
+        return mutateWatchHistoryItem(context, itemKey) { copy ->
+            if (copy.optString("posterUrl", "") == clean) return@mutateWatchHistoryItem copy
+            copy.put("posterUrl", clean)
+            copy
+        }
+    }
+
+    /** Marks a matching watch history entry (by streamUrl or title) as sliced with saved frame count. */
+    fun markWatchHistorySlicedByStreamOrTitle(
+        context: Context,
+        streamUrl: String,
+        videoTitle: String,
+        sliceCount: Int,
+    ): Boolean {
+        val cleanStream = streamUrl.trim()
+        val cleanTitle = videoTitle.trim()
+        if (cleanStream.isEmpty() && cleanTitle.isEmpty()) return false
+        val safeCount = sliceCount.coerceAtLeast(1)
+        val snap = loadSnapshot(context)
+        val match = snap.watchHistory.firstOrNull { h ->
+            (cleanStream.isNotEmpty() && h.streamUrl.trim() == cleanStream) ||
+                (cleanTitle.isNotEmpty() && h.title.trim().equals(cleanTitle, ignoreCase = true))
+        } ?: return false
+        mutateWatchHistoryItem(context, match.key) { copy ->
+            val prev = copy.optInt("sliceCount", 0)
+            copy.put("hasSlices", true)
+            copy.put("sliceCount", maxOf(prev, safeCount))
+            copy.put("slicedAtMs", System.currentTimeMillis())
+            copy
+        }
+        return true
     }
 
     fun updateWatchHistoryCapturedStream(
@@ -3741,6 +3997,7 @@ class $className : MainAPI() {
             val fullBody = json.optString("body", "").trim()
             val notes = fullBody.take(1200)
             val htmlUrl = json.optString("html_url", "https://github.com/$slug/releases").trim()
+            val publishedAt = json.optString("published_at", "").trim()
             var apkUrl = ""
             var apkName = ""
             val assets = json.optJSONArray("assets")
@@ -3780,6 +4037,7 @@ class $className : MainAPI() {
                 buildCode = buildCode,
                 expectedSha256 = expectedSha,
                 certSha256 = certSha,
+                publishedAt = publishedAt,
             )
         } catch (t: Throwable) {
             NativeReleaseCheckResult(
@@ -4253,20 +4511,22 @@ class $className : MainAPI() {
             }
         }
 
-        val hints = ArrayList<String>(6)
+        val detectedDynamicPlayer = detectDynamicPlayerConfig(html)
+        val normHomeEntry = normalizeHomePageUrl(currentUrl, baseOrigin)
+        val hints = ArrayList<String>(7)
         if (verifiedCmsUrl.isNotEmpty()) hints.add("CMS接口直连")
+        if (detectedDynamicPlayer != null) hints.add("动态接口 ${detectedDynamicPlayer.optString("endpoint")}")
         if (streams.isNotEmpty()) hints.add("发现${streams.size}条媒体流")
         if (cmsType.isNotEmpty()) hints.add(cmsType)
         if (hasCf) hints.add("Cloudflare拦截")
         if (httpCode in 200..299) hints.add("HTTP $httpCode")
-
         val extractedOk = (httpCode in 200..299 && !hasCf) || verifiedCmsUrl.isNotEmpty() || streams.isNotEmpty()
         val ruleCount = (if (listSel.isNotBlank()) 1 else 0) +
             (if (detailSel.isNotBlank()) 1 else 0) +
             (if (searchTpl.isNotBlank()) 1 else 0) +
             (if (verifiedCmsUrl.isNotEmpty()) 1 else 0) +
-            (if (streams.isNotEmpty()) 1 else 0)
-
+            (if (streams.isNotEmpty()) 1 else 0) +
+            (if (detectedDynamicPlayer != null) 1 else 0)
         val siteJson = if (extractedOk) {
             val rulesJson = JSONObject().apply {
                 put("listSelector", listSel)
@@ -4284,14 +4544,19 @@ class $className : MainAPI() {
                 put("name", cleanTitle)
                 put("baseUrl", baseOrigin)
                 put("url", baseOrigin)
+                if (normHomeEntry.isNotEmpty()) put("homePageUrl", normHomeEntry)
                 put("language", detectedLang)
                 put("enabled", true)
                 put("useProxy", useProxy)
                 put("playableVerified", verifiedCmsUrl.isNotEmpty() || streams.isNotEmpty())
+                put("searchUrlTemplate", searchTpl)
                 put("rules", rulesJson)
                 put("ruleCount", ruleCount)
                 if (verifiedCmsUrl.isNotEmpty()) {
                     put("cmsApiUrl", verifiedCmsUrl)
+                }
+                if (detectedDynamicPlayer != null) {
+                    put("dynamicPlayer", detectedDynamicPlayer)
                 }
                 if (suggestedKeywords.isNotEmpty()) {
                     put("suggestedKeywords", JSONArray(suggestedKeywords))
@@ -4300,7 +4565,6 @@ class $className : MainAPI() {
         } else {
             null
         }
-
         val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
         val profileSuffix = if (fetchResp.retriedProfiles.size > 1) {
             " · 指纹切换 ${fetchResp.usedProfile}"
@@ -4308,6 +4572,7 @@ class $className : MainAPI() {
         val msg = when {
             verifiedCmsUrl.isNotEmpty() -> "已识别 CMS 采集接口，可直接免 WebView 搜片 (${latency}ms$profileSuffix)"
             streams.isNotEmpty() -> "已提取规则并发现 ${streams.size} 条媒体流 (${latency}ms$profileSuffix)"
+            detectedDynamicPlayer != null -> "已识别动态接口 ${detectedDynamicPlayer.optString("endpoint")} (${latency}ms$profileSuffix)"
             hasCf -> "${NativeKeystoreAndBrainEngine.formatHttpBlockError(httpCode.takeIf { it > 0 } ?: 403, true)} (${latency}ms)"
             extractedOk -> "已识别 $cmsType 规则模板 (${latency}ms$profileSuffix)"
             httpCode == 403 || httpCode == 406 || httpCode == 412 ->
@@ -4332,6 +4597,7 @@ class $className : MainAPI() {
             ruleCount = ruleCount,
             message = msg,
             siteJson = siteJson,
+            dynamicPlayer = detectedDynamicPlayer,
         )
     }
 
@@ -4417,7 +4683,20 @@ class $className : MainAPI() {
                     recObj.put("searchVerified", r.cmsApiUrl.isNotEmpty() || r.searchUrlTemplate.isNotEmpty())
                     recObj.put("useProxy", useProxy)
                     recObj.put("updatedAt", nowIso)
+                    recObj.put("lastVerifiedAt", nowIso)
+                    recObj.put("successCount", recObj.optInt("successCount", 0) + 1)
                     if (r.cmsApiUrl.isNotEmpty()) recObj.put("cmsApiUrl", r.cmsApiUrl)
+                    val memLocked = recObj.optBoolean("searchTemplateLocked", false)
+                    if (r.searchUrlTemplate.isNotEmpty() && !memLocked) {
+                        recObj.put("searchUrlTemplate", r.searchUrlTemplate)
+                    }
+                    if (r.dynamicPlayer != null) {
+                        recObj.put("dynamicPlayer", JSONObject(r.dynamicPlayer.toString()))
+                    }
+                    val homeFromSite = r.siteJson?.optString("homePageUrl", "").orEmpty().trim()
+                    if (homeFromSite.isNotEmpty() && recObj.optString("homePageUrl", "").isBlank()) {
+                        recObj.put("homePageUrl", homeFromSite)
+                    }
                     existingMemMap[hKey] = recObj
                     memorySaved++
                 }
@@ -6177,6 +6456,10 @@ class $className : MainAPI() {
                 rulesObj?.optBoolean("trailerOnly", false) == true ||
                 playbackNote.contains("样片")
             )
+        val homePageUrl = normalizeHomePageUrl(s.optString("homePageUrl", ""), baseUrl)
+        val searchTemplateLocked = s.optBoolean("searchTemplateLocked", false)
+        val dynamicPlayerEndpoint = s.optJSONObject("dynamicPlayer")?.optString("endpoint", "").orEmpty().trim()
+        val effectiveSearchTpl = s.optString("searchUrlTemplate", "").trim().ifBlank { searchTpl }
         return NativeSiteItem(
             id = s.optString("id", "site-$wsIndex-$siteIndex").ifBlank { "site-$wsIndex-$siteIndex" },
             name = name,
@@ -6192,6 +6475,10 @@ class $className : MainAPI() {
             cmsApiUrl = cmsApiUrl,
             searchVerified = searchVerified,
             playbackTrailerOnly = playbackTrailerOnly,
+            homePageUrl = homePageUrl,
+            searchTemplateLocked = searchTemplateLocked,
+            dynamicPlayerEndpoint = dynamicPlayerEndpoint,
+            searchUrlTemplate = effectiveSearchTpl,
         )
     }
 
@@ -6308,6 +6595,11 @@ class $className : MainAPI() {
                 if (host.isBlank()) continue
                 val siteName = obj.optString("siteName", host).ifBlank { host }
                 val category = obj.optString("category", "").trim()
+                val dynObj = obj.optJSONObject("dynamicPlayer")
+                val searchCfg = obj.optJSONObject("searchConfig")
+                val memSearchTpl = obj.optString("searchUrlTemplate", "").trim()
+                    .ifBlank { obj.optJSONObject("rules")?.optString("searchUrlTemplate", "").orEmpty().trim() }
+                val memMethod = searchCfg?.optString("method", "GET").orEmpty().ifBlank { "GET" }.uppercase(Locale.US)
                 list.add(
                     NativeMemoryItem(
                         host = host,
@@ -6319,8 +6611,17 @@ class $className : MainAPI() {
                         searchVerified = obj.optBoolean("searchVerified", false) ||
                             obj.optString("searchStatus", "").equals("ok", ignoreCase = true),
                         updatedAt = obj.optString("updatedAt", "").trim(),
-                        searchBlob = "$siteName $host $category".lowercase(Locale.US),
+                        searchBlob = "$siteName $host $category $memSearchTpl".lowercase(Locale.US),
                         rawJson = obj,
+                        successCount = obj.optInt("successCount", 0).coerceAtLeast(0),
+                        lastVerifiedAt = obj.optString("lastVerifiedAt", "").trim().ifBlank { obj.optString("updatedAt", "").trim() },
+                        searchUrlTemplate = memSearchTpl,
+                        searchMethod = memMethod,
+                        dynamicPlayerEndpoint = dynObj?.optString("endpoint", "").orEmpty().trim(),
+                        dynamicPlayerMethod = dynObj?.optString("method", "POST").orEmpty().ifBlank { "POST" }.uppercase(Locale.US),
+                        dynamicPlayerEncryption = dynObj?.optString("encryption", "").orEmpty().trim(),
+                        homePageUrl = obj.optString("homePageUrl", "").trim(),
+                        searchTemplateLocked = obj.optBoolean("searchTemplateLocked", false),
                     )
                 )
             }
@@ -7808,11 +8109,21 @@ class $className : MainAPI() {
                         if (!site.host.equals(cleanHost, ignoreCase = true)) site
                         else {
                             val copy = copyJsonObject(site.rawJson)
+                            val siteLocked = copy.optBoolean("searchTemplateLocked", false)
                             copy.put("useProxy", memory.useProxy)
                             if (memory.playableVerified) copy.put("playableVerified", true)
                             if (memory.searchVerified) copy.put("searchVerified", true)
                             memory.rawJson.optString("cmsApiUrl", "").trim().takeIf { it.isNotEmpty() }?.let { copy.put("cmsApiUrl", it) }
-                            memory.rawJson.optString("searchUrlTemplate", "").trim().takeIf { it.isNotEmpty() }?.let { copy.put("searchUrlTemplate", it) }
+                            if (!siteLocked) {
+                                memory.rawJson.optString("searchUrlTemplate", "").trim().takeIf { it.isNotEmpty() }?.let { copy.put("searchUrlTemplate", it) }
+                                if (memory.searchTemplateLocked) copy.put("searchTemplateLocked", true)
+                            }
+                            if (copy.optString("homePageUrl", "").isBlank()) {
+                                memory.homePageUrl.takeIf { it.isNotEmpty() }?.let { copy.put("homePageUrl", it) }
+                            }
+                            memory.rawJson.optJSONObject("dynamicPlayer")?.let {
+                                copy.put("dynamicPlayer", JSONObject(it.toString()))
+                            }
                             memory.rawJson.optJSONArray("ignoredStreamHosts")?.let { copy.put("ignoredStreamHosts", it) }
                             memory.rawJson.opt("rules")?.let { copy.put("rules", it) }
                             copy.put("updatedAt", nowIso)
@@ -8855,6 +9166,9 @@ class $className : MainAPI() {
         keyword: String,
         useProxy: Boolean,
         customSearchTemplate: String = "",
+        homePageUrl: String = "",
+        searchTemplateLocked: Boolean = false,
+        dynamicPlayerEndpoint: String? = null,
     ): NativeVodSearchResult {
         val base = normalizeHttpUrlInput(rawBaseUrl)
         if (base.isEmpty()) return NativeVodSearchResult(ok = false, message = "无效站点地址")
@@ -8865,23 +9179,30 @@ class $className : MainAPI() {
         } catch (_: Throwable) {
             base.trimEnd('/')
         }
+        val effectiveHome = normalizeHomePageUrl(homePageUrl, origin).ifBlank { base }
         val cleanKw = keyword.trim()
         val encoded = Uri.encode(cleanKw)
         val candidates = ArrayList<String>(6)
         if (cleanKw.isNotEmpty()) {
-            if (customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{keyword}")) {
+            val hasCustomTpl = customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{keyword}") || customSearchTemplate.contains("{query}")
+            if (hasCustomTpl) {
                 val built = customSearchTemplate
                     .replace("{q}", encoded)
                     .replace("{keyword}", encoded)
+                    .replace("{query}", encoded)
                 val abs = resolveRelativeHttpUrl(origin, built)
                 if (abs.isNotEmpty()) candidates.add(abs)
             }
-            candidates.add("$origin/vodsearch/-------------.html?wd=$encoded")
-            candidates.add("$origin/index.php/vod/search.html?wd=$encoded")
-            candidates.add("$origin/search.php?searchword=$encoded")
-            candidates.add("$origin/?s=$encoded")
+            if (!(searchTemplateLocked && hasCustomTpl)) {
+                candidates.add("$origin/vodsearch/-------------.html?wd=$encoded")
+                candidates.add("$origin/index.php/vod/search.html?wd=$encoded")
+                candidates.add("$origin/search.php?searchword=$encoded")
+                candidates.add("$origin/?s=$encoded")
+                if (effectiveHome != origin && effectiveHome != base) candidates.add(effectiveHome)
+            }
         } else {
-            candidates.add(base)
+            candidates.add(effectiveHome)
+            if (effectiveHome != base) candidates.add(base)
         }
 
         val t0 = System.currentTimeMillis()
@@ -9155,7 +9476,7 @@ class $className : MainAPI() {
 
         val preferSilentSniff = NativeSilentSniffAndAdblockEngine.shouldPreferDirectSilentSniff(
             requiresWebView = sawSpaShell,
-            dynamicPlayerEndpoint = null,
+            dynamicPlayerEndpoint = dynamicPlayerEndpoint,
         )
         val hint = when {
             preferSilentSniff -> "HTML/SSR 未命中（检测到 SPA 空壳，建议直接走静默嗅探或内置浏览器抓取）"
@@ -9231,14 +9552,28 @@ class $className : MainAPI() {
                 )
             }
 
+            val primaryPoster = item.posterUrl.ifBlank { ssrEnrich?.posterUrl ?: metaImg }
+            val fallbackPosters = NativePosterLoader.extractPosterCandidatesFromHtml(html, finalUrl)
+                .filter { it.isNotBlank() && !it.equals(primaryPoster, ignoreCase = true) }
+                .take(4)
+            val extractedReleaseDate =
+                Regex("\"(?:datePublished|uploadDate|releaseDate)\"\\s*:\\s*\"([^\"]{4,32})\"", RegexOption.IGNORE_CASE)
+                    .find(html)?.groupValues?.getOrNull(1)?.trim()
+                    ?: Regex("<meta[^>]+(?:property|name)=['\"](?:article:published_time|video:release_date|og:video:release_date)['\"][^>]+content=['\"]([^'\"]{4,32})['\"]", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)?.trim()
+                    ?: Regex("(?:发行(?:日期|时间)?|上映(?:日期|时间)?|配信開始日|配信日|Release\\s*Date)\\s*[:：]?\\s*(?:</[^>]+>\\s*)*([0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?)", RegexOption.IGNORE_CASE)
+                        .find(html)?.groupValues?.getOrNull(1)?.trim()
+                    ?: ""
             item.copy(
-                posterUrl = item.posterUrl.ifBlank { ssrEnrich?.posterUrl ?: metaImg },
+                posterUrl = primaryPoster,
                 plot = item.plot.ifBlank { ssrEnrich?.plot ?: metaDesc },
                 director = item.director.ifBlank { ssrEnrich?.director ?: "" },
                 actors = item.actors.ifBlank { ssrEnrich?.actors ?: "" },
                 score = item.score.ifBlank { ssrEnrich?.score ?: "" },
                 year = item.year.ifBlank { ssrEnrich?.year ?: "" },
                 playLines = newLines,
+                posterFallbacks = if (fallbackPosters.isNotEmpty()) fallbackPosters else item.posterFallbacks,
+                releaseDate = item.releaseDate.ifBlank { extractedReleaseDate.take(24) },
             )
         } catch (_: Throwable) {
             item

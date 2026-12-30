@@ -374,7 +374,7 @@ object NativePosterLoader {
         coroutineScope {
             for ((rawUrl, referer, useProxy) in items) {
                 val url = rawUrl.trim()
-                if (!isAllowedHttpUrl(url)) continue
+                if (!isAllowedHttpUrl(url) || isPlaceholderPosterUrl(url)) continue
                 if (memoryCache.get(buildCacheKey(url, targetDim)) != null) continue
                 if (isRecentlyFailed(url)) continue
                 launch(Dispatchers.IO) {
@@ -422,6 +422,7 @@ object NativePosterLoader {
         useProxy: Boolean = false,
         maxDimPx: Int = 280,
         detailUrl: String = "",
+        onPosterRecovered: ((String) -> Unit)? = null,
     ): ImageBitmap? {
         val url = rawUrl.trim()
         val targetDim = maxDimPx.coerceIn(64, 640)
@@ -434,14 +435,14 @@ object NativePosterLoader {
                 return decoded
             }
             if (detailUrl.isNotBlank()) {
-                return tryRecoverPosterFromDetail(context, "", detailUrl, referer, useProxy, targetDim)
+                return tryRecoverPosterFromDetail(context, "", detailUrl, referer, useProxy, targetDim, onPosterRecovered)
             }
             return null
         }
         val cleanDetail = detailUrl.trim()
         if (!isAllowedHttpUrl(url) || isPlaceholderPosterUrl(url)) {
             if (isAllowedHttpUrl(cleanDetail)) {
-                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim)
+                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim, onPosterRecovered)
             }
             return null
         }
@@ -450,7 +451,7 @@ object NativePosterLoader {
         memoryCache.get(cacheKey)?.let { return it }
         if (isRecentlyFailed(url)) {
             if (isAllowedHttpUrl(cleanDetail)) {
-                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim)
+                return tryRecoverPosterFromDetail(context, url, cleanDetail, referer, useProxy, targetDim, onPosterRecovered)
             }
             return null
         }
@@ -484,7 +485,7 @@ object NativePosterLoader {
             } else {
                 failedCache.put(url, System.currentTimeMillis())
                 if (isAllowedHttpUrl(cleanDetail)) {
-                    val recovered = tryRecoverPosterFromDetail(appCtx, url, cleanDetail, referer, useProxy, targetDim)
+                    val recovered = tryRecoverPosterFromDetail(appCtx, url, cleanDetail, referer, useProxy, targetDim, onPosterRecovered)
                     if (recovered != null) {
                         memoryCache.put(cacheKey, recovered)
                         result = recovered
@@ -507,6 +508,7 @@ object NativePosterLoader {
         referer: String,
         useProxy: Boolean,
         targetDim: Int,
+        onPosterRecovered: ((String) -> Unit)? = null,
     ): ImageBitmap? {
         val candidates = recoverPosterCandidatesFromDetailPage(detailUrl, useProxy)
         if (candidates.isEmpty()) return null
@@ -515,13 +517,17 @@ object NativePosterLoader {
         for (cand in candidates) {
             if (cand == failedUrl || isRecentlyFailed(cand)) continue
             val candKey = buildCacheKey(cand, targetDim)
-            memoryCache.get(candKey)?.let { return it }
+            memoryCache.get(candKey)?.let {
+                onPosterRecovered?.invoke(cand)
+                return it
+            }
             val bmp = withContext(Dispatchers.IO) {
                 fetchOrReadPoster(appCtx, cand, effectiveReferer, useProxy, targetDim)
             }
             if (bmp != null) {
                 memoryCache.put(candKey, bmp)
                 failedCache.remove(cand)
+                onPosterRecovered?.invoke(cand)
                 return bmp
             } else {
                 failedCache.put(cand, System.currentTimeMillis())
@@ -755,6 +761,7 @@ fun rememberRemotePoster(
     useProxy: Boolean = false,
     maxDimPx: Int = 280,
     detailUrl: String = "",
+    onPosterRecovered: ((String) -> Unit)? = null,
 ): ImageBitmap? {
     val context = LocalContext.current
     val cleanUrl = remember(url) { url.trim() }
@@ -778,6 +785,7 @@ fun rememberRemotePoster(
                 useProxy = useProxy,
                 maxDimPx = maxDimPx,
                 detailUrl = cleanDetail,
+                onPosterRecovered = onPosterRecovered,
             )
         }
     }

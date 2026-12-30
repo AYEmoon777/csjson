@@ -718,6 +718,9 @@ object NativeAutoPipelineSingleEngine {
                     keyword = effectiveQuery,
                     useProxy = useProxy,
                     customSearchTemplate = searchTpl,
+                    homePageUrl = siteJson?.optString("homePageUrl", "").orEmpty(),
+                    searchTemplateLocked = siteJson?.optBoolean("searchTemplateLocked", false) == true,
+                    dynamicPlayerEndpoint = siteJson?.optJSONObject("dynamicPlayer")?.optString("endpoint", ""),
                 )
                 if (htmlSearch.ok && htmlSearch.items.isNotEmpty()) {
                     searchVerified = true

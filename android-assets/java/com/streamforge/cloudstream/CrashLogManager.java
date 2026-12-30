@@ -128,6 +128,21 @@ public final class CrashLogManager {
         recordEntry(ctx, source, level, safeTitle, message, stack, threadName);
     }
 
+    private static boolean isIgnorableNoise(String source, String level, String title, String message) {
+        if ("fatal".equalsIgnoreCase(level) || "native_crash".equalsIgnoreCase(source)) {
+            return false;
+        }
+        String combined = ((title != null ? title : "") + " " + (message != null ? message : "")).toLowerCase(Locale.US);
+        if (combined.contains("resizeobserver loop") ||
+                combined.contains("script error") ||
+                combined.contains("non-error promise rejection") ||
+                combined.contains("aborterror") ||
+                combined.contains("the user aborted a request")) {
+            return true;
+        }
+        return false;
+    }
+
     public static void recordEntry(
             Context context,
             String source,
@@ -139,6 +154,9 @@ public final class CrashLogManager {
     ) {
         Context ctx = context != null ? context.getApplicationContext() : sAppContext;
         if (ctx == null) return;
+        String safeSource = source != null && !source.isEmpty() ? source : "native_crash";
+        String safeLevel = level != null && !level.isEmpty() ? level : "fatal";
+        if (isIgnorableNoise(safeSource, safeLevel, title, message)) return;
         synchronized (LOCK) {
             try {
                 JSONArray existing = readArrayUnsafe(ctx);
