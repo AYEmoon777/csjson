@@ -3589,6 +3589,12 @@ object NativeStore {
             put("syncStrategy", pPrefs.syncStrategy)
         }
 
+        val histArr = JSONArray()
+        for (h in snap.watchHistory) histArr.put(h.rawJson)
+        val tagColorsObj = JSONObject()
+        for ((k, v) in snap.tagColorMap) tagColorsObj.put(k, v)
+        val defExtPlayer = NativeExternalPlayerEngine.loadDefaultExternalPlayer(context)
+
         val iso = formatIsoUtc(System.currentTimeMillis())
 
         return JSONObject().apply {
@@ -3605,11 +3611,27 @@ object NativeStore {
                     put("repoCount", wsArr.length())
                     put("siteCount", siteCount)
                     put("memoryCount", memArr.length())
+                    put("historyCount", histArr.length())
                     put("favoritesCount", favArr.length())
                 }
             )
             put("workspaces", wsArr)
             put("memoryRecords", memArr)
+            put("watchHistory", histArr)
+            if (tagColorsObj.length() > 0) put("watchHistoryTagColors", tagColorsObj)
+            put("watchHistoryLayout", getWatchHistoryLayout(context))
+            put("searchPageSize", getSearchPageSize(context))
+            put("floatingPipWidthDp", FloatingPipService.getSavedPreferredWidthDp(context))
+            if (defExtPlayer != null) {
+                put(
+                    "defaultExternalPlayer",
+                    JSONObject().apply {
+                        put("packageName", defExtPlayer.packageName)
+                        put("label", defExtPlayer.label)
+                        put("isChooser", defExtPlayer.isChooser)
+                    }
+                )
+            }
             put("nativeFavorites", favArr)
             put("nativePlayerPrefs", prefsObj)
         }.toString(2)
@@ -3676,12 +3698,23 @@ object NativeStore {
                         )
                     }
                     writeText(File(storeDir, FILE_WORKSPACES), outWs.toString())
-                    val firstId = outWs.optJSONObject(0)?.optString("id", "") ?: ""
-                    if (firstId.isNotBlank()) {
+                    val wantedActiveRepo = root.optString("activeWorkspaceGithubRepoName", "").trim()
+                    var matchedActiveId = ""
+                    if (wantedActiveRepo.isNotEmpty()) {
+                        for (i in 0 until outWs.length()) {
+                            val obj = outWs.optJSONObject(i) ?: continue
+                            if (obj.optString("githubRepoName", "").trim().equals(wantedActiveRepo, ignoreCase = true)) {
+                                matchedActiveId = obj.optString("id", "")
+                                break
+                            }
+                        }
+                    }
+                    val activeIdToSave = matchedActiveId.ifBlank { outWs.optJSONObject(0)?.optString("id", "") ?: "" }
+                    if (activeIdToSave.isNotBlank()) {
                         context.applicationContext
                             .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                             .edit()
-                            .putString(KEY_ACTIVE_WS, firstId)
+                            .putString(KEY_ACTIVE_WS, activeIdToSave)
                             .apply()
                     }
                 }
@@ -3763,6 +3796,74 @@ object NativeStore {
                         ),
                     )
                     importedPrefs = true
+                }
+
+                val tagColorsInput = root.optJSONObject("watchHistoryTagColors")
+                if (tagColorsInput != null && tagColorsInput.length() > 0) {
+                    val tagFile = File(storeDir, FILE_TAG_COLORS)
+                    val mergedColors = JSONObject()
+                    try {
+                        if (tagFile.exists()) {
+                            val oldObj = JSONObject(tagFile.readText(Charsets.UTF_8))
+                            val ok = oldObj.keys()
+                            while (ok.hasNext()) {
+                                val k = ok.next()
+                                mergedColors.put(k, oldObj.optInt(k, 0))
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                    val nk = tagColorsInput.keys()
+                    while (nk.hasNext()) {
+                        val rawKey = nk.next()
+                        val k = normalizeTagName(rawKey).lowercase(Locale.US)
+                        val idx = tagColorsInput.optInt(rawKey, -1)
+                        if (k.isNotEmpty() && idx in TAG_PALETTE.indices) {
+                            mergedColors.put(k, idx)
+                        }
+                    }
+                    if (mergedColors.length() > 0) {
+                        writeText(tagFile, mergedColors.toString())
+                    }
+                }
+
+                val layoutInput = root.optString("watchHistoryLayout", "").trim()
+                if (layoutInput == "grid" || layoutInput == "large") {
+                    setWatchHistoryLayout(context, layoutInput)
+                }
+
+                if (root.has("searchPageSize")) {
+                    val sz = root.optInt("searchPageSize", 0)
+                    if (sz > 0) {
+                        saveSearchPageSize(context, sz)
+                        importedPrefs = true
+                    }
+                }
+
+                if (root.has("floatingPipWidthDp")) {
+                    val wDp = root.optInt("floatingPipWidthDp", 0)
+                    if (wDp >= 164) {
+                        FloatingPipService.savePreferredWidthDp(context, wDp)
+                        importedPrefs = true
+                    }
+                }
+
+                val extPlayerObj = root.optJSONObject("defaultExternalPlayer")
+                if (extPlayerObj != null) {
+                    val pkg = extPlayerObj.optString("packageName", "").trim()
+                    val lbl = extPlayerObj.optString("label", "").trim()
+                    if (pkg.isNotEmpty() && lbl.isNotEmpty()) {
+                        NativeExternalPlayerEngine.saveDefaultExternalPlayer(
+                            context,
+                            NativeExternalPlayerApp(
+                                packageName = pkg,
+                                label = lbl,
+                                installed = true,
+                                isChooser = extPlayerObj.optBoolean("isChooser", false),
+                            ),
+                        )
+                        importedPrefs = true
+                    }
                 }
 
                 cachedSnapshot = null
@@ -10791,11 +10892,20 @@ class $className : MainAPI() {
                 )
             }
             root.put("workspaces", wsArr)
+            snap.activeWorkspace?.githubRepoName?.takeIf { it.isNotBlank() }?.let {
+                root.put("activeWorkspaceGithubRepoName", it)
+            }
         }
         if (sel.history) {
             val histArr = JSONArray()
             for (h in snap.watchHistory) histArr.put(h.rawJson)
             root.put("watchHistory", histArr)
+            if (snap.tagColorMap.isNotEmpty()) {
+                val tc = JSONObject()
+                for ((k, v) in snap.tagColorMap) tc.put(k, v)
+                root.put("watchHistoryTagColors", tc)
+            }
+            root.put("watchHistoryLayout", getWatchHistoryLayout(context))
         }
         if (sel.memory) {
             val memArr = JSONArray()
@@ -10870,6 +10980,18 @@ class $className : MainAPI() {
                     put("syncStrategy", pp.syncStrategy)
                 }
             )
+            root.put("searchPageSize", getSearchPageSize(context))
+            root.put("floatingPipWidthDp", FloatingPipService.getSavedPreferredWidthDp(context))
+            NativeExternalPlayerEngine.loadDefaultExternalPlayer(context)?.let { ext ->
+                root.put(
+                    "defaultExternalPlayer",
+                    JSONObject().apply {
+                        put("packageName", ext.packageName)
+                        put("label", ext.label)
+                        put("isChooser", ext.isChooser)
+                    }
+                )
+            }
         }
         return root.toString(2)
     }
@@ -10884,17 +11006,29 @@ class $className : MainAPI() {
             val filtered = JSONObject().apply {
                 put("schemaVersion", src.optInt("schemaVersion", 2))
                 put("app", src.optString("app", "CloudStreamForge"))
-                if (sel.workspaces && src.has("workspaces")) put("workspaces", src.opt("workspaces"))
+                if (sel.workspaces) {
+                    if (src.has("workspaces")) put("workspaces", src.opt("workspaces"))
+                    if (src.has("activeWorkspaceGithubRepoName")) {
+                        put("activeWorkspaceGithubRepoName", src.opt("activeWorkspaceGithubRepoName"))
+                    }
+                }
                 if (sel.history) {
                     if (src.has("watchHistory")) put("watchHistory", src.opt("watchHistory"))
                     else if (src.has("items")) put("watchHistory", src.opt("items"))
+                    if (src.has("watchHistoryTagColors")) put("watchHistoryTagColors", src.opt("watchHistoryTagColors"))
+                    if (src.has("watchHistoryLayout")) put("watchHistoryLayout", src.opt("watchHistoryLayout"))
                 }
                 if (sel.memory) {
                     if (src.has("memoryRecords")) put("memoryRecords", src.opt("memoryRecords"))
                     else if (src.has("records")) put("memoryRecords", src.opt("records"))
                 }
                 if (sel.favorites && src.has("nativeFavorites")) put("nativeFavorites", src.opt("nativeFavorites"))
-                if (sel.playerPrefs && src.has("nativePlayerPrefs")) put("nativePlayerPrefs", src.opt("nativePlayerPrefs"))
+                if (sel.playerPrefs) {
+                    if (src.has("nativePlayerPrefs")) put("nativePlayerPrefs", src.opt("nativePlayerPrefs"))
+                    if (src.has("searchPageSize")) put("searchPageSize", src.opt("searchPageSize"))
+                    if (src.has("floatingPipWidthDp")) put("floatingPipWidthDp", src.opt("floatingPipWidthDp"))
+                    if (src.has("defaultExternalPlayer")) put("defaultExternalPlayer", src.opt("defaultExternalPlayer"))
+                }
             }
             var proxyRestored = false
             if (sel.proxy) {

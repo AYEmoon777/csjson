@@ -248,6 +248,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val syncOffsetMsState = mutableIntStateOf(0)
     private val playbackSpeedState = mutableFloatStateOf(1.0f)
     private val aspectModeState = mutableStateOf("fit")
+    private val orientationLockModeState = mutableStateOf("auto")
     private val introSkipSecState = mutableIntStateOf(85)
     private var audioManager: AudioManager? = null
 
@@ -633,6 +634,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
                             engineStatusState.value = "无法打开模型管理：${t.message ?: t.javaClass.simpleName}"
                         }
                     },
+                    orientationLockMode = orientationLockModeState.value,
                     onToggleOrientation = { toggleScreenOrientation() },
                     onEnterPip = { enterSystemPip() },
                     onClose = { finishWithResult() },
@@ -667,11 +669,16 @@ class NativeComposePlayerActivity : ComponentActivity() {
     }
 
     private fun toggleScreenOrientation() {
-        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        requestedOrientation = if (isLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val nextMode = when (orientationLockModeState.value) {
+            "auto" -> "landscape"
+            "landscape" -> "portrait"
+            else -> "auto"
+        }
+        orientationLockModeState.value = nextMode
+        requestedOrientation = when (nextMode) {
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -734,15 +741,26 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val url = currentStreamUrl.trim()
         if (url.isEmpty()) return false
         return try {
+            val posMs = max(0L, exoPlayer?.currentPosition ?: 0L)
             exoPlayer?.pause()
-            val mime = if (currentIsHls) "application/x-mpegURL" else "video/*"
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(Uri.parse(url), mime)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(Intent.createChooser(viewIntent, "选择外部播放器"))
-            NativeStore.appendLog("INFO", "PLAYER", "调用外部播放器打开流")
-            true
+            val defPlayer = NativeExternalPlayerEngine.loadDefaultExternalPlayer(this)
+            val targetPkg = defPlayer?.packageName ?: NativeExternalPlayerEngine.SYSTEM_PLAYER_CHOOSER_PKG
+            val needTunnel = currentCookie.isNotBlank() || currentReferer.isNotBlank() || currentUseProxy
+            val (ok, msg) = NativeExternalPlayerEngine.launchExternalPlayer(
+                context = this,
+                streamUrl = url,
+                title = currentTitleState.value,
+                isHls = currentIsHls,
+                packageName = targetPkg,
+                referer = currentReferer,
+                userAgent = currentUserAgent,
+                cookie = currentCookie,
+                positionMs = posMs,
+                useLocalProxyTunnel = needTunnel,
+                useProxy = currentUseProxy,
+            )
+            NativeStore.appendLog("INFO", "PLAYER", "调用外部播放器($targetPkg)：$msg")
+            ok
         } catch (_: Throwable) {
             false
         }
@@ -763,6 +781,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
                 putExtra(FloatingPipService.EXTRA_STREAM_TYPE, if (currentIsHls) "hls" else "mp4")
                 putExtra(FloatingPipService.EXTRA_TITLE, currentTitleState.value)
                 putExtra(FloatingPipService.EXTRA_START_MS, posMs)
+                putExtra(FloatingPipService.EXTRA_WIDTH_DP, FloatingPipService.getSavedPreferredWidthDp(this@NativeComposePlayerActivity))
                 if (currentReferer.isNotBlank()) putExtra(FloatingPipService.EXTRA_REFERER, currentReferer)
                 if (currentUserAgent.isNotBlank()) putExtra(FloatingPipService.EXTRA_USER_AGENT, currentUserAgent)
                 if (currentCookie.isNotBlank()) putExtra(FloatingPipService.EXTRA_COOKIE, currentCookie)
@@ -1138,6 +1157,7 @@ private fun NativeComposePlayerScreen(
     onVadModeChange: (String) -> Unit,
     onSyncOffsetChange: (Int) -> Unit,
     onOpenFullAsrCenter: () -> Unit,
+    orientationLockMode: String = "auto",
     onToggleOrientation: () -> Unit,
     onEnterPip: () -> Unit,
     onClose: () -> Unit,
@@ -1996,8 +2016,22 @@ private fun NativeComposePlayerScreen(
                             Text("画中画", color = Color(0xFFE2E8F0))
                         }
                     }
-                    TextButton(onClick = onToggleOrientation) {
-                        Text("旋转", color = Color(0xFFE2E8F0))
+                    TextButton(
+                        onClick = {
+                            onToggleOrientation()
+                            seekToast = when (orientationLockMode) {
+                                "auto" -> "已锁定横屏"
+                                "landscape" -> "已锁定竖屏"
+                                else -> "已恢复自动旋转"
+                            }
+                        },
+                    ) {
+                        val orientLabel = when (orientationLockMode) {
+                            "landscape" -> "横屏"
+                            "portrait" -> "竖屏"
+                            else -> "自动"
+                        }
+                        Text(orientLabel, color = Color(0xFFE2E8F0))
                     }
                     TextButton(
                         onClick = {

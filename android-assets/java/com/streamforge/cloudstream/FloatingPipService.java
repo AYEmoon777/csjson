@@ -188,11 +188,64 @@ public class FloatingPipService extends Service {
     public static final String EXTRA_USE_PROXY = "extra_use_proxy";
 
     private static final String CHANNEL_ID = "floating_pip_channel";
+    private static final String PREFS_PIP_GEOMETRY = "streamforge_pip_prefs";
+    private static final String KEY_PREFERRED_WIDTH_DP = "sf_pip_preferred_width";
+    private static final int DEFAULT_WIDTH_DP = 250;
     private static final int NOTIFICATION_ID = 43021;
     private static final int MIN_WIDTH_DP = 164;
+    private static final int MAX_PREF_WIDTH_DP = 480;
     private static final int SAFE_MARGIN_DP = 10;
     private static final long HUD_AUTO_HIDE_MS = 2800L;
     private static final long WARMUP_WATCHDOG_MS = 22000L;
+
+    public static int getSavedPreferredWidthDp(Context context) {
+        if (context == null) return DEFAULT_WIDTH_DP;
+        try {
+            int saved = context.getApplicationContext()
+                    .getSharedPreferences(PREFS_PIP_GEOMETRY, Context.MODE_PRIVATE)
+                    .getInt(KEY_PREFERRED_WIDTH_DP, DEFAULT_WIDTH_DP);
+            return Math.max(MIN_WIDTH_DP, Math.min(MAX_PREF_WIDTH_DP, saved));
+        } catch (Throwable ignored) {
+            return DEFAULT_WIDTH_DP;
+        }
+    }
+
+    public static void savePreferredWidthDp(Context context, int widthDp) {
+        if (context == null || widthDp <= 0) return;
+        try {
+            int clamped = Math.max(MIN_WIDTH_DP, Math.min(MAX_PREF_WIDTH_DP, widthDp));
+            context.getApplicationContext()
+                    .getSharedPreferences(PREFS_PIP_GEOMETRY, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_PREFERRED_WIDTH_DP, clamped)
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static long readLongExtraCompat(Intent intent, String key, long fallback) {
+        if (intent == null || !intent.hasExtra(key)) return fallback;
+        try {
+            android.os.Bundle extras = intent.getExtras();
+            if (extras != null && extras.containsKey(key)) {
+                Object raw = extras.get(key);
+                if (raw instanceof Number) {
+                    return ((Number) raw).longValue();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            long v = intent.getLongExtra(key, Long.MIN_VALUE);
+            if (v != Long.MIN_VALUE) return v;
+        } catch (Throwable ignored) {
+        }
+        try {
+            return intent.getIntExtra(key, (int) fallback);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
     private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
     private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
     private static final Pattern RANGE_BYTES_PATTERN = Pattern.compile("bytes\\s*=\\s*(\\d+)-(\\d*)", Pattern.CASE_INSENSITIVE);
@@ -1149,7 +1202,8 @@ public class FloatingPipService extends Service {
         if (ACTION_REVEAL.equals(intent.getAction())) {
             boolean hasMuted = intent.hasExtra(EXTRA_MUTED);
             boolean mutedVal = intent.getBooleanExtra(EXTRA_MUTED, isMuted);
-            int syncMs = intent.getIntExtra(EXTRA_START_MS, -1);
+            long syncMsLong = readLongExtraCompat(intent, EXTRA_START_MS, -1L);
+            int syncMs = syncMsLong < 0L ? -1 : (int) Math.min((long) Integer.MAX_VALUE, syncMsLong);
             boolean skipSeek = intent.getBooleanExtra(EXTRA_SKIP_SEEK, false);
             long launchSeq = intent.getLongExtra(EXTRA_LAUNCH_SEQ, 0L);
             revealFromWarmupInternal(hasMuted, mutedVal, syncMs, skipSeek, launchSeq);
@@ -1200,8 +1254,11 @@ public class FloatingPipService extends Service {
         String title = intent.getStringExtra(EXTRA_TITLE);
         String nextTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "悬浮试播";
         boolean nextMuted = intent.getBooleanExtra(EXTRA_MUTED, false);
-        long startMs = Math.max(0L, intent.getIntExtra(EXTRA_START_MS, 0));
-        int requestedWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 250);
+        long startMs = Math.max(0L, readLongExtraCompat(intent, EXTRA_START_MS, 0L));
+        int explicitWidthDp = intent.getIntExtra(EXTRA_WIDTH_DP, 0);
+        int requestedWidthDp = explicitWidthDp >= MIN_WIDTH_DP
+                ? Math.min(MAX_PREF_WIDTH_DP, explicitWidthDp)
+                : getSavedPreferredWidthDp(this);
         String requestedMode = intent.getStringExtra(EXTRA_MODE);
         boolean startDocked = MODE_DOCKED.equals(requestedMode);
         boolean nextAllowDock = intent.getBooleanExtra(EXTRA_ALLOW_DOCK_MODE, startDocked);
@@ -3823,6 +3880,11 @@ public class FloatingPipService extends Service {
                 applyOverlayWidth(nextW, centerX - nextW / 2, wmParams.y);
                 return true;
             }
+
+            @Override
+            public void onScaleEnd(ScaleGestureDetector detector) {
+                persistCurrentOverlayWidthDp();
+            }
         });
         attachVideoTouchListener(rootView);
 
@@ -4264,6 +4326,7 @@ public class FloatingPipService extends Service {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        persistCurrentOverlayWidthDp();
                         scheduleHudAutoHide();
                         return true;
                     default:
@@ -4271,6 +4334,16 @@ public class FloatingPipService extends Service {
                 }
             }
         });
+    }
+
+    private void persistCurrentOverlayWidthDp() {
+        if (isDockedMode || currentWidthPx <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0f) return;
+        int widthDp = Math.round(currentWidthPx / density);
+        if (widthDp >= MIN_WIDTH_DP) {
+            savePreferredWidthDp(this, widthDp);
+        }
     }
 
     private void cyclePresetSizeAnimated() {
@@ -4287,6 +4360,7 @@ public class FloatingPipService extends Service {
         final int endW = Math.max(dp(MIN_WIDTH_DP), Math.min(getMaxAllowedWidthPx(), dp(nextDp)));
         final int rightEdge = wmParams.x + currentWidthPx;
         final int fixedY = wmParams.y;
+        savePreferredWidthDp(this, nextDp);
 
         cancelSizeAnimator();
         sizeAnimator = ValueAnimator.ofInt(startW, endW);
