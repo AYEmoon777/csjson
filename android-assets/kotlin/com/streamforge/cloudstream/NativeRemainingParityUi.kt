@@ -963,7 +963,7 @@ fun NativeFullRepoStudioDeliverablesDialog(
     val context = LocalContext.current
     var activeTab by remember(workspace.id) { mutableIntStateOf(3) } // default on Kotlin + Gradle
     var selectedSiteId by remember(workspace.id) { mutableStateOf(workspace.sites.firstOrNull()?.id.orEmpty()) }
-    var ktSubView by remember(workspace.id) { mutableIntStateOf(0) } // 0=Provider.kt, 1=Plugin.kt, 2=module build.gradle.kts, 3=root build.gradle.kts, 4=settings.gradle.kts
+    var ktSubView by remember(workspace.id) { mutableIntStateOf(0) } // 0=Provider source, 1=Plugin source, 2=module build gradle, 3=root build gradle, 4=settings gradle
 
     val selectedSite = remember(workspace.sites, selectedSiteId) {
         workspace.sites.firstOrNull { it.id == selectedSiteId } ?: workspace.sites.firstOrNull()

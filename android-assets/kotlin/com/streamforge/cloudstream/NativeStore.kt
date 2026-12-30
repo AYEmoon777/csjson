@@ -485,6 +485,8 @@ object NativeStore {
     private const val KEY_PLAYER_SUBTITLE_PREFS = "native_player_subtitle_prefs_v1"
     private const val KEY_DISMISSED_UPDATE_TAG = "dismissed_update_tag_v1"
     private const val KEY_GESTURE_MEMORY = "native_gesture_memory_v1"
+    private const val KEY_HISTORY_LAYOUT = "watch_history_layout_v1"
+    private const val KEY_GH_SYNC_PRIVATE = "github_cloud_sync_private_v1"
     private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
@@ -7453,6 +7455,477 @@ class $className : MainAPI() {
                 return msg to updated
             }
             return "当前源库已处于最优状态，无需调整" to snap
+        }
+    }
+
+    fun getWatchHistoryLayout(context: Context): String {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getString(KEY_HISTORY_LAYOUT, "large") ?: "large"
+        return if (raw == "grid") "grid" else "large"
+    }
+
+    fun setWatchHistoryLayout(context: Context, layout: String) {
+        val safe = if (layout == "grid") "grid" else "large"
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_HISTORY_LAYOUT, safe)
+            .apply()
+    }
+
+    fun getCloudSyncPrivatePref(context: Context): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getBoolean(KEY_GH_SYNC_PRIVATE, true)
+    }
+
+    fun setCloudSyncPrivatePref(context: Context, isPrivate: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_GH_SYNC_PRIVATE, isPrivate)
+            .apply()
+    }
+
+    fun updateCloudSyncSuccessMeta(context: Context, repoSlug: String, branch: String, nowMs: Long = System.currentTimeMillis()) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GH_SYNC_REPO, repoSlug.trim())
+            .putString(KEY_GH_SYNC_BRANCH, branch.trim().ifBlank { "main" })
+            .putLong(KEY_GH_LAST_CLOUD_SYNC, nowMs)
+            .apply()
+    }
+
+    fun upsertAutoPipelineSiteAndMemory(
+        context: Context,
+        workspaceId: String,
+        siteJson: JSONObject?,
+        memoryJson: JSONObject?,
+        autoSaveToWorkspace: Boolean,
+    ): NativeAppSnapshot {
+        synchronized(ioLock) {
+            var snap = loadSnapshot(context)
+            val nowIso = formatIsoUtc(System.currentTimeMillis())
+            if (memoryJson != null) {
+                val hKey = memoryJson.optString("host", "").ifBlank {
+                    extractHost(memoryJson.optString("domain", ""))
+                }.trim().lowercase(Locale.US)
+                if (hKey.isNotEmpty()) {
+                    val map = LinkedHashMap<String, JSONObject>(snap.memoryRecords.size + 1)
+                    for (m in snap.memoryRecords) {
+                        map[m.host.lowercase(Locale.US)] = copyJsonObject(m.rawJson)
+                    }
+                    val prev = map[hKey]
+                    val merged = if (prev != null) copyJsonObject(prev) else JSONObject()
+                    val itKeys = memoryJson.keys()
+                    while (itKeys.hasNext()) {
+                        val k = itKeys.next()
+                        val v = memoryJson.opt(k)
+                        if (v != null && v != JSONObject.NULL) {
+                            merged.put(k, v)
+                        }
+                    }
+                    merged.put("host", hKey)
+                    if (!merged.has("updatedAt")) merged.put("updatedAt", nowIso)
+                    map[hKey] = merged
+                    val outMem = JSONArray()
+                    map.values.forEach { outMem.put(it) }
+                    writeText(File(dir(context), FILE_MEMORY), outMem.toString())
+                }
+            }
+            if (autoSaveToWorkspace && workspaceId.isNotBlank() && siteJson != null) {
+                val wsIdx = snap.workspaces.indexOfFirst { it.id == workspaceId }
+                if (wsIdx >= 0) {
+                    val ws = snap.workspaces[wsIdx]
+                    val newUrl = siteJson.optString("baseUrl", siteJson.optString("url", "")).trim()
+                    val newHost = extractHost(newUrl).lowercase(Locale.US)
+                    val existingIdx = ws.sites.indexOfFirst { s ->
+                        (newUrl.isNotEmpty() && s.baseUrl.equals(newUrl, ignoreCase = true)) ||
+                            (newHost.isNotEmpty() && s.host.equals(newHost, ignoreCase = true))
+                    }
+                    val nextSites = if (existingIdx >= 0) {
+                        val old = ws.sites[existingIdx]
+                        val mergedJson = copyJsonObject(old.rawJson)
+                        val sKeys = siteJson.keys()
+                        while (sKeys.hasNext()) {
+                            val k = sKeys.next()
+                            if (k == "id") continue
+                            val v = siteJson.opt(k)
+                            if (v != null && v != JSONObject.NULL) {
+                                mergedJson.put(k, v)
+                            }
+                        }
+                        val updatedItem = parseSingleSiteItem(mergedJson, wsIdx, existingIdx)
+                        ws.sites.mapIndexed { idx, it -> if (idx == existingIdx) updatedItem else it }
+                    } else if (ws.sites.size < MAX_SITES_PER_WORKSPACE) {
+                        val addedItem = parseSingleSiteItem(copyJsonObject(siteJson), wsIdx, 0)
+                        listOf(addedItem) + ws.sites
+                    } else {
+                        ws.sites
+                    }
+                    val nextWorkspaces = snap.workspaces.mapIndexed { idx, item ->
+                        if (idx == wsIdx) item.copy(sites = nextSites) else item
+                    }
+                    persistWorkspacesFromSnapshot(context, nextWorkspaces)
+                }
+            }
+            cachedSnapshot = null
+            snap = loadSnapshot(context, forceReload = true)
+            return snap
+        }
+    }
+
+    data class NativeUnifiedRestoreOutcome(
+        val ok: Boolean,
+        val message: String,
+        val repoCount: Int = 0,
+        val siteCount: Int = 0,
+        val memoryCount: Int = 0,
+        val historyCount: Int = 0,
+        val favoritesCount: Int = 0,
+        val snapshot: NativeAppSnapshot? = null,
+    )
+
+    fun applyUnifiedRestoreBundle(
+        context: Context,
+        mode: String, // "merge" | "replace"
+        workspacesArray: JSONArray? = null,
+        selectedRepoKeys: Set<String>? = null,
+        activeWorkspaceGithubRepoName: String? = null,
+        memoryArray: JSONArray? = null,
+        historyArray: JSONArray? = null,
+        tagColorObj: JSONObject? = null,
+        favoritesArray: JSONArray? = null,
+        proxyObj: JSONObject? = null,
+        playerPrefsObj: JSONObject? = null,
+    ): NativeUnifiedRestoreOutcome {
+        val isReplace = mode == "replace"
+        synchronized(ioLock) {
+            return try {
+                val snap = loadSnapshot(context)
+                val storeDir = dir(context)
+                var restoredRepos = 0
+                var restoredSites = 0
+                var restoredMemories = 0
+                var restoredHistory = 0
+                var restoredFavorites = 0
+                var restoredProxy = false
+                var restoredPrefs = false
+
+                // 1) Workspaces (merge by githubRepoName/label or replace)
+                if (workspacesArray != null) {
+                    val incomingEntries = ArrayList<JSONObject>()
+                    for (i in 0 until workspacesArray.length()) {
+                        val obj = workspacesArray.optJSONObject(i) ?: continue
+                        val ghName = obj.optString("githubRepoName", "").trim()
+                        val wsId = obj.optString("id", "").trim()
+                        val label = obj.optString("label", "").trim()
+                        val keyMatch = selectedRepoKeys == null ||
+                            (ghName.isNotEmpty() && selectedRepoKeys.contains(ghName)) ||
+                            (wsId.isNotEmpty() && selectedRepoKeys.contains(wsId)) ||
+                            (label.isNotEmpty() && selectedRepoKeys.contains(label))
+                        if (!keyMatch) continue
+                        val sitesArr = obj.optJSONArray("sites") ?: JSONArray()
+                        val cleanObj = JSONObject().apply {
+                            put("id", wsId.ifBlank { "ws-" + UUID.randomUUID().toString().take(8) })
+                            put("label", label.ifBlank { "导入仓库 ${incomingEntries.size + 1}" })
+                            put("category", obj.optString("category", "综合影视").ifBlank { "综合影视" })
+                            put("githubRepoName", ghName.ifBlank { "cloudstream-custom-repo-${incomingEntries.size + 1}" })
+                            put("config", obj.optJSONObject("config") ?: JSONObject())
+                            put("sites", sitesArr)
+                        }
+                        incomingEntries.add(cleanObj)
+                    }
+
+                    if (incomingEntries.isNotEmpty() || isReplace) {
+                        val outArr = JSONArray()
+                        var nextActiveId = snap.activeWorkspaceId
+                        if (isReplace) {
+                            for (wsObj in incomingEntries) {
+                                val sitesArr = wsObj.optJSONArray("sites") ?: JSONArray()
+                                restoredRepos++
+                                restoredSites += sitesArr.length()
+                                outArr.put(wsObj)
+                                val gh = wsObj.optString("githubRepoName", "")
+                                if (!activeWorkspaceGithubRepoName.isNullOrBlank() && gh.equals(activeWorkspaceGithubRepoName, ignoreCase = true)) {
+                                    nextActiveId = wsObj.optString("id", "")
+                                }
+                            }
+                            if (outArr.length() > 0 && nextActiveId.isBlank()) {
+                                nextActiveId = outArr.optJSONObject(0)?.optString("id", "") ?: ""
+                            }
+                        } else {
+                            // Merge: start with existing workspaces cleanly
+                            val mergedList = ArrayList<JSONObject>(snap.workspaces.size + incomingEntries.size)
+                            for (existing in snap.workspaces) {
+                                mergedList.add(
+                                    copyJsonObject(existing.rawJson).apply {
+                                        val sArr = JSONArray()
+                                        existing.sites.forEach { sArr.put(it.rawJson) }
+                                        put("sites", sArr)
+                                    }
+                                )
+                            }
+                            for (inc in incomingEntries) {
+                                val incGh = inc.optString("githubRepoName", "").trim()
+                                val incLabel = inc.optString("label", "").trim()
+                                val incSites = inc.optJSONArray("sites") ?: JSONArray()
+                                val matchIdx = mergedList.indexOfFirst { cur ->
+                                    val cGh = cur.optString("githubRepoName", "").trim()
+                                    val cLbl = cur.optString("label", "").trim()
+                                    (incGh.isNotEmpty() && cGh.equals(incGh, ignoreCase = true)) ||
+                                        (incLabel.isNotEmpty() && cLbl.equals(incLabel, ignoreCase = true))
+                                }
+                                if (matchIdx >= 0) {
+                                    val targetObj = mergedList[matchIdx]
+                                    val curSites = targetObj.optJSONArray("sites") ?: JSONArray()
+                                    val seenUrls = HashSet<String>(curSites.length())
+                                    val combinedSites = JSONArray()
+                                    for (j in 0 until curSites.length()) {
+                                        val s = curSites.optJSONObject(j) ?: continue
+                                        val u = normalizeHttpUrlInput(s.optString("baseUrl", s.optString("url", ""))).lowercase(Locale.US)
+                                        if (u.isNotEmpty()) seenUrls.add(u)
+                                        combinedSites.put(s)
+                                    }
+                                    var addedHere = 0
+                                    for (j in 0 until incSites.length()) {
+                                        if (combinedSites.length() >= MAX_SITES_PER_WORKSPACE) break
+                                        val s = incSites.optJSONObject(j) ?: continue
+                                        val u = normalizeHttpUrlInput(s.optString("baseUrl", s.optString("url", ""))).lowercase(Locale.US)
+                                        if (u.isNotEmpty() && !seenUrls.add(u)) continue
+                                        combinedSites.put(s)
+                                        addedHere++
+                                    }
+                                    targetObj.put("sites", combinedSites)
+                                    restoredRepos++
+                                    restoredSites += addedHere
+                                } else {
+                                    mergedList.add(inc)
+                                    restoredRepos++
+                                    restoredSites += incSites.length()
+                                }
+                            }
+                            mergedList.forEach { outArr.put(it) }
+                        }
+                        if (outArr.length() > 0) {
+                            writeText(File(storeDir, FILE_WORKSPACES), outArr.toString())
+                            if (nextActiveId.isNotBlank()) {
+                                context.applicationContext
+                                    .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                                    .edit()
+                                    .putString(KEY_ACTIVE_WS, nextActiveId)
+                                    .apply()
+                            }
+                        }
+                    }
+                }
+
+                // 2) Memory records (merge by lowercase host / domain or replace)
+                if (memoryArray != null) {
+                    val outMem = JSONArray()
+                    if (isReplace) {
+                        for (i in 0 until memoryArray.length()) {
+                            val obj = memoryArray.optJSONObject(i) ?: continue
+                            val host = obj.optString("host", "").ifBlank { extractHost(obj.optString("domain", "")) }.trim().lowercase(Locale.US)
+                            if (host.isEmpty()) continue
+                            val copy = copyJsonObject(obj).put("host", host)
+                            outMem.put(copy)
+                            restoredMemories++
+                        }
+                    } else {
+                        val map = LinkedHashMap<String, JSONObject>(snap.memoryRecords.size + memoryArray.length())
+                        for (m in snap.memoryRecords) {
+                            map[m.host.lowercase(Locale.US)] = copyJsonObject(m.rawJson)
+                        }
+                        for (i in 0 until memoryArray.length()) {
+                            val obj = memoryArray.optJSONObject(i) ?: continue
+                            val host = obj.optString("host", "").ifBlank { extractHost(obj.optString("domain", "")) }.trim().lowercase(Locale.US)
+                            if (host.isEmpty()) continue
+                            val existing = map[host]
+                            if (existing == null) {
+                                map[host] = copyJsonObject(obj).put("host", host)
+                                restoredMemories++
+                            } else {
+                                val merged = copyJsonObject(existing)
+                                val incPlay = obj.optBoolean("playableVerified", obj.optBoolean("playbackVerified", false))
+                                val incSearch = obj.optBoolean("searchVerified", false)
+                                if (incPlay) merged.put("playableVerified", true)
+                                if (incSearch) merged.put("searchVerified", true)
+                                if (merged.optString("cmsApiUrl", "").isBlank() && obj.optString("cmsApiUrl", "").isNotBlank()) {
+                                    merged.put("cmsApiUrl", obj.optString("cmsApiUrl", ""))
+                                }
+                                if (merged.optString("searchUrlTemplate", "").isBlank() && obj.optString("searchUrlTemplate", "").isNotBlank()) {
+                                    merged.put("searchUrlTemplate", obj.optString("searchUrlTemplate", ""))
+                                }
+                                map[host] = merged
+                                restoredMemories++
+                            }
+                        }
+                        map.values.forEach { outMem.put(it) }
+                    }
+                    writeText(File(storeDir, FILE_MEMORY), outMem.toString())
+                }
+
+                // 3) Watch History (merge by key, preserving newer/longer progress + tag union)
+                if (historyArray != null) {
+                    val outHist = JSONArray()
+                    if (isReplace) {
+                        val cap = minOf(historyArray.length(), MAX_HISTORY_ITEMS)
+                        for (i in 0 until cap) {
+                            val obj = historyArray.optJSONObject(i) ?: continue
+                            outHist.put(obj)
+                            restoredHistory++
+                        }
+                    } else {
+                        val map = LinkedHashMap<String, JSONObject>(snap.watchHistory.size + historyArray.length())
+                        for (h in snap.watchHistory) {
+                            map[h.key] = copyJsonObject(h.rawJson)
+                        }
+                        for (i in 0 until historyArray.length()) {
+                            val obj = historyArray.optJSONObject(i) ?: continue
+                            val k = obj.optString("key", "").ifBlank { obj.optString("id", "") }.trim()
+                            if (k.isEmpty()) continue
+                            val prev = map[k]
+                            if (prev == null) {
+                                map[k] = copyJsonObject(obj).put("key", k)
+                                restoredHistory++
+                            } else {
+                                val prevTs = prev.optLong("updatedAtMs", 0L)
+                                val incTs = obj.optLong("updatedAtMs", 0L)
+                                val base = if (incTs >= prevTs) copyJsonObject(obj) else copyJsonObject(prev)
+                                val tagSet = LinkedHashSet<String>()
+                                prev.optJSONArray("tags")?.let { arr -> for (j in 0 until arr.length()) arr.optString(j, "").trim().takeIf { it.isNotEmpty() }?.let { tagSet.add(it) } }
+                                obj.optJSONArray("tags")?.let { arr -> for (j in 0 until arr.length()) arr.optString(j, "").trim().takeIf { it.isNotEmpty() }?.let { tagSet.add(it) } }
+                                if (tagSet.isNotEmpty()) {
+                                    val tArr = JSONArray()
+                                    tagSet.take(MAX_TAGS_PER_ITEM).forEach { tArr.put(it) }
+                                    base.put("tags", tArr)
+                                }
+                                base.put("key", k)
+                                map[k] = base
+                                restoredHistory++
+                            }
+                        }
+                        map.values
+                            .sortedByDescending { it.optLong("updatedAtMs", 0L) }
+                            .take(MAX_HISTORY_ITEMS)
+                            .forEach { outHist.put(it) }
+                    }
+                    writeText(File(storeDir, FILE_HISTORY), outHist.toString())
+                }
+
+                // 4) Tag Color Map
+                if (tagColorObj != null) {
+                    val mergedColors = if (isReplace) JSONObject() else {
+                        val existing = JSONObject()
+                        snap.tagColorMap.forEach { (k, v) -> existing.put(k, v) }
+                        existing
+                    }
+                    val keys = tagColorObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val idx = tagColorObj.optInt(k, -1)
+                        if (idx in TAG_PALETTE.indices) {
+                            mergedColors.put(k.trim().lowercase(Locale.US), idx)
+                        }
+                    }
+                    writeText(File(storeDir, FILE_TAG_COLORS), mergedColors.toString())
+                }
+
+                // 5) Favorites
+                if (favoritesArray != null) {
+                    val incoming = ArrayList<NativeFavoriteItem>(minOf(favoritesArray.length(), MAX_FAVORITES))
+                    val seen = HashSet<String>()
+                    for (i in 0 until favoritesArray.length()) {
+                        if (incoming.size >= MAX_FAVORITES) break
+                        val obj = favoritesArray.optJSONObject(i) ?: continue
+                        val parsed = parseFavoriteItem(obj) ?: continue
+                        if (seen.add(parsed.key)) incoming.add(parsed)
+                    }
+                    if (isReplace) {
+                        persistFavoritesLocked(context, incoming)
+                        restoredFavorites = incoming.size
+                    } else if (incoming.isNotEmpty()) {
+                        val existing = getFavorites(context)
+                        val merged = ArrayList<NativeFavoriteItem>(minOf(incoming.size + existing.size, MAX_FAVORITES))
+                        merged.addAll(incoming)
+                        for (old in existing) {
+                            if (merged.size >= MAX_FAVORITES) break
+                            if (seen.add(old.key)) merged.add(old)
+                        }
+                        persistFavoritesLocked(context, merged)
+                        restoredFavorites = incoming.size
+                    }
+                }
+
+                // 6) Proxy Config
+                if (proxyObj != null) {
+                    val cur = snap.proxyConfig
+                    saveProxyConfig(
+                        context = context,
+                        config = NativeProxyConfig(
+                            enabled = proxyObj.optBoolean("enabled", cur.enabled),
+                            host = proxyObj.optString("host", cur.host),
+                            port = proxyObj.optInt("port", cur.port).coerceIn(1, 65535),
+                            username = proxyObj.optString("username", cur.username),
+                            password = cur.password,
+                        ),
+                    )
+                    restoredProxy = true
+                }
+
+                // 7) Player Prefs
+                if (playerPrefsObj != null) {
+                    val cur = getPlayerPrefs(context)
+                    savePlayerPrefs(
+                        context = context,
+                        playerPrefs = NativePlayerPrefs(
+                            subtitleEnabled = playerPrefsObj.optBoolean("subtitleEnabled", cur.subtitleEnabled),
+                            subtitleMode = playerPrefsObj.optString("subtitleMode", cur.subtitleMode),
+                            subtitleFontSize = playerPrefsObj.optString("subtitleFontSize", cur.subtitleFontSize),
+                            karaokeEnabled = playerPrefsObj.optBoolean("karaokeEnabled", cur.karaokeEnabled),
+                            localModel = playerPrefsObj.optString("localModel", cur.localModel),
+                            asrLanguage = playerPrefsObj.optString("asrLanguage", cur.asrLanguage),
+                            vadMode = playerPrefsObj.optString("vadMode", cur.vadMode),
+                            syncOffsetMs = playerPrefsObj.optInt("syncOffsetMs", cur.syncOffsetMs),
+                            playbackSpeed = playerPrefsObj.optDouble("playbackSpeed", cur.playbackSpeed.toDouble()).toFloat(),
+                            aspectMode = playerPrefsObj.optString("aspectMode", cur.aspectMode),
+                            introSkipSec = playerPrefsObj.optInt("introSkipSec", cur.introSkipSec),
+                        ),
+                    )
+                    restoredPrefs = true
+                }
+
+                cachedSnapshot = null
+                val updatedSnap = loadSnapshot(context, forceReload = true)
+                val parts = mutableListOf<String>()
+                if (restoredRepos > 0) parts.add("$restoredRepos 个仓库（${if (isReplace) "共" else "新增"}$restoredSites 站）")
+                if (restoredMemories > 0) parts.add("$restoredMemories 条记忆")
+                if (restoredHistory > 0) parts.add("$restoredHistory 条历史")
+                if (restoredFavorites > 0) parts.add("$restoredFavorites 部收藏")
+                if (restoredProxy) parts.add("代理设置")
+                if (restoredPrefs) parts.add("播放偏好")
+                val modePrefix = if (isReplace) "已覆盖恢复" else "已合并恢复"
+                val finalMsg = if (parts.isEmpty()) "所选模块暂无可恢复的新增条目" else "$modePrefix：${parts.joinToString("、")}"
+                appendLog("INFO", "RESTORE", finalMsg)
+                NativeUnifiedRestoreOutcome(
+                    ok = true,
+                    message = finalMsg,
+                    repoCount = restoredRepos,
+                    siteCount = restoredSites,
+                    memoryCount = restoredMemories,
+                    historyCount = restoredHistory,
+                    favoritesCount = restoredFavorites,
+                    snapshot = updatedSnap,
+                )
+            } catch (t: Throwable) {
+                NativeUnifiedRestoreOutcome(
+                    ok = false,
+                    message = "恢复失败：${t.message ?: t.javaClass.simpleName}",
+                )
+            }
         }
     }
 }
