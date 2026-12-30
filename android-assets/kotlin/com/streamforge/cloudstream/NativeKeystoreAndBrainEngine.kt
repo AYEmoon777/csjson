@@ -1966,6 +1966,10 @@ object NativeKeystoreAndBrainEngine {
                     keyword = kw,
                     useProxy = site.useProxy,
                     cachedCmsApiUrl = site.cmsApiUrl,
+                    customSearchTemplate = searchTpl,
+                    homePageUrl = site.homePageUrl,
+                    searchTemplateLocked = site.searchTemplateLocked,
+                    dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
                 )
             } else {
                 NativeVodSearchResult(ok = false, message = "")
@@ -1979,6 +1983,9 @@ object NativeKeystoreAndBrainEngine {
                     keyword = kw,
                     useProxy = site.useProxy,
                     customSearchTemplate = searchTpl,
+                    homePageUrl = site.homePageUrl,
+                    searchTemplateLocked = site.searchTemplateLocked,
+                    dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
                 )
                 if (fb.ok && fb.items.isNotEmpty()) {
                     fb.items.firstOrNull { it.title.contains(kw, ignoreCase = true) } ?: fb.items.first()

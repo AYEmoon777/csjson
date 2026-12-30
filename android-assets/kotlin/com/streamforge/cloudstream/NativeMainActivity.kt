@@ -1880,6 +1880,15 @@ private fun NativeMainShell(
                     Toast.makeText(context, if (locked) "已锁定当前搜索目录" else "已解锁搜索目录", Toast.LENGTH_SHORT).show()
                 }
             },
+            onClearLearnedMemory = {
+                scope.launch {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeStore.clearLearnedSitePlayerMemory(context, wsId, site.id, site.baseUrl)
+                    }
+                    snapshot = updated
+                    Toast.makeText(context, "已清除该站播放器学习记忆与临时会话，下次验证将重新学习", Toast.LENGTH_SHORT).show()
+                }
+            },
             onToggleEnabled = {
                 editingSitePair = null
                 scope.launch {
@@ -6716,6 +6725,7 @@ private fun NativeSiteManageDialog(
     onSaveDetails: (name: String, baseUrl: String, language: String, pluginStatus: Int, homePageUrl: String, searchUrlTemplate: String, searchTemplateLocked: Boolean) -> Unit,
     onReextractFromHome: (homeUrl: String, keepSearchLocked: Boolean) -> Unit = { _, _ -> },
     onToggleSearchLocked: (Boolean) -> Unit = {},
+    onClearLearnedMemory: () -> Unit = {},
     onToggleEnabled: () -> Unit,
     onToggleProxy: () -> Unit,
     onPinToTop: () -> Unit = {},
@@ -6856,11 +6866,33 @@ private fun NativeSiteManageDialog(
                         color = StreamForgeLightColors.Violet700,
                     )
                 }
-                Text(
-                    text = "规则数：${site.ruleCount} · ${if (site.playableVerified) "已验证可播" else "未验证"}",
-                    fontSize = 11.sp,
-                    color = StreamForgeLightColors.Slate500,
-                )
+                if (NativeStore.isEphemeralHostSessionExpired(site.baseUrl)) {
+                    Text(
+                        text = "提示：临时反爬会话已过期，建议重新打开浏览器过盾",
+                        fontSize = 10.sp,
+                        color = StreamForgeLightColors.Amber700,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "规则数：${site.ruleCount} · ${if (site.playableVerified) "已验证可播" else "未验证"}",
+                        fontSize = 11.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                    OutlinedButton(
+                        onClick = onClearLearnedMemory,
+                        shape = RoundedCornerShape(7.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(26.dp),
+                    ) {
+                        Text("清除学习记忆", fontSize = 10.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("插件语言", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate600)
                     Row(
@@ -9276,6 +9308,10 @@ private fun NativeVodSearchDialog(
                                 cachedCmsApiUrl = site.cmsApiUrl,
                                 page = safePage,
                                 typeId = targetTypeId,
+                                customSearchTemplate = site.searchUrlTemplate,
+                                homePageUrl = site.homePageUrl,
+                                searchTemplateLocked = site.searchTemplateLocked,
+                                dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
                             )
                         }
                         hasSearched = true

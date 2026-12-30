@@ -2269,6 +2269,13 @@ public class InAppBrowserActivity extends Activity {
             // ignore cookie flush error
         }
         String cookies = readCookiesForUrl(currentUrl);
+        if (cookies != null && !cookies.trim().isEmpty()) {
+            try {
+                NativeStore.INSTANCE.saveEphemeralHostSession(currentUrl, cookies, null, currentUa);
+            } catch (Throwable ignored) {
+                // ignore ephemeral session cache failures
+            }
+        }
         String streamsJson = serializeCapturedStreams();
         Intent result = new Intent();
         result.putExtra(RESULT_URL, currentUrl);

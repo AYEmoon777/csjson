@@ -943,12 +943,68 @@ object NativeStore {
         }
     }
 
+    /** Collects lowercase hosts of all direct (useProxy == false) sites, including homePageUrl and streamHints.iframeHosts. */
+    fun collectDirectHostsFromWorkspaces(workspaces: List<NativeWorkspaceItem>): List<String> {
+        val hosts = LinkedHashSet<String>()
+        fun addHost(raw: String?) {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            val h = extractHost(
+                if (clean.startsWith("http://", ignoreCase = true) || clean.startsWith("https://", ignoreCase = true)) {
+                    clean
+                } else {
+                    "https://$clean"
+                }
+            ).lowercase(Locale.US)
+            if (h.isNotEmpty() && h != "localhost" && h != "127.0.0.1") {
+                hosts.add(h)
+            }
+        }
+        for (ws in workspaces) {
+            for (site in ws.sites) {
+                if (site.useProxy) continue
+                addHost(site.baseUrl)
+                if (site.homePageUrl.isNotBlank()) addHost(site.homePageUrl)
+                val ifrArr = site.rawJson.optJSONObject("streamHints")?.optJSONArray("iframeHosts")
+                if (ifrArr != null) {
+                    for (i in 0 until ifrArr.length()) {
+                        addHost(ifrArr.optString(i, ""))
+                    }
+                }
+            }
+        }
+        return hosts.toList()
+    }
+
+    private fun refreshProxyDirectHostsIfEnabled(context: Context, workspaces: List<NativeWorkspaceItem>) {
+        if (!ProxyRouter.isEnabled()) return
+        try {
+            val directHosts = collectDirectHostsFromWorkspaces(workspaces)
+            ProxyRouter.configure(
+                context.applicationContext,
+                true,
+                ProxyRouter.getHost(),
+                ProxyRouter.getPort(),
+                ProxyRouter.getUsername() ?: "",
+                "",
+                directHosts,
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
     fun saveProxyConfig(
         context: Context,
         config: NativeProxyConfig,
         directHosts: List<String> = emptyList(),
     ): NativeAppSnapshot {
         synchronized(ioLock) {
+            val resolvedDirectHosts = if (directHosts.isNotEmpty()) {
+                directHosts
+            } else {
+                val snapWorkspaces = cachedSnapshot?.workspaces ?: loadSnapshot(context).workspaces
+                collectDirectHostsFromWorkspaces(snapWorkspaces)
+            }
             ProxyRouter.configure(
                 context.applicationContext,
                 config.enabled,
@@ -956,7 +1012,7 @@ object NativeStore {
                 config.port,
                 config.username.trim(),
                 config.password,
-                directHosts,
+                resolvedDirectHosts,
             )
             val cur = cachedSnapshot
             return if (cur != null) {
@@ -1046,6 +1102,7 @@ object NativeStore {
             arr.put(wsCopy)
         }
         writeText(File(dir(context), FILE_WORKSPACES), arr.toString())
+        refreshProxyDirectHostsIfEnabled(context, workspaces)
     }
 
     private fun persistHistoryFromSnapshot(context: Context, history: List<NativeWatchHistoryItem>) {
@@ -1433,6 +1490,14 @@ object NativeStore {
                 put("useProxy", memory.useProxy)
                 put("playableVerified", memory.playableVerified)
                 put("searchVerified", memory.searchVerified)
+                memory.homePageUrl.takeIf { it.isNotEmpty() }?.let { put("homePageUrl", it) }
+                if (memory.searchTemplateLocked) put("searchTemplateLocked", true)
+                memory.rawJson.optString("cmsApiUrl", "").trim().takeIf { it.isNotEmpty() }?.let { put("cmsApiUrl", it) }
+                memory.searchUrlTemplate.takeIf { it.isNotEmpty() }?.let { put("searchUrlTemplate", it) }
+                memory.rawJson.optJSONObject("dynamicPlayer")?.let { put("dynamicPlayer", JSONObject(it.toString())) }
+                memory.rawJson.optJSONArray("ignoredStreamHosts")?.let { put("ignoredStreamHosts", JSONArray(it.toString())) }
+                memory.rawJson.optJSONObject("rules")?.let { put("rules", JSONObject(it.toString())) }
+                memory.rawJson.optJSONObject("streamLinkProfile")?.let { put("streamLinkProfile", JSONObject(it.toString())) }
                 put("createdAt", formatIsoUtc(nowMs))
             }
             val newSiteItem = parseSingleSiteItem(newSiteJson, 0, 0)
@@ -1517,6 +1582,14 @@ object NativeStore {
                     put("useProxy", memory.useProxy)
                     put("playableVerified", true)
                     put("searchVerified", memory.searchVerified)
+                    memory.homePageUrl.takeIf { it.isNotEmpty() }?.let { put("homePageUrl", it) }
+                    if (memory.searchTemplateLocked) put("searchTemplateLocked", true)
+                    memory.rawJson.optString("cmsApiUrl", "").trim().takeIf { it.isNotEmpty() }?.let { put("cmsApiUrl", it) }
+                    memory.searchUrlTemplate.takeIf { it.isNotEmpty() }?.let { put("searchUrlTemplate", it) }
+                    memory.rawJson.optJSONObject("dynamicPlayer")?.let { put("dynamicPlayer", JSONObject(it.toString())) }
+                    memory.rawJson.optJSONArray("ignoredStreamHosts")?.let { put("ignoredStreamHosts", JSONArray(it.toString())) }
+                    memory.rawJson.optJSONObject("rules")?.let { put("rules", JSONObject(it.toString())) }
+                    memory.rawJson.optJSONObject("streamLinkProfile")?.let { put("streamLinkProfile", JSONObject(it.toString())) }
                     put("createdAt", formatIsoUtc(nowMs))
                 }
                 addedJsons.add(newSiteJson)
@@ -1902,8 +1975,8 @@ object NativeStore {
         var patchedFields = 0
         val nextSnap = mutateWorkspaceSite(context, workspaceId, siteId) { site ->
             val patchObj = JSONObject()
-            val cleanCookie = autoCookie.trim()
-            if (cleanCookie.isNotEmpty() && !cleanCookie.contains("cf_clearance=", ignoreCase = true)) {
+            val cleanCookie = stripEphemeralAntiBotCookies(autoCookie)
+            if (cleanCookie.isNotEmpty()) {
                 patchObj.put("autoCookie", cleanCookie)
                 site.put("autoCookie", cleanCookie)
                 patchedFields++
@@ -2552,8 +2625,191 @@ object NativeStore {
     }
 
     fun toggleSiteProxy(context: Context, workspaceId: String, siteId: String): NativeAppSnapshot {
-        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+        val snap = mutateWorkspaceSite(context, workspaceId, siteId) { site ->
             site.put("useProxy", !site.optBoolean("useProxy", false))
+            site
+        }
+        refreshProxyDirectHostsIfEnabled(context, snap.workspaces)
+        return snap
+    }
+
+    // In-memory-only ephemeral anti-bot cookie sessions (never persisted to JSON or GitHub backup).
+    private data class EphemeralSessionEntry(
+        val cookies: String,
+        val userAgent: String,
+        val solvedAtMs: Long,
+        val expiresAtMs: Long,
+        val isExactExpiry: Boolean,
+    )
+    private val ephemeralHostSessions = java.util.concurrent.ConcurrentHashMap<String, EphemeralSessionEntry>()
+    private val expiredHostMarkers = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val EPHEMERAL_DEFAULT_TTL_MS = 25 * 60 * 1000L
+    private val EPHEMERAL_ANTIBOT_NAME_RE = Regex("^(?:cf_clearance|__cf_bm|_cfuvid|cf_chl_|__ddg)", RegexOption.IGNORE_CASE)
+
+    /** Strips short-lived Cloudflare / DDoS-Guard anti-bot cookie tokens before persisting or exporting JSON. */
+    fun stripEphemeralAntiBotCookies(rawCookie: String?): String {
+        val raw = rawCookie?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        val kept = ArrayList<String>()
+        for (part in raw.split(';')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val eq = trimmed.indexOf('=')
+            val name = if (eq > 0) trimmed.substring(0, eq).trim() else trimmed
+            if (EPHEMERAL_ANTIBOT_NAME_RE.containsMatchIn(name)) continue
+            kept.add(trimmed)
+        }
+        return kept.joinToString("; ")
+    }
+
+    private fun sanitizeJsonCookiesForExport(src: JSONObject): JSONObject {
+        val copy = copyJsonObject(src)
+        for (field in listOf("autoCookie", "cookie", "cookies")) {
+            val v = copy.optString(field, "")
+            if (v.isNotEmpty()) {
+                val stripped = stripEphemeralAntiBotCookies(v)
+                if (stripped.isEmpty()) copy.remove(field) else copy.put(field, stripped)
+            }
+        }
+        copy.optJSONObject("suggestedSitePatch")?.let { patch ->
+            val pCopy = copyJsonObject(patch)
+            val v = pCopy.optString("autoCookie", "")
+            if (v.isNotEmpty()) {
+                val stripped = stripEphemeralAntiBotCookies(v)
+                if (stripped.isEmpty()) pCopy.remove("autoCookie") else pCopy.put("autoCookie", stripped)
+            }
+            copy.put("suggestedSitePatch", pCopy)
+        }
+        copy.optJSONObject("customHeaders")?.let { hdr ->
+            val hCopy = copyJsonObject(hdr)
+            val keys = hdr.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k.equals("cookie", ignoreCase = true)) {
+                    val stripped = stripEphemeralAntiBotCookies(hdr.optString(k, ""))
+                    if (stripped.isEmpty()) hCopy.remove(k) else hCopy.put(k, stripped)
+                }
+            }
+            copy.put("customHeaders", hCopy)
+        }
+        return copy
+    }
+
+    /** Parses earliest expiration timestamp (ms) from Set-Cookie headers for anti-bot cookies. */
+    fun parseAntiBotCookieExpiryMs(setCookies: List<String>?, nowMs: Long = System.currentTimeMillis()): Long? {
+        if (setCookies.isNullOrEmpty()) return null
+        var earliest: Long? = null
+        val rfcFmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+        for (raw in setCookies) {
+            val parts = raw.split(';')
+            val first = parts.firstOrNull()?.trim().orEmpty()
+            val eqIdx = first.indexOf('=')
+            if (eqIdx <= 0) continue
+            val name = first.substring(0, eqIdx).trim()
+            if (!EPHEMERAL_ANTIBOT_NAME_RE.containsMatchIn(name)) continue
+            var expMs: Long? = null
+            for (attr in parts.drop(1)) {
+                val trimmed = attr.trim()
+                val maxAge = Regex("^max-age\\s*=\\s*(-?\\d+)", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.getOrNull(1)
+                if (maxAge != null) {
+                    val secs = maxAge.toLongOrNull()
+                    if (secs != null) {
+                        expMs = if (secs <= 0L) nowMs else nowMs + secs * 1000L
+                        break
+                    }
+                }
+                val expStr = Regex("^expires\\s*=\\s*(.+)$", RegexOption.IGNORE_CASE).find(trimmed)?.groupValues?.getOrNull(1)?.trim()
+                if (!expStr.isNullOrEmpty()) {
+                    try {
+                        val parsed = rfcFmt.parse(expStr.replace('-', ' '))
+                        if (parsed != null) expMs = parsed.time
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            if (expMs != null && (earliest == null || expMs < earliest)) {
+                earliest = expMs
+            }
+        }
+        return earliest
+    }
+
+    /** Stores an ephemeral anti-bot cookie session in memory only. */
+    fun saveEphemeralHostSession(
+        rawUrl: String,
+        cookieHeader: String,
+        exactExpiresAtMs: Long? = null,
+        userAgent: String = "",
+    ) {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        val cleanCookie = cookieHeader.replace(Regex("[\\r\\n]+"), " ").trim()
+        if (host.isEmpty() || cleanCookie.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val expMs = exactExpiresAtMs ?: (now + EPHEMERAL_DEFAULT_TTL_MS)
+        ephemeralHostSessions[host] = EphemeralSessionEntry(
+            cookies = cleanCookie,
+            userAgent = userAgent.trim(),
+            solvedAtMs = now,
+            expiresAtMs = expMs,
+            isExactExpiry = exactExpiresAtMs != null,
+        )
+        expiredHostMarkers.remove(host)
+    }
+
+    /** Returns valid in-memory anti-bot cookie for host, or marks expired & returns empty if past TTL. */
+    fun getEphemeralHostSessionCookie(rawUrl: String): String {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return ""
+        val entry = ephemeralHostSessions[host] ?: return ""
+        if (System.currentTimeMillis() > entry.expiresAtMs) {
+            ephemeralHostSessions.remove(host)
+            expiredHostMarkers[host] = entry.expiresAtMs
+            return ""
+        }
+        return entry.cookies
+    }
+
+    /** Explicitly marks a host's ephemeral anti-bot session expired so callers prompt re-verification. */
+    fun markEphemeralHostSessionExpired(rawUrl: String) {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return
+        ephemeralHostSessions.remove(host)
+        expiredHostMarkers[host] = System.currentTimeMillis()
+    }
+
+    fun isEphemeralHostSessionExpired(rawUrl: String): Boolean {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return false
+        val entry = ephemeralHostSessions[host]
+        if (entry != null && System.currentTimeMillis() > entry.expiresAtMs) {
+            ephemeralHostSessions.remove(host)
+            expiredHostMarkers[host] = entry.expiresAtMs
+            return true
+        }
+        return expiredHostMarkers.containsKey(host)
+    }
+
+    /** Clears learned player/script memory & ephemeral anti-bot session for a single site so it re-learns cleanly. */
+    fun clearLearnedSitePlayerMemory(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        rawBaseUrl: String,
+    ): NativeAppSnapshot {
+        val host = extractHost(rawBaseUrl).lowercase(Locale.US)
+        if (host.isNotEmpty()) {
+            ephemeralHostSessions.remove(host)
+            expiredHostMarkers.remove(host)
+        }
+        NativePosterLoader.evictPosterUrl(context, rawBaseUrl)
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            site.remove("dynamicPlayer")
+            site.remove("suggestedSitePatch")
+            site.remove("learnedScripts")
+            site.remove("autoCookie")
+            site.remove("streamHints")
+            site.put("playableVerified", false)
+            site.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
             site
         }
     }
@@ -3265,7 +3521,7 @@ object NativeStore {
             if (ws.sites.isEmpty()) continue
             siteCount += ws.sites.size
             val sitesArr = JSONArray()
-            for (s in ws.sites) sitesArr.put(s.rawJson)
+            for (s in ws.sites) sitesArr.put(sanitizeJsonCookiesForExport(s.rawJson))
             wsArr.put(
                 JSONObject().apply {
                     put("label", ws.label)
@@ -3277,7 +3533,7 @@ object NativeStore {
             )
         }
         val memArr = JSONArray()
-        for (m in snap.memoryRecords) memArr.put(m.rawJson)
+        for (m in snap.memoryRecords) memArr.put(sanitizeJsonCookiesForExport(m.rawJson))
 
         val favs = getFavorites(context)
         val favArr = JSONArray()
@@ -3316,6 +3572,14 @@ object NativeStore {
             put("playbackSpeed", pPrefs.playbackSpeed.toDouble())
             put("aspectMode", pPrefs.aspectMode)
             put("introSkipSec", pPrefs.introSkipSec)
+            put("enginePref", pPrefs.enginePref)
+            put("cloudProvider", pPrefs.cloudProvider)
+            put("cloudEndpoint", pPrefs.cloudEndpoint)
+            put("tinyAsrDecodeMode", pPrefs.tinyAsrDecodeMode)
+            put("asrUseItn", pPrefs.asrUseItn)
+            put("asrThreads", pPrefs.asrThreads)
+            put("streamingChunkMs", pPrefs.streamingChunkMs)
+            put("streamingOverlapMs", pPrefs.streamingOverlapMs)
         }
 
         val iso = formatIsoUtc(System.currentTimeMillis())
@@ -3478,12 +3742,23 @@ object NativeStore {
                             playbackSpeed = prefInput.optDouble("playbackSpeed", curPrefs.playbackSpeed.toDouble()).toFloat(),
                             aspectMode = prefInput.optString("aspectMode", curPrefs.aspectMode),
                             introSkipSec = prefInput.optInt("introSkipSec", curPrefs.introSkipSec),
+                            enginePref = prefInput.optString("enginePref", curPrefs.enginePref),
+                            cloudProvider = prefInput.optString("cloudProvider", curPrefs.cloudProvider),
+                            cloudEndpoint = prefInput.optString("cloudEndpoint", curPrefs.cloudEndpoint),
+                            tinyAsrDecodeMode = prefInput.optString("tinyAsrDecodeMode", curPrefs.tinyAsrDecodeMode),
+                            asrUseItn = prefInput.optBoolean("asrUseItn", curPrefs.asrUseItn),
+                            asrThreads = prefInput.optInt("asrThreads", curPrefs.asrThreads),
+                            streamingChunkMs = prefInput.optInt("streamingChunkMs", curPrefs.streamingChunkMs),
+                            streamingOverlapMs = prefInput.optInt("streamingOverlapMs", curPrefs.streamingOverlapMs),
                         ),
                     )
                     importedPrefs = true
                 }
 
                 cachedSnapshot = null
+                if (importedRepos > 0) {
+                    refreshProxyDirectHostsIfEnabled(context, loadSnapshot(context, forceReload = true).workspaces)
+                }
                 if (importedRepos == 0 && importedMemories == 0 && importedHistory == 0 && importedFavorites == 0 && !importedPrefs) {
                     return Result.failure(IllegalArgumentException("未在文件中识别到有效的仓库、记忆库、收藏或观看历史数据"))
                 }
@@ -3587,6 +3862,8 @@ object NativeStore {
         val listSel = escapeKtStr(rulesObj?.optString("listSelector", ".module-item, .stui-vodlist__box, .vod-item")?.ifBlank { ".module-item, .vod-item" } ?: ".module-item, .vod-item")
         val searchTpl = escapeKtStr(rulesObj?.optString("searchUrlTemplate", "") ?: "")
         val cmsUrl = escapeKtStr(site.cmsApiUrl.trim())
+        val homeEntryUrl = escapeKtStr(resolveSiteHomeUrl(site).trimEnd('/'))
+        val lockedFlag = if (site.searchTemplateLocked) "true" else "false"
 
         return if (cmsUrl.isNotEmpty()) {
             """
@@ -3603,6 +3880,7 @@ class $className : MainAPI() {
     override var lang = "$lang"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
     // CloudStream status: $pluginStatus (0=Down, 1=Ok, 2=Slow, 3=Beta)
+    // homePageUrl: $homeEntryUrl | searchTemplateLocked: $lockedFlag
 
     private val cmsApi = "$cmsUrl"
 
@@ -3698,12 +3976,14 @@ class $className : MainAPI() {
     override var lang = "$lang"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
     // CloudStream status: $pluginStatus (0=Down, 1=Ok, 2=Slow, 3=Beta)
+    // homePageUrl: $homeEntryUrl | searchTemplateLocked: $lockedFlag
 
+    private val homePageUrl = "$homeEntryUrl"
     private val listSelector = "$listSel"
     private val searchTemplate = "$resolvedSearch"
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val doc = app.get(mainUrl).document
+        val doc = app.get(homePageUrl.ifBlank { mainUrl }).document
         val items = doc.select(listSelector).mapNotNull { el ->
             val a = el.selectFirst("a[href]") ?: return@mapNotNull null
             val href = fixUrlNull(a.attr("href")) ?: return@mapNotNull null
@@ -4391,10 +4671,12 @@ class $className : MainAPI() {
             return NativeAutoExtractResult(ok = false, url = rawUrl, message = "无效的 http/https 网址")
         }
         val t0 = System.currentTimeMillis()
+        val ephCookie = getEphemeralHostSessionCookie(startUrl)
         val fetchResp = NativeKeystoreAndBrainEngine.openGetWithProfileRetry(
             rawUrl = startUrl,
             useProxy = useProxy,
             preferredProfile = "desktop",
+            customCookie = ephCookie,
             acceptJsonOrXml = false,
             connectTimeoutMs = 6500,
             readTimeoutMs = 8000,
@@ -4429,6 +4711,9 @@ class $className : MainAPI() {
             html.contains("cf-chl-", ignoreCase = true) ||
             html.contains("just a moment", ignoreCase = true) ||
             (httpCode == 403 && html.contains("cloudflare", ignoreCase = true))
+        if (hasCf || httpCode == 403 || httpCode == 503) {
+            markEphemeralHostSessionExpired(currentUrl)
+        }
         val isSpaShell = isSpaShellHtml(html)
 
         val ogSiteName = OG_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
@@ -5185,6 +5470,10 @@ class $className : MainAPI() {
         cachedCmsApiUrl: String = "",
         page: Int = 1,
         typeId: String = "",
+        customSearchTemplate: String = "",
+        homePageUrl: String = "",
+        searchTemplateLocked: Boolean = false,
+        dynamicPlayerEndpoint: String? = null,
     ): NativeVodSearchResult {
         val safePage = page.coerceAtLeast(1)
         val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl, safePage, typeId)
@@ -5204,8 +5493,15 @@ class $className : MainAPI() {
                 conn.readTimeout = 9000
                 conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
                 conn.setRequestProperty("User-Agent", "CloudStreamForge-Native/1.0")
+                val ephCookie = getEphemeralHostSessionCookie(endpoint)
+                if (ephCookie.isNotBlank()) {
+                    conn.setRequestProperty("Cookie", ephCookie)
+                }
                 val code = conn.responseCode
                 if (code !in 200..299) {
+                    if (code == 403 || code == 503) {
+                        markEphemeralHostSessionExpired(endpoint)
+                    }
                     lastErr = "接口返回 HTTP $code"
                     continue
                 }
@@ -5313,6 +5609,10 @@ class $className : MainAPI() {
                 rawBaseUrl = rawBaseUrl,
                 keyword = keyword,
                 useProxy = useProxy,
+                customSearchTemplate = customSearchTemplate,
+                homePageUrl = homePageUrl,
+                searchTemplateLocked = searchTemplateLocked,
+                dynamicPlayerEndpoint = dynamicPlayerEndpoint,
             )
             if (htmlFallback.ok && htmlFallback.items.isNotEmpty()) {
                 return htmlFallback
@@ -8125,7 +8425,19 @@ class $className : MainAPI() {
                                 copy.put("dynamicPlayer", JSONObject(it.toString()))
                             }
                             memory.rawJson.optJSONArray("ignoredStreamHosts")?.let { copy.put("ignoredStreamHosts", it) }
-                            memory.rawJson.opt("rules")?.let { copy.put("rules", it) }
+                            memory.rawJson.optJSONObject("rules")?.let { memRules ->
+                                if (siteLocked) {
+                                    val existingRules = copy.optJSONObject("rules")
+                                    val lockedTpl = existingRules?.optString("searchUrlTemplate", "").orEmpty().trim()
+                                    val lockedMethod = existingRules?.optString("searchMethod", "").orEmpty().trim()
+                                    val mergedRules = copyJsonObject(memRules)
+                                    if (lockedTpl.isNotEmpty()) mergedRules.put("searchUrlTemplate", lockedTpl)
+                                    if (lockedMethod.isNotEmpty()) mergedRules.put("searchMethod", lockedMethod)
+                                    copy.put("rules", mergedRules)
+                                } else {
+                                    copy.put("rules", JSONObject(memRules.toString()))
+                                }
+                            }
                             copy.put("updatedAt", nowIso)
                             parseSingleSiteItem(copy, 0, 0)
                         }
@@ -9227,8 +9539,15 @@ class $className : MainAPI() {
                     activeConn.readTimeout = 7500
                     activeConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
                     activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*")
-                    if (gateCookie.isNotBlank()) activeConn.setRequestProperty("Cookie", gateCookie)
-                    if (activeConn.responseCode !in 200..299) break
+                    val effectiveCookie = gateCookie.ifBlank { getEphemeralHostSessionCookie(target) }
+                    if (effectiveCookie.isNotBlank()) activeConn.setRequestProperty("Cookie", effectiveCookie)
+                    val respCode = activeConn.responseCode
+                    if (respCode !in 200..299) {
+                        if (respCode == 403 || respCode == 503) {
+                            markEphemeralHostSessionExpired(target)
+                        }
+                        break
+                    }
                     var body = readBoundedDecoded(activeConn.inputStream ?: break, 600_000, activeConn.contentType)
                     if (body.length < 20) break
                     val finalUrl = activeConn.url?.toString() ?: target
@@ -9503,7 +9822,17 @@ class $className : MainAPI() {
             conn.readTimeout = 8000
             conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
             conn.setRequestProperty("Referer", item.sourceBaseUrl)
-            if (conn.responseCode !in 200..299) return item
+            val ephCookie = getEphemeralHostSessionCookie(target)
+            if (ephCookie.isNotBlank()) {
+                conn.setRequestProperty("Cookie", ephCookie)
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                if (code == 403 || code == 503) {
+                    markEphemeralHostSessionExpired(target)
+                }
+                return item
+            }
             val html = readBoundedDecoded(conn.inputStream ?: return item, 600_000, conn.contentType)
             val finalUrl = conn.url?.toString() ?: target
 
@@ -9522,6 +9851,14 @@ class $className : MainAPI() {
                     )
                 }
                 newLines.add(0, NativeVodPlayLine("自动解密直链", eps, hasDirectStream = true))
+            } else {
+                val dynCfg = detectDynamicPlayerConfig(html)
+                if (dynCfg != null) {
+                    val dynEps = executeDynamicPlayerConfig(html, finalUrl, dynCfg, useProxy)
+                    if (dynEps.isNotEmpty()) {
+                        newLines.add(0, NativeVodPlayLine("动态接口解密直链", dynEps, hasDirectStream = true))
+                    }
+                }
             }
 
             // Parse HTML episode links (/vodplay/, /play/, /watch/, 第N集)
@@ -9586,6 +9923,146 @@ class $className : MainAPI() {
      * Resolves an episode URL (direct stream OR HTML play page with encrypted player_aaaa / iframe)
      * into a playable media stream URL using pure-native AutoDecrypt.
      */
+    /**
+     * Executes a detected dynamicPlayer AJAX endpoint (POST/GET) with rotating token/key fields
+     * and XOR/Base64 response decryption, returning resolved playable episodes.
+     */
+    fun executeDynamicPlayerConfig(
+        detailHtml: String,
+        pageUrl: String,
+        dynCfg: JSONObject,
+        useProxy: Boolean,
+        extraCookie: String = "",
+    ): List<NativeVodEpisode> {
+        val endpoint = dynCfg.optString("endpoint", "").trim()
+        if (endpoint.isEmpty()) return emptyList()
+        val apiUrl = resolveRelativeHttpUrl(pageUrl, endpoint)
+        if (apiUrl.isEmpty()) return emptyList()
+        val method = dynCfg.optString("method", "POST").uppercase(Locale.US)
+        val encryption = dynCfg.optString("encryption", "plain").lowercase(Locale.US)
+        val encField = dynCfg.optString("encField", "html").ifBlank { "html" }
+        val filmIdParam = dynCfg.optString("filmIdParam", "filmId").ifBlank { "filmId" }
+        val episodeParam = dynCfg.optString("episodeParam", "episode").ifBlank { "episode" }
+        val filmIdAttr = dynCfg.optString("filmIdAttr", "data-id").ifBlank { "data-id" }
+        val episodeAttr = dynCfg.optString("episodeAttr", "data-id").ifBlank { "data-id" }
+        val tokenVar = dynCfg.optString("tokenVar", "").trim()
+        val tokenParam = dynCfg.optString("tokenParam", "pt").ifBlank { "pt" }
+        val keyVar = dynCfg.optString("keyVar", "").trim()
+        val nextTokenField = dynCfg.optString("nextTokenField", "").trim()
+        val nextKeyField = dynCfg.optString("nextKeyField", "").trim()
+
+        fun extractJsVar(varName: String): String {
+            if (varName.isEmpty()) return ""
+            val re = Regex("(?:window\\.|var\\s+|let\\s+|const\\s+)" + Regex.escape(varName) + "\\s*=\\s*['\"]([^'\"]+)['\"]")
+            return re.find(detailHtml)?.groupValues?.getOrNull(1).orEmpty()
+        }
+
+        var currentToken = extractJsVar(tokenVar)
+        var currentKey = extractJsVar(keyVar)
+        val filmRe = Regex(Regex.escape(filmIdAttr) + "\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+        val epRe = Regex(Regex.escape(episodeAttr) + "\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+        val filmIds = filmRe.findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
+        val epIds = epRe.findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
+        val pairs = ArrayList<Pair<String, String>>(6)
+        if (filmIds.isNotEmpty()) {
+            val count = maxOf(filmIds.size, epIds.size).coerceAtMost(6)
+            for (i in 0 until count) {
+                pairs.add((filmIds.getOrNull(i) ?: filmIds.first()) to (epIds.getOrNull(i) ?: (i + 1).toString()))
+            }
+        } else {
+            return emptyList()
+        }
+        val origin = try {
+            val u = URL(pageUrl)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            ""
+        }
+        val resolvedCookie = extraCookie.ifBlank { getEphemeralHostSessionCookie(pageUrl) }
+        val out = ArrayList<NativeVodEpisode>(pairs.size)
+        val seenUrls = HashSet<String>()
+        for ((idx, pair) in pairs.withIndex()) {
+            var conn: HttpURLConnection? = null
+            try {
+                val queryParts = ArrayList<String>(3)
+                queryParts.add("${Uri.encode(filmIdParam)}=${Uri.encode(pair.first)}")
+                queryParts.add("${Uri.encode(episodeParam)}=${Uri.encode(pair.second)}")
+                if (currentToken.isNotEmpty()) queryParts.add("${Uri.encode(tokenParam)}=${Uri.encode(currentToken)}")
+                val payload = queryParts.joinToString("&")
+                val reqUrl = if (method == "GET") {
+                    if (apiUrl.contains("?")) "$apiUrl&$payload" else "$apiUrl?$payload"
+                } else {
+                    apiUrl
+                }
+                conn = ProxyRouter.openConnection(URL(reqUrl), useProxy)
+                conn.requestMethod = if (method == "GET") "GET" else "POST"
+                conn.connectTimeout = 5500
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                conn.setRequestProperty("Accept", "application/json,text/html,*/*")
+                conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                conn.setRequestProperty("Referer", pageUrl)
+                if (origin.isNotEmpty()) conn.setRequestProperty("Origin", origin)
+                if (resolvedCookie.isNotEmpty()) conn.setRequestProperty("Cookie", resolvedCookie)
+                if (method != "GET") {
+                    conn.doOutput = true
+                    conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                    conn.outputStream.use { os -> os.write(payload.toByteArray(Charsets.UTF_8)) }
+                }
+                val code = conn.responseCode
+                val setCookies = conn.headerFields?.entries
+                    ?.firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
+                    ?.value
+                val expMs = parseAntiBotCookieExpiryMs(setCookies)
+                if (expMs != null && !setCookies.isNullOrEmpty()) {
+                    val cookieLine = setCookies.mapNotNull { it.substringBefore(';').trim().takeIf { s -> s.contains('=') } }.joinToString("; ")
+                    if (cookieLine.isNotEmpty()) saveEphemeralHostSession(pageUrl, cookieLine, expMs)
+                }
+                if (code == 403 || code == 503) {
+                    markEphemeralHostSessionExpired(pageUrl)
+                    continue
+                }
+                if (code !in 200..299) continue
+                val body = readBoundedDecoded(conn.inputStream ?: continue, 200_000, conn.contentType).trim()
+                val decodedText = if (body.startsWith("{")) {
+                    val json = JSONObject(body)
+                    if (nextTokenField.isNotEmpty()) {
+                        json.optString(nextTokenField, "").takeIf { it.isNotBlank() }?.let { currentToken = it }
+                    }
+                    if (nextKeyField.isNotEmpty()) {
+                        json.optString(nextKeyField, "").takeIf { it.isNotBlank() }?.let { currentKey = it }
+                    }
+                    val rawEnc = json.optString(encField, "").trim()
+                        .ifBlank { json.optString("html", "").trim() }
+                        .ifBlank { json.optString("url", "").trim() }
+                        .ifBlank { json.optString("data", "").trim() }
+                    when {
+                        rawEnc.isEmpty() -> body
+                        encryption == "xor" -> decodeBase64Xor(rawEnc, currentKey)
+                        encryption == "base64" -> try {
+                            String(Base64.decode(rawEnc, Base64.DEFAULT), Charsets.UTF_8)
+                        } catch (_: Throwable) {
+                            rawEnc
+                        }
+                        else -> rawEnc
+                    }
+                } else {
+                    body
+                }
+                val streams = extractEmbeddedStreamsFromHtml(decodedText, pageUrl)
+                val firstStream = streams.firstOrNull { isDirectMediaUrl(it) } ?: streams.firstOrNull()
+                if (!firstStream.isNullOrBlank() && seenUrls.add(firstStream)) {
+                    out.add(NativeVodEpisode("动态线路 ${idx + 1}", firstStream, isHlsStreamUrl(firstStream)))
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return out
+    }
+
     fun resolveEpisodeStreamUrl(epUrl: String, referer: String = "", useProxy: Boolean = false): String {
         val clean = epUrl.trim()
         if (clean.isEmpty()) return ""
@@ -9603,11 +10080,23 @@ class $className : MainAPI() {
                 conn.readTimeout = 7000
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
                 if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
-                if (conn.responseCode !in 200..299) return ""
+                val ephCookie = getEphemeralHostSessionCookie(targetUrl)
+                if (ephCookie.isNotEmpty()) conn.setRequestProperty("Cookie", ephCookie)
+                val respCode = conn.responseCode
+                if (respCode == 403 || respCode == 503) {
+                    markEphemeralHostSessionExpired(targetUrl)
+                    return ""
+                }
+                if (respCode !in 200..299) return ""
                 val html = readBoundedUtf8(conn.inputStream ?: return "", 300_000)
                 val finalU = conn.url?.toString() ?: targetUrl
                 val streams = extractEmbeddedStreamsFromHtml(html, finalU)
                 streams.firstOrNull { isDirectMediaUrl(it) }?.let { return it }
+                val dynCfg = detectDynamicPlayerConfig(html)
+                if (dynCfg != null) {
+                    val dynEps = executeDynamicPlayerConfig(html, finalU, dynCfg, useProxy, ephCookie)
+                    dynEps.firstOrNull()?.url?.takeIf { it.isNotBlank() }?.let { return it }
+                }
                 if (hop == 0) {
                     IFRAME_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { ifr ->
                         val absIfr = resolveRelativeHttpUrl(finalU, ifr)
@@ -10233,7 +10722,7 @@ class $className : MainAPI() {
             val wsArr = JSONArray()
             for (ws in snap.workspaces) {
                 val sitesArr = JSONArray()
-                for (s in ws.sites) sitesArr.put(s.rawJson)
+                for (s in ws.sites) sitesArr.put(sanitizeJsonCookiesForExport(s.rawJson))
                 wsArr.put(
                     JSONObject().apply {
                         put("id", ws.id)
@@ -10254,7 +10743,7 @@ class $className : MainAPI() {
         }
         if (sel.memory) {
             val memArr = JSONArray()
-            for (m in snap.memoryRecords) memArr.put(m.rawJson)
+            for (m in snap.memoryRecords) memArr.put(sanitizeJsonCookiesForExport(m.rawJson))
             root.put("memoryRecords", memArr)
         }
         if (sel.favorites) {
@@ -10312,6 +10801,14 @@ class $className : MainAPI() {
                     put("playbackSpeed", pp.playbackSpeed.toDouble())
                     put("aspectMode", pp.aspectMode)
                     put("introSkipSec", pp.introSkipSec)
+                    put("enginePref", pp.enginePref)
+                    put("cloudProvider", pp.cloudProvider)
+                    put("cloudEndpoint", pp.cloudEndpoint)
+                    put("tinyAsrDecodeMode", pp.tinyAsrDecodeMode)
+                    put("asrUseItn", pp.asrUseItn)
+                    put("asrThreads", pp.asrThreads)
+                    put("streamingChunkMs", pp.streamingChunkMs)
+                    put("streamingOverlapMs", pp.streamingOverlapMs)
                 }
             )
         }

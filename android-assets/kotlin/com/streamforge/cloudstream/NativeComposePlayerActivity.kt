@@ -555,7 +555,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     onGetVolumeLevel = { readVolumeLevel() },
                     onSetVolumeLevel = { level -> applyVolumeLevel(level) },
                     onCopyStreamUrl = { copyCurrentStreamUrl() },
-                    onReloadStream = { reloadCurrentStream() },
+                    onReloadStream = { reloadCurrentStream(stripReferer = false) },
+                    onReloadStreamWithoutReferer = { reloadCurrentStream(stripReferer = true) },
                     streamUrl = currentStreamUrlState.value,
                     pageUrl = currentPageUrlState.value,
                     useProxy = currentUseProxy,
@@ -967,12 +968,31 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
-    /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls. */
-    private fun reloadCurrentStream() {
+    /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls or anti-hotlink 403s. */
+    private fun reloadCurrentStream(stripReferer: Boolean = false) {
         val player = exoPlayer ?: return
-        val httpFactory = cachedHttpFactory ?: return
         val url = currentStreamUrl.trim()
         if (url.isEmpty()) return
+        val httpFactory = if (stripReferer) {
+            currentReferer = ""
+            val rebuilt = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(12000)
+                .setReadTimeoutMs(18000)
+            val hdrs = LinkedHashMap<String, String>()
+            if (currentUserAgent.isNotBlank()) {
+                hdrs["User-Agent"] = currentUserAgent
+                rebuilt.setUserAgent(currentUserAgent)
+            }
+            if (currentCookie.isNotBlank()) hdrs["Cookie"] = currentCookie
+            if (hdrs.isNotEmpty()) {
+                rebuilt.setDefaultRequestProperties(hdrs)
+            }
+            cachedHttpFactory = rebuilt
+            rebuilt
+        } else {
+            cachedHttpFactory ?: return
+        }
         val resumePos = max(0L, player.currentPosition)
         try {
             player.setSeekParameters(if (currentIsHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
@@ -1096,6 +1116,7 @@ private fun NativeComposePlayerScreen(
     onSetVolumeLevel: (Float) -> Unit = {},
     onCopyStreamUrl: () -> Boolean = { false },
     onReloadStream: () -> Unit = {},
+    onReloadStreamWithoutReferer: () -> Unit = {},
     streamUrl: String = "",
     pageUrl: String = "",
     useProxy: Boolean = false,
@@ -1754,6 +1775,16 @@ private fun NativeComposePlayerScreen(
                         ) {
                             Text("重试")
                         }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            playbackError = ""
+                            isBuffering = true
+                            seekToast = "正在去防盗链重试..."
+                            onReloadStreamWithoutReferer()
+                        },
+                    ) {
+                        Text("去防盗链重试")
                     }
                 }
             }
