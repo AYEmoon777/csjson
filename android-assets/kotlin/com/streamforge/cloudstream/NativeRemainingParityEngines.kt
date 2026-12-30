@@ -2027,14 +2027,38 @@ object NativeManualExtractorLabEngine {
                 if (customReferer.isNotBlank()) put("referer", customReferer)
                 put("selectors", JSONObject().put("listSelector", "json:list").put("detailSelector", "json:vod_play_url"))
             }
+            val siteId = siteJson.optString("id")
+            val parsedImport = NativeParsedRepoImport(
+                sourceFormat = "json-list",
+                label = host,
+                category = "综合影视",
+                githubRepoName = "",
+                author = "ManualExtractor",
+                description = "手动提取 JSON API 源",
+                repositoryUrl = origin,
+                baseRawUrl = origin,
+                sites = listOf(
+                    NativeImportedSitePreview(
+                        id = siteId,
+                        name = host,
+                        mainUrl = origin,
+                        enabled = true,
+                        searchVerified = cardsCount > 0,
+                        playbackVerified = cardsCount > 0,
+                        cmsType = siteJson.optString("cmsType"),
+                        rawJson = siteJson,
+                    )
+                ),
+            )
             val res = NativeStore.applyImportedWorkspacePackage(
                 context = context,
+                imported = parsedImport,
+                selectedSiteIds = setOf(siteId),
                 mode = "merge",
+                overrideLabel = "",
+                overrideRepoName = "",
+                markUseProxy = useProxy,
                 targetWorkspaceId = workspaceId,
-                newLabel = "",
-                newCategory = "",
-                newGithubRepoName = "",
-                siteObjects = listOf(siteJson),
             )
             return res.fold(
                 onSuccess = { (snap, _) ->
@@ -2100,14 +2124,38 @@ object NativeManualExtractorLabEngine {
             })
         }
 
+        val siteId = siteJson.optString("id")
+        val parsedImport = NativeParsedRepoImport(
+            sourceFormat = "json-list",
+            label = siteName,
+            category = "综合影视",
+            githubRepoName = "",
+            author = "ManualExtractor",
+            description = "手动提取 HTML 站点源",
+            repositoryUrl = origin,
+            baseRawUrl = origin,
+            sites = listOf(
+                NativeImportedSitePreview(
+                    id = siteId,
+                    name = siteName,
+                    mainUrl = origin,
+                    enabled = true,
+                    searchVerified = cardLinks.isNotEmpty(),
+                    playbackVerified = m3u8Count > 0 || mp4Count > 0 || hasPlayerAaaa,
+                    cmsType = cmsType,
+                    rawJson = siteJson,
+                )
+            ),
+        )
         val res = NativeStore.applyImportedWorkspacePackage(
             context = context,
+            imported = parsedImport,
+            selectedSiteIds = setOf(siteId),
             mode = "merge",
+            overrideLabel = "",
+            overrideRepoName = "",
+            markUseProxy = useProxy,
             targetWorkspaceId = workspaceId,
-            newLabel = "",
-            newCategory = "",
-            newGithubRepoName = "",
-            siteObjects = listOf(siteJson),
         )
         return res.fold(
             onSuccess = { (snap, _) ->

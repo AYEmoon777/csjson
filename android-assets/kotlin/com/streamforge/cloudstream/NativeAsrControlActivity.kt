@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -52,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,7 +69,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.roundToInt
 
 /**
@@ -90,6 +97,8 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val EXTRA_SUBTITLE_MODE = "subtitleMode"
         const val EXTRA_SUBTITLE_FONT_SIZE = "subtitleFontSize"
         const val EXTRA_KARAOKE_ENABLED = "karaokeEnabled"
+        const val EXTRA_CLOUD_PROVIDER = "cloudProvider"
+        const val EXTRA_CLOUD_ENDPOINT = "cloudEndpoint"
 
         const val RESULT_MODEL = "model"
         const val RESULT_PRECISION = "precision"
@@ -103,6 +112,8 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val RESULT_SUBTITLE_MODE = "subtitleMode"
         const val RESULT_SUBTITLE_FONT_SIZE = "subtitleFontSize"
         const val RESULT_KARAOKE_ENABLED = "karaokeEnabled"
+        const val RESULT_CLOUD_PROVIDER = "cloudProvider"
+        const val RESULT_CLOUD_ENDPOINT = "cloudEndpoint"
         const val RESULT_OPEN_WEB_PANEL = "openWebPanel"
     }
 
@@ -111,8 +122,10 @@ class NativeAsrControlActivity : ComponentActivity() {
         CrashLogManager.install(this)
         applyDarkCinemaSystemBars(this, immersiveFullscreen = false)
 
+        val savedPrefs = NativeStore.getPlayerPrefs(this)
         val initialModel = LiveSubtitleEngine.normalizeLocalModel(
-            intent.getStringExtra(EXTRA_MODEL) ?: LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE
+            intent.getStringExtra(EXTRA_MODEL)
+                ?: savedPrefs.localModel.ifBlank { LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE }
         )
         val initialPrecision = intent.getStringExtra(EXTRA_PRECISION)
             ?.takeIf { it == SherpaLocalRecognizer.PRECISION_FP32 }
@@ -120,29 +133,39 @@ class NativeAsrControlActivity : ComponentActivity() {
         val initialQuant = OpenAsrLocalRecognizer.normalizeQuant(
             intent.getStringExtra(EXTRA_OPENASR_QUANT) ?: OpenAsrLocalRecognizer.QUANT_Q4_K
         )
-        val initialOffsetMs = intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0).coerceIn(-2000, 2000)
+        val initialOffsetMs = (if (intent.hasExtra(EXTRA_SYNC_OFFSET_MS)) {
+            intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, savedPrefs.syncOffsetMs)
+        } else {
+            savedPrefs.syncOffsetMs
+        }).coerceIn(-2000, 2000)
         val initialLanguage = SherpaLocalRecognizer.normalizeLanguage(
-            intent.getStringExtra(EXTRA_ASR_LANGUAGE) ?: "ja"
+            intent.getStringExtra(EXTRA_ASR_LANGUAGE) ?: savedPrefs.asrLanguage
         )
         val initialVadMode = LiveSubtitleEngine.normalizeVadMode(
-            intent.getStringExtra(EXTRA_VAD_MODE) ?: LiveSubtitleEngine.VAD_MODE_STANDARD
+            intent.getStringExtra(EXTRA_VAD_MODE) ?: savedPrefs.vadMode
         )
         val initialSyncStrategy = LiveSubtitleEngine.normalizeSyncStrategy(
             intent.getStringExtra(EXTRA_SYNC_STRATEGY) ?: LiveSubtitleEngine.SYNC_STRATEGY_AUTO
         )
         val githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
         val showDisplayControls = intent.hasExtra(EXTRA_SUBTITLE_ENABLED)
-        val initialSubtitleEnabled = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, false)
+        val initialSubtitleEnabled = intent.getBooleanExtra(EXTRA_SUBTITLE_ENABLED, savedPrefs.subtitleEnabled)
         val initialEnginePref = LiveSubtitleEngine.normalizeEnginePreference(
-            intent.getStringExtra(EXTRA_ENGINE_PREF) ?: LiveSubtitleEngine.PREF_AUTO
+            intent.getStringExtra(EXTRA_ENGINE_PREF) ?: savedPrefs.enginePref
         )
+        val initialCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(
+            intent.getStringExtra(EXTRA_CLOUD_PROVIDER) ?: savedPrefs.cloudProvider
+        )
+        val initialCloudEndpoint = (intent.getStringExtra(EXTRA_CLOUD_ENDPOINT) ?: savedPrefs.cloudEndpoint)
+            .trim()
+            .trimEnd('/')
         val initialSubtitleMode = intent.getStringExtra(EXTRA_SUBTITLE_MODE)?.takeIf {
             it == "bilingual" || it == "zh" || it == "ja"
-        } ?: "bilingual"
+        } ?: savedPrefs.subtitleMode
         val initialSubtitleFontSize = intent.getStringExtra(EXTRA_SUBTITLE_FONT_SIZE)?.takeIf {
             it == "sm" || it == "md" || it == "lg"
-        } ?: "md"
-        val initialKaraokeEnabled = intent.getBooleanExtra(EXTRA_KARAOKE_ENABLED, true)
+        } ?: savedPrefs.subtitleFontSize
+        val initialKaraokeEnabled = intent.getBooleanExtra(EXTRA_KARAOKE_ENABLED, savedPrefs.karaokeEnabled)
 
         setContent {
             StreamForgeM3Theme {
@@ -158,6 +181,8 @@ class NativeAsrControlActivity : ComponentActivity() {
                     showDisplayControls = showDisplayControls,
                     initialSubtitleEnabled = initialSubtitleEnabled,
                     initialEnginePref = initialEnginePref,
+                    initialCloudProvider = initialCloudProvider,
+                    initialCloudEndpoint = initialCloudEndpoint,
                     initialSubtitleMode = initialSubtitleMode,
                     initialSubtitleFontSize = initialSubtitleFontSize,
                     initialKaraokeEnabled = initialKaraokeEnabled,
@@ -165,7 +190,24 @@ class NativeAsrControlActivity : ComponentActivity() {
                         setResult(Activity.RESULT_CANCELED)
                         finish()
                     },
-                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, subMode, subFontSize, karaokeEnabled, openWebPanel ->
+                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, cloudProvider, cloudEndpoint, subMode, subFontSize, karaokeEnabled, openWebPanel ->
+                        val cur = NativeStore.getPlayerPrefs(this)
+                        NativeStore.savePlayerPrefs(
+                            this,
+                            cur.copy(
+                                localModel = model,
+                                asrLanguage = language,
+                                vadMode = vadMode,
+                                syncOffsetMs = offsetMs,
+                                subtitleEnabled = if (showDisplayControls) subEnabled else cur.subtitleEnabled,
+                                enginePref = enginePref,
+                                cloudProvider = cloudProvider,
+                                cloudEndpoint = cloudEndpoint,
+                                subtitleMode = if (showDisplayControls) subMode else cur.subtitleMode,
+                                subtitleFontSize = if (showDisplayControls) subFontSize else cur.subtitleFontSize,
+                                karaokeEnabled = if (showDisplayControls) karaokeEnabled else cur.karaokeEnabled,
+                            ),
+                        )
                         val result = Intent().apply {
                             putExtra(RESULT_MODEL, model)
                             putExtra(RESULT_PRECISION, precision)
@@ -174,9 +216,11 @@ class NativeAsrControlActivity : ComponentActivity() {
                             putExtra(RESULT_ASR_LANGUAGE, language)
                             putExtra(RESULT_VAD_MODE, vadMode)
                             putExtra(RESULT_SYNC_STRATEGY, syncStrategy)
+                            putExtra(RESULT_ENGINE_PREF, enginePref)
+                            putExtra(RESULT_CLOUD_PROVIDER, cloudProvider)
+                            putExtra(RESULT_CLOUD_ENDPOINT, cloudEndpoint)
                             if (showDisplayControls) {
                                 putExtra(RESULT_SUBTITLE_ENABLED, subEnabled)
-                                putExtra(RESULT_ENGINE_PREF, enginePref)
                                 putExtra(RESULT_SUBTITLE_MODE, subMode)
                                 putExtra(RESULT_SUBTITLE_FONT_SIZE, subFontSize)
                                 putExtra(RESULT_KARAOKE_ENABLED, karaokeEnabled)
@@ -378,6 +422,8 @@ private fun NativeAsrControlScreen(
     showDisplayControls: Boolean,
     initialSubtitleEnabled: Boolean,
     initialEnginePref: String,
+    initialCloudProvider: String,
+    initialCloudEndpoint: String,
     initialSubtitleMode: String,
     initialSubtitleFontSize: String,
     initialKaraokeEnabled: Boolean,
@@ -392,6 +438,8 @@ private fun NativeAsrControlScreen(
         syncStrategy: String,
         subtitleEnabled: Boolean,
         enginePref: String,
+        cloudProvider: String,
+        cloudEndpoint: String,
         subtitleMode: String,
         subtitleFontSize: String,
         karaokeEnabled: Boolean,
@@ -399,6 +447,7 @@ private fun NativeAsrControlScreen(
     ) -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var selectedModel by remember { mutableStateOf(initialModel) }
     var selectedPrecision by remember { mutableStateOf(initialPrecision) }
     var selectedQuant by remember { mutableStateOf(initialQuant) }
@@ -408,6 +457,11 @@ private fun NativeAsrControlScreen(
     var selectedSyncStrategy by remember { mutableStateOf(initialSyncStrategy) }
     var subtitleEnabled by remember { mutableStateOf(initialSubtitleEnabled) }
     var enginePref by remember { mutableStateOf(initialEnginePref) }
+    var cloudProvider by remember { mutableStateOf(initialCloudProvider) }
+    var cloudEndpointSaved by remember { mutableStateOf(initialCloudEndpoint) }
+    var cloudEndpointInput by remember { mutableStateOf(initialCloudEndpoint) }
+    var cloudTesting by remember { mutableStateOf(false) }
+    var cloudHint by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var subtitleMode by remember { mutableStateOf(initialSubtitleMode) }
     var subtitleFontSize by remember { mutableStateOf(initialSubtitleFontSize) }
     var karaokeEnabled by remember { mutableStateOf(initialKaraokeEnabled) }
@@ -502,6 +556,8 @@ private fun NativeAsrControlScreen(
                                     selectedSyncStrategy,
                                     subtitleEnabled,
                                     enginePref,
+                                    cloudProvider,
+                                    cloudEndpointSaved,
                                     subtitleMode,
                                     subtitleFontSize,
                                     karaokeEnabled,
@@ -559,6 +615,8 @@ private fun NativeAsrControlScreen(
                                     selectedSyncStrategy,
                                     subtitleEnabled,
                                     enginePref,
+                                    cloudProvider,
+                                    cloudEndpointSaved,
                                     subtitleMode,
                                     subtitleFontSize,
                                     karaokeEnabled,
@@ -718,6 +776,235 @@ private fun NativeAsrControlScreen(
                                 onClick = { karaokeEnabled = !karaokeEnabled },
                                 label = { Text("KTV逐字", fontSize = 11.sp, maxLines = 1) },
                                 modifier = Modifier.height(30.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 0B. Cloud Provider & Custom Backend URL Card (Free Public Cloud vs Custom Self-Hosted Backend)
+            ElevatedCard(
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "云端字幕通道",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Surface(
+                            color = if (cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_FREE) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                        ) {
+                            Text(
+                                text = if (cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_FREE) "免费公益云端" else "自建后端接口",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_FREE) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val isFree = cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_FREE
+                        Surface(
+                            color = if (isFree) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isFree) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE
+                                    enginePref = LiveSubtitleEngine.PREF_CLOUD
+                                    cloudHint = true to "已一键启用免费公益云端（SenseVoice CPU 优先 + GPU 限额兜底，零配置低发热）"
+                                },
+                        ) {
+                            Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("免费公益云端", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "免配置即用 · 仅发人声",
+                                    fontSize = 9.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        val isCustom = cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_CUSTOM
+                        Surface(
+                            color = if (isCustom) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCustom) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable {
+                                    cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_CUSTOM
+                                    enginePref = LiveSubtitleEngine.PREF_CLOUD
+                                    cloudHint = null
+                                },
+                        ) {
+                            Column(modifier = Modifier.padding(9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = if (cloudEndpointSaved.isNotBlank()) "自建后端(已配)" else "自建后端接口",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "独享 /api/subtitle 服务",
+                                    fontSize = 9.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    if (cloudProvider == LiveSubtitleEngine.CLOUD_PROVIDER_CUSTOM) {
+                        OutlinedTextField(
+                            value = cloudEndpointInput,
+                            onValueChange = { cloudEndpointInput = it },
+                            label = { Text("https://你的后端域名（无需填密钥）", fontSize = 10.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    val clean = cloudEndpointInput.trim().trimEnd('/')
+                                    if (!clean.startsWith("http://", ignoreCase = true) && !clean.startsWith("https://", ignoreCase = true)) {
+                                        cloudHint = false to "地址格式无效，请以 http:// 或 https:// 开头"
+                                    } else {
+                                        cloudEndpointSaved = clean
+                                        cloudEndpointInput = clean
+                                        cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_CUSTOM
+                                        enginePref = LiveSubtitleEngine.PREF_CLOUD
+                                        cloudHint = true to "已保存自建后端地址，点击底部「应用」后生效"
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp),
+                            ) {
+                                Text("保存", fontSize = 11.sp)
+                            }
+                            OutlinedButton(
+                                enabled = !cloudTesting,
+                                onClick = {
+                                    val cand = (cloudEndpointInput.trim().ifBlank { cloudEndpointSaved }).trimEnd('/')
+                                    if (!cand.startsWith("http://", ignoreCase = true) && !cand.startsWith("https://", ignoreCase = true)) {
+                                        cloudHint = false to "请先填入有效后端地址再测速"
+                                    } else {
+                                        cloudTesting = true
+                                        cloudHint = null
+                                        scope.launch {
+                                            val res = withContext(Dispatchers.IO) {
+                                                val t0 = System.currentTimeMillis()
+                                                var conn: HttpURLConnection? = null
+                                                try {
+                                                    val useProxy = NativeStore.loadSnapshot(context).proxyConfig.enabled
+                                                    conn = ProxyRouter.openConnection(URL("$cand/api/subtitle/translate-ja"), useProxy)
+                                                    conn.requestMethod = "POST"
+                                                    conn.connectTimeout = 6000
+                                                    conn.readTimeout = 6500
+                                                    conn.doOutput = true
+                                                    conn.setRequestProperty("Content-Type", "application/json")
+                                                    conn.outputStream.use { os ->
+                                                        os.write("{\"text\":\"テスト\"}".toByteArray(Charsets.UTF_8))
+                                                    }
+                                                    val code = conn.responseCode
+                                                    val elapsed = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                                    if (code !in 200..299) {
+                                                        false to "后端响应异常 (HTTP $code · ${elapsed}ms)"
+                                                    } else {
+                                                        val body = conn.inputStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                                                        val zh = try { JSONObject(body).optString("zh", "") } catch (_: Throwable) { "" }
+                                                        true to "连接正常 (${elapsed}ms${if (zh.isNotBlank()) " · 译文「$zh」" else ""})"
+                                                    }
+                                                } catch (_: Throwable) {
+                                                    false to "无法连接该后端地址，请检查域名与网络或使用免费公益云端"
+                                                } finally {
+                                                    try { conn?.disconnect() } catch (_: Throwable) {}
+                                                }
+                                            }
+                                            cloudTesting = false
+                                            cloudHint = res
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp),
+                            ) {
+                                Text(if (cloudTesting) "测速中..." else "测速", fontSize = 11.sp)
+                            }
+                            if (cloudEndpointSaved.isNotBlank() || cloudEndpointInput.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        cloudEndpointSaved = ""
+                                        cloudEndpointInput = ""
+                                        cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE
+                                        cloudHint = true to "已清空自建后端地址，已自动切回免费公益云端"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text("清空", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    val hint = cloudHint
+                    if (hint != null) {
+                        Surface(
+                            color = if (hint.first) {
+                                StreamForgeColors.ReadyGreen.copy(alpha = 0.14f)
+                            } else {
+                                StreamForgeColors.WarnAmber.copy(alpha = 0.16f)
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = hint.second,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(8.dp),
                             )
                         }
                     }

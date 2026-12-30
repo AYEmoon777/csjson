@@ -55,6 +55,8 @@ data class NativeSiteItem(
     val searchBlob: String,
     val rawJson: JSONObject,
     val cmsApiUrl: String = "",
+    val searchVerified: Boolean = false,
+    val playbackTrailerOnly: Boolean = false,
 )
 
 data class NativeWorkspaceItem(
@@ -242,6 +244,9 @@ data class NativePlayerPrefs(
     val playbackSpeed: Float = 1.0f,
     val aspectMode: String = "fit",
     val introSkipSec: Int = 85,
+    val enginePref: String = "auto",
+    val cloudProvider: String = "free_cloud",
+    val cloudEndpoint: String = "",
 )
 
 data class NativeFavoriteItem(
@@ -1142,6 +1147,7 @@ object NativeStore {
         overrideLabel: String,
         overrideRepoName: String,
         markUseProxy: Boolean = false,
+        targetWorkspaceId: String = "",
     ): Result<Pair<NativeAppSnapshot, String>> {
         val chosenPreviews = imported.sites.filter { selectedSiteIds.isEmpty() || selectedSiteIds.contains(it.id) }
         if (chosenPreviews.isEmpty()) {
@@ -1207,7 +1213,9 @@ object NativeStore {
                 return Result.success(nextSnap to "已新建仓库「$cleanLabel」并导入 ${newSites.size} 个站点")
             }
 
-            val activeWs = snap.activeWorkspace ?: snap.workspaces.firstOrNull()
+            val activeWs = (if (targetWorkspaceId.isNotBlank()) snap.workspaces.firstOrNull { it.id == targetWorkspaceId } else null)
+                ?: snap.activeWorkspace
+                ?: snap.workspaces.firstOrNull()
                 ?: return Result.failure(IllegalStateException("当前没有可用仓库，请先选择「新建独立仓库」"))
 
             if (mode == "replace") {
@@ -1581,6 +1589,47 @@ object NativeStore {
             }
             persistWorkspacesFromSnapshot(context, nextWorkspaces)
             appendLog("INFO", "SITE", "移动站点「${moving.name}」至仓库「${dstWs.label}」")
+            return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
+        }
+    }
+
+    /** Copies a site into another workspace (keeping the original site in source). */
+    fun copySiteToWorkspace(
+        context: Context,
+        fromWorkspaceId: String,
+        siteId: String,
+        toWorkspaceId: String,
+    ): Result<NativeAppSnapshot> {
+        if (fromWorkspaceId == toWorkspaceId) {
+            return Result.failure(IllegalArgumentException("目标仓库与当前仓库相同"))
+        }
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val srcWs = snap.workspaces.firstOrNull { it.id == fromWorkspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到源仓库"))
+            val dstWs = snap.workspaces.firstOrNull { it.id == toWorkspaceId }
+                ?: return Result.failure(IllegalArgumentException("未找到目标仓库"))
+            val srcSite = srcWs.sites.firstOrNull { it.id == siteId }
+                ?: return Result.failure(IllegalArgumentException("未找到要复制的站点"))
+            if (dstWs.sites.size >= MAX_SITES_PER_WORKSPACE) {
+                return Result.failure(IllegalStateException("目标仓库已达站点上限 ($MAX_SITES_PER_WORKSPACE)"))
+            }
+            val srcHost = srcSite.host.lowercase(Locale.US)
+            if (srcHost.isNotEmpty() && dstWs.sites.any { it.host.equals(srcHost, ignoreCase = true) }) {
+                return Result.failure(IllegalStateException("目标仓库「${dstWs.label}」已包含相同域名站点"))
+            }
+            val nowMs = System.currentTimeMillis()
+            val copyJson = copyJsonObject(srcSite.rawJson).apply {
+                put("id", "copy-$nowMs-${(srcSite.host.hashCode() and 0xFFFF)}")
+                put("createdAt", formatIsoUtc(nowMs))
+            }
+            val copiedItem = parseSingleSiteItem(copyJson, 0, dstWs.sites.size)
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                if (ws.id != toWorkspaceId) ws
+                else ws.copy(sites = listOf(copiedItem) + ws.sites)
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "SITE", "跨库复制「${srcSite.name}」至「${dstWs.label}」")
             return Result.success(patchWorkspacesSnapshot(context, nextWorkspaces, snap.activeWorkspaceId))
         }
     }
@@ -2399,6 +2448,66 @@ object NativeStore {
         }
         return mutateWatchHistoryItem(context, itemKey) { copy ->
             copy.put("tags", cleanArr)
+            copy
+        }
+    }
+
+    fun updateWatchHistoryNote(context: Context, itemKey: String, rawNote: String): NativeAppSnapshot {
+        val clean = rawNote.trim().take(500)
+        return mutateWatchHistoryItem(context, itemKey) { copy ->
+            if (clean.isEmpty()) {
+                copy.remove("note")
+                copy.remove("notes")
+            } else {
+                copy.put("note", clean)
+                val notesArr = JSONArray()
+                for (line in clean.split('\n')) {
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) notesArr.put(trimmed)
+                }
+                copy.put("notes", notesArr)
+            }
+            copy
+        }
+    }
+
+    fun updateWatchHistoryCapturedStream(
+        context: Context,
+        itemKey: String,
+        streamUrl: String,
+        isHls: Boolean,
+        referer: String = "",
+        userAgent: String = "",
+        pageUrl: String = "",
+        cookie: String = "",
+    ): NativeAppSnapshot {
+        val cleanStream = streamUrl.trim()
+        if (cleanStream.isEmpty()) return loadSnapshot(context)
+        val linkInfo = NativeParityEngines.analyzeStreamLink(
+            streamUrl = cleanStream,
+            referer = referer,
+            cookie = cookie,
+        )
+        return mutateWatchHistoryItem(context, itemKey, moveToFront = true) { copy ->
+            val nowMs = System.currentTimeMillis()
+            copy.put("streamUrl", cleanStream)
+            copy.put("lastStreamUrl", cleanStream)
+            copy.put("isHls", isHls)
+            copy.put("streamType", if (isHls) "hls" else "mp4")
+            if (referer.isNotBlank()) copy.put("referer", referer.trim())
+            if (userAgent.isNotBlank()) copy.put("userAgent", userAgent.trim())
+            if (pageUrl.isNotBlank()) copy.put("pageUrl", pageUrl.trim())
+            copy.put("lastSource", "in_app_browser")
+            copy.put("captureMethod", "browser_sniff")
+            copy.put("streamLinkType", linkInfo.type)
+            copy.put("streamLinkReason", linkInfo.reason)
+            if (linkInfo.streamHost.isNotBlank()) copy.put("streamHost", linkInfo.streamHost)
+            if (linkInfo.expiresAtMs != null && linkInfo.expiresAtMs > 0L) {
+                copy.put("streamExpiresAt", linkInfo.expiresAtMs)
+            } else {
+                copy.remove("streamExpiresAt")
+            }
+            copy.put("updatedAtMs", nowMs)
             copy
         }
     }
@@ -3345,7 +3454,7 @@ class $className : MainAPI() {
 
     /**
      * Full Gradle + CloudStream .cs3 multi-module repository ZIP (matching Web exporter.ts),
-     * containing settings.gradle.kts, build.gradle.kts, gradle.properties, .github/workflows/build.yml,
+     * containing Gradle settings/build scripts, gradle.properties, .github/workflows/build.yml,
      * repo.json, plugins.json, sources.json, and each enabled site's Kotlin Provider + Plugin entry.
      */
     fun exportFullGradleRepoZipBytes(
@@ -4864,6 +4973,13 @@ class $className : MainAPI() {
                 if (it == "fit" || it == "fill" || it == "16:9" || it == "4:3") it else "fit"
             }
             val safeIntroSkip = obj.optInt("introSkipSec", 85).coerceIn(15, 300)
+            val safeEnginePref = LiveSubtitleEngine.normalizeEnginePreference(
+                obj.optString("enginePref", LiveSubtitleEngine.PREF_AUTO)
+            )
+            val safeCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(
+                obj.optString("cloudProvider", LiveSubtitleEngine.CLOUD_PROVIDER_FREE)
+            )
+            val safeCloudEndpoint = obj.optString("cloudEndpoint", "").trim().trimEnd('/')
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -4876,6 +4992,9 @@ class $className : MainAPI() {
                 playbackSpeed = safeSpeed,
                 aspectMode = safeAspect,
                 introSkipSec = safeIntroSkip,
+                enginePref = safeEnginePref,
+                cloudProvider = safeCloudProvider,
+                cloudEndpoint = safeCloudEndpoint,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -4905,6 +5024,9 @@ class $className : MainAPI() {
             "fit"
         }
         val safeIntroSkip = playerPrefs.introSkipSec.coerceIn(15, 300)
+        val safeEnginePref = LiveSubtitleEngine.normalizeEnginePreference(playerPrefs.enginePref)
+        val safeCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(playerPrefs.cloudProvider)
+        val safeCloudEndpoint = playerPrefs.cloudEndpoint.trim().trimEnd('/')
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -4917,6 +5039,9 @@ class $className : MainAPI() {
             playbackSpeed = safeSpeed,
             aspectMode = safeAspect,
             introSkipSec = safeIntroSkip,
+            enginePref = safeEnginePref,
+            cloudProvider = safeCloudProvider,
+            cloudEndpoint = safeCloudEndpoint,
         )
         try {
             val obj = JSONObject()
@@ -4931,6 +5056,9 @@ class $className : MainAPI() {
                 .put("playbackSpeed", clean.playbackSpeed.toDouble())
                 .put("aspectMode", clean.aspectMode)
                 .put("introSkipSec", clean.introSkipSec)
+                .put("enginePref", clean.enginePref)
+                .put("cloudProvider", clean.cloudProvider)
+                .put("cloudEndpoint", clean.cloudEndpoint)
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()
@@ -5549,6 +5677,21 @@ class $className : MainAPI() {
         val ruleCount = selectors?.length() ?: 0
         val summaryLine = "${host.ifBlank { baseUrl }} · $ruleCount 项规则"
         val blob = "$name $host $baseUrl".lowercase(Locale.US)
+        val cmsApiUrl = s.optString("cmsApiUrl", "").trim()
+        val rulesObj = s.optJSONObject("rules")
+        val searchTpl = rulesObj?.optString("searchUrlTemplate", "").orEmpty().trim()
+        val searchCfgVerified = s.optJSONObject("searchConfig")?.optBoolean("verified", false) == true
+        val playableVerified = s.optBoolean("playableVerified", false)
+        val searchVerified = s.optBoolean("searchVerified", false) ||
+            searchCfgVerified ||
+            cmsApiUrl.isNotEmpty() ||
+            searchTpl.isNotEmpty()
+        val playbackNote = s.optString("playbackNote", "")
+        val playbackTrailerOnly = !playableVerified && (
+            s.optBoolean("playbackTrailerOnly", false) ||
+                rulesObj?.optBoolean("trailerOnly", false) == true ||
+                playbackNote.contains("样片")
+            )
         return NativeSiteItem(
             id = s.optString("id", "site-$wsIndex-$siteIndex").ifBlank { "site-$wsIndex-$siteIndex" },
             name = name,
@@ -5557,11 +5700,13 @@ class $className : MainAPI() {
             enabled = s.optBoolean("enabled", true),
             useProxy = s.optBoolean("useProxy", false),
             ruleCount = ruleCount,
-            playableVerified = s.optBoolean("playableVerified", false),
+            playableVerified = playableVerified,
             summaryLine = summaryLine,
             searchBlob = blob,
             rawJson = s,
-            cmsApiUrl = s.optString("cmsApiUrl", "").trim(),
+            cmsApiUrl = cmsApiUrl,
+            searchVerified = searchVerified,
+            playbackTrailerOnly = playbackTrailerOnly,
         )
     }
 
@@ -5700,7 +5845,7 @@ class $className : MainAPI() {
         }
     }
 
-    private fun extractHost(url: String): String {
+    fun extractHost(url: String): String {
         if (url.isBlank()) return ""
         return try {
             android.net.Uri.parse(url).host?.removePrefix("www.") ?: ""
@@ -7927,6 +8072,150 @@ class $className : MainAPI() {
                 )
             }
         }
+    }
+
+    /**
+     * Syncs all workspace sites with verified playable status into site memory
+     * if their host is not yet present in memory records.
+     */
+    fun syncVerifiedWorkspaceSitesToMemory(context: Context): Pair<Int, NativeAppSnapshot> {
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val existingHosts = HashSet<String>(snap.memoryRecords.size)
+            val mergedArr = JSONArray()
+            for (rec in snap.memoryRecords) {
+                val h = rec.host.trim().lowercase(Locale.US)
+                if (h.isNotEmpty()) existingHosts.add(h)
+                mergedArr.put(rec.rawJson)
+            }
+
+            val nowIso = formatIsoUtc(System.currentTimeMillis())
+            var addedCount = 0
+            val seenNewHosts = HashSet<String>()
+            for (ws in snap.workspaces) {
+                for (site in ws.sites) {
+                    if (!site.playableVerified) continue
+                    val host = site.host.trim().lowercase(Locale.US)
+                    if (host.isEmpty() || existingHosts.contains(host) || !seenNewHosts.add(host)) continue
+                    val rules = site.rawJson.optJSONObject("rules")
+                    val cmsType = rules?.optString("cmsType", "").orEmpty().ifBlank {
+                        if (site.cmsApiUrl.isNotEmpty()) "MacCMS JSON API" else ws.category.ifBlank { "已验证站点" }
+                    }
+                    val memObj = JSONObject().apply {
+                        put("id", "mem-$host")
+                        put("host", host)
+                        put("mainUrl", site.baseUrl)
+                        put("siteName", site.name)
+                        put("name", site.name)
+                        put("category", ws.category.ifBlank { "综合影视" })
+                        put("cmsType", cmsType)
+                        put("cmsApiUrl", site.cmsApiUrl)
+                        put("searchUrlTemplate", rules?.optString("searchUrlTemplate", "").orEmpty())
+                        put("listSelector", rules?.optString("listSelector", "").orEmpty())
+                        put("detailSelector", rules?.optString("detailSelector", "").orEmpty())
+                        put("playableVerified", true)
+                        put("searchVerified", site.searchVerified)
+                        put("useProxy", site.useProxy)
+                        put("requiresWebView", site.rawJson.optBoolean("requiresWebView", false))
+                        put("solutionSummary", buildString {
+                            append(cmsType)
+                            if (site.cmsApiUrl.isNotEmpty()) append(" · CMS直连")
+                            if (site.searchVerified) append(" · 目录已过")
+                            append(" · 已验证可播")
+                        })
+                        put("updatedAt", nowIso)
+                        if (rules != null) put("rules", copyJsonObject(rules))
+                    }
+                    mergedArr.put(memObj)
+                    addedCount++
+                }
+            }
+
+            if (addedCount > 0) {
+                writeText(File(dir(context), FILE_MEMORY), mergedArr.toString())
+                cachedSnapshot = null
+                appendLog("INFO", "MEMORY", "已同步 $addedCount 个仓库已验站点到历史记忆库")
+            }
+            val updated = loadSnapshot(context, forceReload = true)
+            return addedCount to updated
+        }
+    }
+
+    private val posterOgRegex = Regex(
+        """<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image|og:image:url)["'][^>]+content=["']([^"']+)["']""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val posterOgRevRegex = Regex(
+        """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image|og:image:url)["']""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val posterImgAttrRegex = Regex(
+        """<img[^>]+(?:data-original|data-src|data-lazy-src|src)=["']([^"']+\.(?:jpg|jpeg|png|webp)(?:\?[^"']*)?)["']""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Fetches detail/page HTML when a WatchHistory item is missing posterUrl,
+     * extracts og:image or cover img URL, persists it back into history JSON,
+     * and returns (updatedSnapshot, resolvedPosterUrl) on success.
+     */
+    fun recoverAndPersistHistoryPoster(
+        context: Context,
+        itemKey: String,
+    ): Pair<NativeAppSnapshot, String>? {
+        val snap = loadSnapshot(context)
+        val item = snap.watchHistory.firstOrNull { it.key == itemKey } ?: return null
+        if (item.posterUrl.isNotBlank()) return null
+        val targetPage = item.detailUrl.ifBlank { item.pageUrl }.trim()
+        if (!targetPage.startsWith("http://", true) && !targetPage.startsWith("https://", true)) {
+            return null
+        }
+
+        var conn: HttpURLConnection? = null
+        val resolvedUrl = try {
+            conn = ProxyRouter.openConnection(URL(targetPage), item.useProxy)
+            conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = true
+            conn.connectTimeout = 5000
+            conn.readTimeout = 6000
+            conn.setRequestProperty(
+                "User-Agent",
+                item.userAgent.ifBlank {
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
+                },
+            )
+            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*")
+            if (conn.responseCode !in 200..299) return null
+            val html = readBoundedUtf8(conn.inputStream ?: return null, 320_000)
+            if (html.length < 80) return null
+            val finalBase = conn.url?.toString() ?: targetPage
+            val rawCandidate = posterOgRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?: posterOgRevRegex.find(html)?.groupValues?.getOrNull(1)?.trim()
+                ?: posterImgAttrRegex.findAll(html)
+                    .map { it.groupValues[1].trim() }
+                    .firstOrNull { cand ->
+                        val low = cand.lowercase(Locale.US)
+                        !low.contains("logo") && !low.contains("avatar") && !low.contains("icon") && !low.contains("placeholder")
+                    }
+                ?: ""
+            if (rawCandidate.isBlank()) "" else resolveRelativeHttpUrl(finalBase, rawCandidate)
+        } catch (_: Throwable) {
+            ""
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+
+        if (resolvedUrl.isBlank()) return null
+        val updated = mutateWatchHistoryItem(context, itemKey) { copy ->
+            if (copy.optString("posterUrl", "").isBlank()) {
+                copy.put("posterUrl", resolvedUrl)
+            }
+            copy
+        }
+        return updated to resolvedUrl
     }
 }
 

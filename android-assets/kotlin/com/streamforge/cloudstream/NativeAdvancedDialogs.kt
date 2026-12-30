@@ -1155,7 +1155,7 @@ fun NativeDeepExtractorWorkbenchDialog(
     val scope = rememberCoroutineScope()
     var selectedSiteId by remember(initialSite.id) { mutableStateOf(initialSite.id) }
     val site = allSitesInWorkspace.firstOrNull { it.id == selectedSiteId } ?: initialSite
-    var activeTab by remember { mutableIntStateOf(0) } // 0=Headers, 1=HTML+Selector, 2=SearchProbe, 3=FastDecrypt
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Headers, 1=HTML+Selector, 2=Categories, 3=SearchProbe, 4=Linked+FastDecrypt
 
     // Tab 0: Custom Headers / Cookie
     val initHttpCfg = remember(site.id, site.rawJson) { NativeKeystoreAndBrainEngine.getSiteCustomHttpConfig(site) }
@@ -1174,12 +1174,25 @@ fun NativeDeepExtractorWorkbenchDialog(
     var rulePattern by remember { mutableStateOf("a[href]") }
     var ruleResult by remember { mutableStateOf<NativeKeystoreAndBrainEngine.RuleTestResult?>(null) }
 
-    // Tab 2: Multi-Search-Catalog Candidate Prober
+    // Tab 2: Site Categories Editor & Proofreading
+    var siteCategories by remember(site.id, site.rawJson) {
+        mutableStateOf(NativeKeystoreAndBrainEngine.readSiteCategories(site))
+    }
+    var newCatName by remember(site.id) { mutableStateOf("") }
+    var newCatPath by remember(site.id) { mutableStateOf("") }
+    var catStatusNote by remember(site.id) { mutableStateOf("") }
+
+    // Tab 3: Multi-Search-Catalog Candidate Prober
     var searchKeyword by remember { mutableStateOf("斗罗") }
     var probingSearch by remember { mutableStateOf(false) }
     var searchProbes by remember(site.id) { mutableStateOf<List<NativeKeystoreAndBrainEngine.SearchCandidateProbeResult>>(emptyList()) }
 
-    // Tab 3: Fast Episode Direct Decrypt Pipeline
+    // Tab 4: Linked Single-VOD Multi-Line Verifier + Fast Episode Direct Decrypt Pipeline
+    var linkedVodTitle by remember(site.id) { mutableStateOf("") }
+    var linkedDetailUrl by remember(site.id) { mutableStateOf("") }
+    var testingLinkedVod by remember { mutableStateOf(false) }
+    var linkedVodReport by remember(site.id) { mutableStateOf<NativeKeystoreAndBrainEngine.LinkedVodTestReport?>(null) }
+    var selectedLinkedLineIdx by remember(site.id) { mutableIntStateOf(0) }
     var episodeUrlInput by remember(site.id) { mutableStateOf(site.baseUrl) }
     var decrypting by remember { mutableStateOf(false) }
     var decryptReport by remember(site.id) { mutableStateOf<NativeKeystoreAndBrainEngine.FastEpisodePipelineReport?>(null) }
@@ -1222,8 +1235,9 @@ fun NativeDeepExtractorWorkbenchDialog(
                     listOf(
                         0 to "Headers/Cookie",
                         1 to "源码&规则测试",
-                        2 to "多搜索嗅探",
-                        3 to "极速直解",
+                        2 to "分类管理(${siteCategories.size})",
+                        3 to "多搜索嗅探",
+                        4 to "单部联测&直解",
                     ).forEach { (idx, lbl) ->
                         FilterChip(
                             selected = activeTab == idx,
@@ -1483,6 +1497,168 @@ fun NativeDeepExtractorWorkbenchDialog(
                     }
 
                     2 -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "已提取片库分类 (${siteCategories.size})",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = StreamForgeLightColors.Slate900,
+                            )
+                            OutlinedButton(
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                                modifier = Modifier.height(28.dp),
+                                onClick = {
+                                    val (cleaned, removed) = NativeKeystoreAndBrainEngine.proofreadSiteCategories(siteCategories, site.name)
+                                    siteCategories = cleaned
+                                    val updated = NativeKeystoreAndBrainEngine.saveSiteCategories(context, workspaceId, site.id, cleaned)
+                                    catStatusNote = if (removed > 0) {
+                                        "已除错校对：剔除 $removed 个干扰或重复项，保留 ${cleaned.size} 个有效分类"
+                                    } else {
+                                        "校对完成：当前 ${cleaned.size} 个分类均为有效栏目"
+                                    }
+                                    onSiteUpdated(updated, catStatusNote)
+                                },
+                            ) {
+                                Text("除错校对", fontSize = 10.5.sp, color = StreamForgeLightColors.Emerald700)
+                            }
+                        }
+
+                        if (catStatusNote.isNotBlank()) {
+                            Surface(
+                                color = StreamForgeLightColors.Emerald50,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = catStatusNote,
+                                    fontSize = 10.5.sp,
+                                    color = StreamForgeLightColors.Emerald700,
+                                    modifier = Modifier.padding(8.dp),
+                                )
+                            }
+                        }
+
+                        if (siteCategories.isEmpty()) {
+                            Surface(
+                                color = StreamForgeLightColors.Slate50,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "当前站点暂无分类规则，可在下方手动添加（如「国产剧」 + 「/vodtype/13.html」）。",
+                                    fontSize = 10.5.sp,
+                                    color = StreamForgeLightColors.Slate500,
+                                    modifier = Modifier.padding(10.dp),
+                                )
+                            }
+                        } else {
+                            siteCategories.forEachIndexed { idx, cat ->
+                                Surface(
+                                    color = StreamForgeLightColors.White,
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(cat.name, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate900)
+                                                Surface(
+                                                    color = StreamForgeLightColors.Blue50,
+                                                    shape = RoundedCornerShape(4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = cat.tvType,
+                                                        fontSize = 9.5.sp,
+                                                        color = StreamForgeLightColors.Blue700,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = cat.path,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = StreamForgeLightColors.Slate500,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        Text(
+                                            text = "移除",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = StreamForgeLightColors.Rose600,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    val next = siteCategories.filterIndexed { i, _ -> i != idx }
+                                                    siteCategories = next
+                                                    val updated = NativeKeystoreAndBrainEngine.saveSiteCategories(context, workspaceId, site.id, next)
+                                                    catStatusNote = "已移除分类「${cat.name}」"
+                                                    onSiteUpdated(updated, catStatusNote)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Text("新增自定义分类", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate700)
+                        OutlinedTextField(
+                            value = newCatName,
+                            onValueChange = { newCatName = it },
+                            label = { Text("分类名（如 国产剧、美剧）", fontSize = 10.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = newCatPath,
+                            onValueChange = { newCatPath = it },
+                            label = { Text("路径（如 /vodtype/13.html）", fontSize = 10.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            enabled = newCatName.isNotBlank() && newCatPath.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val cleanName = newCatName.trim()
+                                val rawPath = newCatPath.trim()
+                                val normPath = if (rawPath.startsWith("http", ignoreCase = true) || rawPath.startsWith("/")) rawPath else "/$rawPath"
+                                val tv = NativeKeystoreAndBrainEngine.classifyTvType(cleanName, normPath)
+                                val next = siteCategories + NativeKeystoreAndBrainEngine.NativeSiteCategory(cleanName, normPath, tv)
+                                siteCategories = next
+                                newCatName = ""
+                                newCatPath = ""
+                                val updated = NativeKeystoreAndBrainEngine.saveSiteCategories(context, workspaceId, site.id, next)
+                                catStatusNote = "已添加分类「$cleanName」($tv)"
+                                onSiteUpdated(updated, catStatusNote)
+                            },
+                        ) {
+                            Text("添加分类并保存", fontSize = 11.5.sp)
+                        }
+                    }
+
+                    3 -> {
                         Text(
                             text = "按当前站点 CMS 家族自动生成多套搜索目录候选，批量探测并对比真实命中片目数，一键切换最优模板。",
                             fontSize = 10.5.sp,
@@ -1554,7 +1730,148 @@ fun NativeDeepExtractorWorkbenchDialog(
 
                     else -> {
                         Text(
-                            text = "输入任意剧集/播放页链接，执行 7 阶段极速直解（player_aaaa encrypt 0/1/2 + MacPlayer + JSON播放器 + inline atob + 1跳 iframe 下钻）并输出完整回退日志。",
+                            text = "联动片名或指定单部详情页 URL，并发实测单部正片的全部播放线路（最多 5 条）并直接抓流。",
+                            fontSize = 10.5.sp,
+                            color = StreamForgeLightColors.Slate500,
+                        )
+                        OutlinedTextField(
+                            value = linkedVodTitle,
+                            onValueChange = { linkedVodTitle = it },
+                            label = { Text("联动片名：测单部正片与线路（留空测样本）", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = linkedDetailUrl,
+                            onValueChange = { linkedDetailUrl = it },
+                            label = { Text("可选：指定单部详情页 URL（会覆盖片名）", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        if (linkedDetailUrl.isNotBlank() && linkedVodTitle.isNotBlank()) {
+                            Text(
+                                text = "已指定单部详情页 URL，将仅测试该影片的播放线路（忽略片名「${linkedVodTitle.trim()}」）。",
+                                fontSize = 10.sp,
+                                color = StreamForgeLightColors.Amber700,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                enabled = !testingLinkedVod,
+                                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Violet600),
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    testingLinkedVod = true
+                                    scope.launch {
+                                        val rep = withContext(Dispatchers.IO) {
+                                            NativeKeystoreAndBrainEngine.runLinkedVodLineVerification(
+                                                site = site,
+                                                titleQuery = linkedVodTitle,
+                                                explicitDetailUrl = linkedDetailUrl,
+                                            )
+                                        }
+                                        testingLinkedVod = false
+                                        linkedVodReport = rep
+                                        selectedLinkedLineIdx = 0
+                                        if (rep.detailUrl.isNotBlank() && episodeUrlInput == site.baseUrl) {
+                                            episodeUrlInput = rep.detailUrl
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text(if (testingLinkedVod) "联测多线路中..." else "一键联动测单部线路", fontSize = 11.5.sp)
+                            }
+                            if (linkedDetailUrl.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { copyTextWithToast(context, "详情页 URL", linkedDetailUrl) },
+                                ) { Text("复制", fontSize = 11.sp) }
+                            }
+                        }
+
+                        val lv = linkedVodReport
+                        if (lv != null) {
+                            Surface(
+                                color = if (lv.ok) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Amber50,
+                                border = BorderStroke(1.dp, if (lv.ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Amber200),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(lv.summary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    if (lv.detailUrl.isNotBlank()) {
+                                        Text(
+                                            text = lv.detailUrl,
+                                            fontSize = 9.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = StreamForgeLightColors.Blue700,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (lv.lineResults.isNotEmpty()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            lv.lineResults.forEachIndexed { i, lr ->
+                                                FilterChip(
+                                                    selected = selectedLinkedLineIdx == i,
+                                                    onClick = { selectedLinkedLineIdx = i },
+                                                    label = {
+                                                        Text(
+                                                            text = "${lr.lineName}${if (lr.ok) "✓" else ""}",
+                                                            fontSize = 10.sp,
+                                                        )
+                                                    },
+                                                )
+                                            }
+                                        }
+                                        val activeLineRes = lv.lineResults.getOrNull(selectedLinkedLineIdx.coerceIn(0, lv.lineResults.lastIndex))
+                                        if (activeLineRes != null) {
+                                            Text(
+                                                text = "样片集数：${activeLineRes.episodeTitle}${if (activeLineRes.methods.isNotEmpty()) " · ${activeLineRes.methods.joinToString("+")}" else ""}",
+                                                fontSize = 10.sp,
+                                                color = StreamForgeLightColors.Slate700,
+                                            )
+                                            if (activeLineRes.streams.isNotEmpty()) {
+                                                val s0 = activeLineRes.streams.first()
+                                                Text(
+                                                    text = s0,
+                                                    fontSize = 9.5.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = StreamForgeLightColors.Emerald700,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Button(
+                                                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        modifier = Modifier.height(28.dp),
+                                                        onClick = {
+                                                            onPlayDirectStream(s0, "${lv.matchedTitle} · ${activeLineRes.lineName}", activeLineRes.episodeUrl, site.useProxy)
+                                                        },
+                                                    ) { Text("立即播此线路", fontSize = 10.5.sp) }
+                                                    OutlinedButton(
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                        modifier = Modifier.height(28.dp),
+                                                        onClick = { copyTextWithToast(context, "线路直链", s0) },
+                                                    ) { Text("复制直链", fontSize = 10.5.sp) }
+                                                }
+                                            } else if (activeLineRes.error.isNotBlank()) {
+                                                Text(activeLineRes.error, fontSize = 10.sp, color = StreamForgeLightColors.Rose600)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+                        Text(
+                            text = "单剧集播放页 7 阶段极速直解（player_aaaa / MacPlayer / JSON播放器 / atob / 1跳 iframe）",
                             fontSize = 10.5.sp,
                             color = StreamForgeLightColors.Slate500,
                         )

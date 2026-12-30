@@ -1416,6 +1416,268 @@ object NativeKeystoreAndBrainEngine {
     }
 
     // =========================================================================
+    // ITEM 10B: Site Categories Editor & Proofreading (ExtractorWorkbench parity)
+    // =========================================================================
+
+    data class NativeSiteCategory(
+        val name: String,
+        val path: String,
+        val tvType: String,
+    )
+
+    fun classifyTvType(name: String, path: String = ""): String {
+        val text = "$name $path".lowercase(Locale.US)
+        return when {
+            listOf("动漫", "番剧", "anime", "cartoon", "donghua", "comic").any { text.contains(it) } -> "Anime"
+            listOf("电影", "影片", "movie", "film", "dianying", "大片").any { text.contains(it) } -> "Movie"
+            listOf("剧集", "连续剧", "电视剧", "美剧", "韩剧", "日剧", "国产剧", "series", "drama").any { text.contains(it) } -> "TvSeries"
+            listOf("纪录", "documentary", "jilu").any { text.contains(it) } -> "Documentary"
+            listOf("综艺", "variety", "zongyi").any { text.contains(it) } -> "Variety"
+            else -> "Others"
+        }
+    }
+
+    fun readSiteCategories(site: NativeSiteItem): List<NativeSiteCategory> {
+        val arr = site.rawJson.optJSONArray("categories") ?: return emptyList()
+        val out = ArrayList<NativeSiteCategory>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name", "").trim()
+            val path = o.optString("path", "").trim()
+            if (name.isEmpty() || path.isEmpty()) continue
+            val tvType = o.optString("tvType", "").trim().ifBlank { classifyTvType(name, path) }
+            out.add(NativeSiteCategory(name = name, path = path, tvType = tvType))
+        }
+        return out
+    }
+
+    fun proofreadSiteCategories(
+        categories: List<NativeSiteCategory>,
+        siteName: String = "",
+    ): Pair<List<NativeSiteCategory>, Int> {
+        val noiseKeywords = setOf(
+            "首页", "登录", "注册", "会员", "充值", "vip", "下载", "app", "历史", "观看历史",
+            "收藏", "留言", "求片", "专题", "排行榜", "排行", "热搜", "搜索", "联系", "声明",
+            "关于", "rss", "sitemap", "home", "login", "register", "history", "search",
+        )
+        val cleanSiteName = siteName.trim().lowercase(Locale.US)
+        val seenPaths = HashSet<String>()
+        val seenNames = HashSet<String>()
+        val kept = ArrayList<NativeSiteCategory>(categories.size)
+        for (cat in categories) {
+            val name = cat.name.trim()
+            val path = cat.path.trim()
+            if (name.isEmpty() || path.isEmpty() || name.length > 24) continue
+            val lowerName = name.lowercase(Locale.US)
+            val lowerPath = path.lowercase(Locale.US)
+            if (cleanSiteName.length >= 2 && lowerName == cleanSiteName) continue
+            if (noiseKeywords.any { lowerName == it || lowerName.contains("登录") || lowerName.contains("观看历史") }) continue
+            if (lowerPath == "/" || lowerPath.contains("login") || lowerPath.contains("register") || lowerPath.contains("javascript:")) continue
+            if (!seenPaths.add(lowerPath) || !seenNames.add(lowerName)) continue
+            kept.add(cat.copy(tvType = cat.tvType.ifBlank { classifyTvType(name, path) }))
+        }
+        val removed = (categories.size - kept.size).coerceAtLeast(0)
+        return kept to removed
+    }
+
+    fun saveSiteCategories(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        categories: List<NativeSiteCategory>,
+    ): NativeAppSnapshot {
+        return NativeStore.patchSiteRawJson(context, workspaceId, siteId) { obj ->
+            val catArr = JSONArray()
+            val tvSet = LinkedHashSet<String>()
+            for (c in categories) {
+                val n = c.name.trim()
+                val p = c.path.trim()
+                if (n.isEmpty() || p.isEmpty()) continue
+                val tv = c.tvType.ifBlank { classifyTvType(n, p) }
+                catArr.put(
+                    JSONObject().apply {
+                        put("name", n)
+                        put("path", p)
+                        put("tvType", tv)
+                    }
+                )
+                if (tv != "Others") tvSet.add(tv)
+            }
+            obj.put("categories", catArr)
+            val tvArr = JSONArray()
+            for (tv in tvSet) tvArr.put(tv)
+            if (tvArr.length() > 0) obj.put("tvTypes", tvArr)
+        }
+    }
+
+    // =========================================================================
+    // ITEM 10C: Linked Single-VOD Title / Explicit Detail Line Verification
+    // =========================================================================
+
+    data class LinkedLineStreamResult(
+        val lineName: String,
+        val episodeTitle: String,
+        val episodeUrl: String,
+        val ok: Boolean,
+        val streams: List<String>,
+        val methods: List<String>,
+        val error: String = "",
+    )
+
+    data class LinkedVodTestReport(
+        val ok: Boolean,
+        val matchedTitle: String,
+        val detailUrl: String,
+        val lineResults: List<LinkedLineStreamResult>,
+        val elapsedMs: Long,
+        val summary: String,
+    )
+
+    fun runLinkedVodLineVerification(
+        site: NativeSiteItem,
+        titleQuery: String,
+        explicitDetailUrl: String,
+    ): LinkedVodTestReport {
+        val t0 = System.currentTimeMillis()
+        val cleanDetail = explicitDetailUrl.trim()
+        val cleanQuery = titleQuery.trim()
+        val searchTpl = site.rawJson.optJSONObject("rules")?.optString("searchUrlTemplate", "")
+            ?.ifBlank { site.rawJson.optString("searchUrlTemplate", "") }.orEmpty()
+
+        val targetItem: NativeVodSearchItem? = if (cleanDetail.isNotEmpty()) {
+            NativeVodSearchItem(
+                id = "linked_${cleanDetail.hashCode()}",
+                title = cleanQuery.ifBlank { cleanDetail.substringAfterLast('/').ifBlank { site.name } },
+                posterUrl = "",
+                remarks = "",
+                typeName = "联动单部",
+                year = "",
+                area = "",
+                playLines = emptyList(),
+                sourceSiteName = site.name,
+                sourceBaseUrl = site.baseUrl,
+                detailUrl = cleanDetail,
+                engineTag = "联动指定",
+            )
+        } else {
+            val kw = cleanQuery.ifBlank {
+                // fallback to first sample item or common keyword
+                val samples = site.rawJson.optJSONArray("sampleItems")
+                val sampleTitle = samples?.optJSONObject(0)?.optString("title", "").orEmpty().trim()
+                sampleTitle.ifBlank { "斗罗" }
+            }
+            val cmsRes = if (site.cmsApiUrl.isNotBlank() || cleanQuery.isNotEmpty()) {
+                NativeStore.searchVodCatalog(
+                    siteName = site.name,
+                    rawBaseUrl = site.baseUrl,
+                    keyword = kw,
+                    useProxy = site.useProxy,
+                    cachedCmsApiUrl = site.cmsApiUrl,
+                )
+            } else {
+                NativeVodSearchResult(ok = false, message = "")
+            }
+            if (cmsRes.ok && cmsRes.items.isNotEmpty()) {
+                cmsRes.items.firstOrNull { it.title.contains(kw, ignoreCase = true) } ?: cmsRes.items.first()
+            } else {
+                val fb = NativeStore.searchVodHtmlOrSsrFallback(
+                    siteName = site.name,
+                    rawBaseUrl = site.baseUrl,
+                    keyword = kw,
+                    useProxy = site.useProxy,
+                    customSearchTemplate = searchTpl,
+                )
+                if (fb.ok && fb.items.isNotEmpty()) {
+                    fb.items.firstOrNull { it.title.contains(kw, ignoreCase = true) } ?: fb.items.first()
+                } else {
+                    null
+                }
+            }
+        }
+
+        if (targetItem == null) {
+            return LinkedVodTestReport(
+                ok = false,
+                matchedTitle = cleanQuery.ifBlank { site.name },
+                detailUrl = "",
+                lineResults = emptyList(),
+                elapsedMs = System.currentTimeMillis() - t0,
+                summary = "未检索到匹配片目（可尝试指定详情页 URL 或更换联动片名）",
+            )
+        }
+
+        val enriched = if (targetItem.playLines.isEmpty() && targetItem.detailUrl.isNotBlank()) {
+            NativeStore.fetchVodItemDetail(targetItem, site.useProxy)
+        } else {
+            targetItem
+        }
+
+        val results = ArrayList<LinkedLineStreamResult>()
+        val lines = enriched.playLines.take(5)
+        if (lines.isNotEmpty()) {
+            for (line in lines) {
+                val ep = line.episodes.firstOrNull() ?: continue
+                if (NativeStore.isDirectMediaUrl(ep.url)) {
+                    results.add(
+                        LinkedLineStreamResult(
+                            lineName = line.lineName,
+                            episodeTitle = ep.name,
+                            episodeUrl = ep.url,
+                            ok = true,
+                            streams = listOf(ep.url),
+                            methods = listOf("直接直链"),
+                        )
+                    )
+                } else {
+                    val rep = runFastEpisodeDecryptPipeline(site, ep.url)
+                    results.add(
+                        LinkedLineStreamResult(
+                            lineName = line.lineName,
+                            episodeTitle = ep.name,
+                            episodeUrl = ep.url,
+                            ok = rep.ok,
+                            streams = rep.streams,
+                            methods = rep.methods,
+                            error = if (rep.blockedByChallenge) "遇到人机验证拦截" else if (!rep.ok) "未检测到有效媒体流" else "",
+                        )
+                    )
+                }
+            }
+        } else {
+            val probeUrl = enriched.detailUrl.ifBlank { cleanDetail }
+            if (probeUrl.isNotBlank()) {
+                val rep = runFastEpisodeDecryptPipeline(site, probeUrl)
+                results.add(
+                    LinkedLineStreamResult(
+                        lineName = "默认线路",
+                        episodeTitle = enriched.title,
+                        episodeUrl = probeUrl,
+                        ok = rep.ok,
+                        streams = rep.streams,
+                        methods = rep.methods,
+                        error = if (rep.blockedByChallenge) "遇到人机验证拦截" else if (!rep.ok) "详情页暂未直出流媒体" else "",
+                    )
+                )
+            }
+        }
+
+        val elapsed = System.currentTimeMillis() - t0
+        val okCount = results.count { it.ok }
+        return LinkedVodTestReport(
+            ok = okCount > 0,
+            matchedTitle = enriched.title.ifBlank { targetItem.title },
+            detailUrl = enriched.detailUrl.ifBlank { targetItem.detailUrl },
+            lineResults = results,
+            elapsedMs = elapsed,
+            summary = if (results.isEmpty()) {
+                "已命中「${enriched.title}」，但未解析到播放线路"
+            } else {
+                "「${enriched.title}」共测 ${results.size} 条线路，$okCount 条直解可播 · ${elapsed}ms"
+            },
+        )
+    }
+
+    // =========================================================================
     // ITEM 11: Live Subtitle Style & Cloud Translation Preferences
     // =========================================================================
 

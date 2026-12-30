@@ -210,6 +210,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_PLAYBACK_SPEED = "playbackSpeed"
         const val RESULT_ASPECT_MODE = "aspectMode"
         const val RESULT_INTRO_SKIP_SEC = "introSkipSec"
+        const val RESULT_ENGINE_PREF = "enginePref"
+        const val RESULT_CLOUD_PROVIDER = "cloudProvider"
+        const val RESULT_CLOUD_ENDPOINT = "cloudEndpoint"
     }
 
     private data class PlaylistEpisode(
@@ -284,6 +287,15 @@ class NativeComposePlayerActivity : ComponentActivity() {
             }
             d.getStringExtra(NativeAsrControlActivity.RESULT_SYNC_STRATEGY)?.let {
                 syncStrategyState.value = LiveSubtitleEngine.normalizeSyncStrategy(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_ENGINE_PREF)?.let {
+                enginePref = LiveSubtitleEngine.normalizeEnginePreference(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_CLOUD_PROVIDER)?.let {
+                cloudProvider = LiveSubtitleEngine.normalizeCloudProvider(it)
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_CLOUD_ENDPOINT)?.let {
+                cloudEndpoint = it.trim().trimEnd('/')
             }
             if (d.hasExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS)) {
                 syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(
@@ -568,6 +580,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
                                 putExtra(NativeAsrControlActivity.EXTRA_ASR_LANGUAGE, asrLanguageState.value)
                                 putExtra(NativeAsrControlActivity.EXTRA_VAD_MODE, vadModeState.value)
                                 putExtra(NativeAsrControlActivity.EXTRA_SYNC_STRATEGY, syncStrategyState.value)
+                                putExtra(NativeAsrControlActivity.EXTRA_ENGINE_PREF, enginePref)
+                                putExtra(NativeAsrControlActivity.EXTRA_CLOUD_PROVIDER, cloudProvider)
+                                putExtra(NativeAsrControlActivity.EXTRA_CLOUD_ENDPOINT, cloudEndpoint)
                                 putExtra(NativeAsrControlActivity.EXTRA_GITHUB_REPO, githubRepo)
                             }
                             asrControlLauncher.launch(intent)
@@ -791,6 +806,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
             putExtra(RESULT_PLAYBACK_SPEED, playbackSpeedState.floatValue)
             putExtra(RESULT_ASPECT_MODE, aspectModeState.value)
             putExtra(RESULT_INTRO_SKIP_SEC, introSkipSecState.intValue)
+            putExtra(RESULT_ENGINE_PREF, enginePref)
+            putExtra(RESULT_CLOUD_PROVIDER, cloudProvider)
+            putExtra(RESULT_CLOUD_ENDPOINT, cloudEndpoint)
         }
         setResult(Activity.RESULT_OK, result)
         finish()
