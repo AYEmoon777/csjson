@@ -6945,7 +6945,7 @@ private fun NativeHistoryManageDialog(
 
     val liveLinkAnalysis = remember(item.streamUrl, item.referer, item.rawJson) {
         if (item.streamUrl.isNotBlank()) {
-            NativeParityEngines.analyzeStreamLink(
+            NativeVideoSpecsAndProfileEngine.analyzeStreamLink(
                 streamUrl = item.streamUrl,
                 referer = item.referer,
                 cookie = item.rawJson.optString("cookie", ""),
@@ -6958,7 +6958,7 @@ private fun NativeHistoryManageDialog(
     val storedReason = item.rawJson.optString("streamLinkReason", "").trim()
     val storedExpiresMs = item.rawJson.optLong("streamExpiresAt", 0L).takeIf { it > 0L }
     val effectiveExpiryMs = storedExpiresMs ?: liveLinkAnalysis?.expiresAtMs
-    val expiryPair = NativeParityEngines.formatExpiryStatus(effectiveExpiryMs)
+    val expiryPair = NativeVideoSpecsAndProfileEngine.formatExpiryStatus(effectiveExpiryMs)
     val effectiveType = storedType.ifBlank { liveLinkAnalysis?.type.orEmpty() }
     val linkBadgeText = when {
         effectiveType == "signed_expiring" && expiryPair?.first == true -> "签名已过期"
@@ -6980,7 +6980,7 @@ private fun NativeHistoryManageDialog(
         if (reason.isNotBlank()) add(reason)
         if (expiryPair != null) add(expiryPair.second)
         else {
-            val ttlText = NativeParityEngines.formatTtlDuration(liveLinkAnalysis?.ttlSeconds)
+            val ttlText = NativeVideoSpecsAndProfileEngine.formatTtlDuration(liveLinkAnalysis?.ttlSeconds)
             if (ttlText.isNotBlank()) add("预计${ttlText}有效")
         }
     }.joinToString(" · ")

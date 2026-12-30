@@ -1200,20 +1200,21 @@ object NativeCloudSyncV2Engine {
     ): HttpRes {
         var conn: HttpURLConnection? = null
         return try {
-            conn = ProxyRouter.openConnection(URL(urlStr), useProxy)
-            conn.requestMethod = method
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 10000
-            conn.readTimeout = 15000
-            headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            val activeConn = ProxyRouter.openConnection(URL(urlStr), useProxy)
+            conn = activeConn
+            activeConn.requestMethod = method
+            activeConn.instanceFollowRedirects = true
+            activeConn.connectTimeout = 10000
+            activeConn.readTimeout = 15000
+            headers.forEach { (k, v) -> activeConn.setRequestProperty(k, v) }
             if (jsonBody != null) {
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.doOutput = true
+                activeConn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                activeConn.doOutput = true
                 val bytes = jsonBody.toByteArray(Charsets.UTF_8)
-                conn.outputStream.use { it.write(bytes) }
+                activeConn.outputStream.use { it.write(bytes) }
             }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val code = activeConn.responseCode
+            val stream = if (code in 200..299) activeConn.inputStream else (activeConn.errorStream ?: activeConn.inputStream)
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             HttpRes(code, body)
         } catch (t: Throwable) {

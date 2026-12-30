@@ -1122,11 +1122,12 @@ object NativeKeystoreAndBrainEngine {
             try {
                 while (redirects <= maxRedirects) {
                     val parsedUrl = URL(currentUrl)
-                    conn = ProxyRouter.openConnection(parsedUrl, useProxy)
-                    conn.requestMethod = "GET"
-                    conn.instanceFollowRedirects = false
-                    conn.connectTimeout = connectTimeoutMs
-                    conn.readTimeout = readTimeoutMs
+                    val activeConn = ProxyRouter.openConnection(parsedUrl, useProxy)
+                    conn = activeConn
+                    activeConn.requestMethod = "GET"
+                    activeConn.instanceFollowRedirects = false
+                    activeConn.connectTimeout = connectTimeoutMs
+                    activeConn.readTimeout = readTimeoutMs
                     val hdrs = buildRetryHeaders(
                         url = parsedUrl,
                         strategy = profileId,
@@ -1135,20 +1136,20 @@ object NativeKeystoreAndBrainEngine {
                         customUserAgent = customUserAgent,
                         acceptJsonOrXml = acceptJsonOrXml,
                     )
-                    hdrs.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                    hdrs.forEach { (k, v) -> activeConn.setRequestProperty(k, v) }
                     extraHeaders.forEach { (k, v) ->
-                        if (k.isNotBlank() && v.isNotBlank()) conn.setRequestProperty(k, v)
+                        if (k.isNotBlank() && v.isNotBlank()) activeConn.setRequestProperty(k, v)
                     }
 
-                    val code = conn.responseCode
+                    val code = activeConn.responseCode
                     if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                         code == HttpURLConnection.HTTP_MOVED_TEMP ||
                         code == HttpURLConnection.HTTP_SEE_OTHER ||
                         code == 307 ||
                         code == 308
                     ) {
-                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
-                        try { conn.disconnect() } catch (_: Throwable) {}
+                        val loc = activeConn.getHeaderField("Location")?.trim().orEmpty()
+                        try { activeConn.disconnect() } catch (_: Throwable) {}
                         conn = null
                         if (loc.isEmpty()) {
                             profileOutcome = ProfiledHttpResponse(
@@ -1190,9 +1191,9 @@ object NativeKeystoreAndBrainEngine {
                         continue
                     }
 
-                    val serverHdr = conn.getHeaderField("Server").orEmpty()
-                    val cfMitHdr = conn.getHeaderField("cf-mitigated").orEmpty()
-                    val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                    val serverHdr = activeConn.getHeaderField("Server").orEmpty()
+                    val cfMitHdr = activeConn.getHeaderField("cf-mitigated").orEmpty()
+                    val stream = if (code in 200..399) activeConn.inputStream else (activeConn.errorStream ?: activeConn.inputStream)
                     val bodyBytes = if (stream != null) {
                         stream.use { ins ->
                             val bos = ByteArrayOutputStream()
@@ -1213,7 +1214,7 @@ object NativeKeystoreAndBrainEngine {
                     val snippet = body.take(8192)
                     val isWaf = isWafOrBotBlock(code, snippet, serverHdr, cfMitHdr)
                     val challenge = isWaf || isAntiBotChallengeHtml(snippet)
-                    val finalResolved = conn.url?.toString() ?: currentUrl
+                    val finalResolved = activeConn.url?.toString() ?: currentUrl
                     val ok = code in 200..299 && !challenge
                     val errText = when {
                         ok -> ""
@@ -1268,16 +1269,28 @@ object NativeKeystoreAndBrainEngine {
                 try { conn?.disconnect() } catch (_: Throwable) {}
             }
 
-            lastResp = profileOutcome
-            if (profileOutcome.ok) {
-                return profileOutcome
+            val outcome = profileOutcome ?: ProfiledHttpResponse(
+                ok = false,
+                statusCode = 0,
+                finalUrl = currentUrl,
+                body = "",
+                elapsedMs = System.currentTimeMillis() - started,
+                usedProfile = profileId,
+                retriedProfiles = attempted.toList(),
+                isWaf = false,
+                challengeDetected = false,
+                error = "请求未返回结果",
+            )
+            lastResp = outcome
+            if (outcome.ok) {
+                return outcome
             }
-            val retryableStatus = profileOutcome.statusCode == 403 ||
-                profileOutcome.statusCode == 406 ||
-                profileOutcome.statusCode == 412
+            val retryableStatus = outcome.statusCode == 403 ||
+                outcome.statusCode == 406 ||
+                outcome.statusCode == 412
             if (!retryableStatus) {
                 // Non-fingerprint failure (timeout, 404, 500, etc.) — no need to retry other UA profiles
-                return profileOutcome
+                return outcome
             }
             // If hard Cloudflare/DDoS-Guard/Imperva JS challenge is returned, still let minimal-compat/desktop-clean try once
             // but stop right away if we've already attempted all 4 profiles.

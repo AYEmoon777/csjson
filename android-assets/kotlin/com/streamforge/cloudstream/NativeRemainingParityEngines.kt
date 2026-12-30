@@ -1085,18 +1085,19 @@ object NativeGitHubDirectPublisherEngine {
     ): HttpReply {
         var conn: HttpURLConnection? = null
         return try {
-            conn = ProxyRouter.openConnection(URL(urlStr), useProxy)
-            conn.requestMethod = method
-            conn.connectTimeout = 10000
-            conn.readTimeout = timeoutMs
-            conn.instanceFollowRedirects = true
-            headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            val activeConn = ProxyRouter.openConnection(URL(urlStr), useProxy)
+            conn = activeConn
+            activeConn.requestMethod = method
+            activeConn.connectTimeout = 10000
+            activeConn.readTimeout = timeoutMs
+            activeConn.instanceFollowRedirects = true
+            headers.forEach { (k, v) -> activeConn.setRequestProperty(k, v) }
             if (body != null) {
-                conn.doOutput = true
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                activeConn.doOutput = true
+                activeConn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val code = activeConn.responseCode
+            val stream = if (code in 200..299) activeConn.inputStream else (activeConn.errorStream ?: activeConn.inputStream)
             HttpReply(code, readStreamUtf8(stream))
         } catch (t: Throwable) {
             HttpReply(-1, t.message ?: t.javaClass.simpleName)

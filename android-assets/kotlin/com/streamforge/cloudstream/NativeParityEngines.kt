@@ -733,24 +733,25 @@ object NativeSeriesCatalogEngine {
         }
         var conn: HttpURLConnection? = null
         return try {
-            conn = ProxyRouter.openConnection(URL(clean), useProxy)
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 9000
-            conn.readTimeout = 12000
-            conn.setRequestProperty(
+            val activeConn = ProxyRouter.openConnection(URL(clean), useProxy)
+            conn = activeConn
+            activeConn.requestMethod = "GET"
+            activeConn.instanceFollowRedirects = true
+            activeConn.connectTimeout = 9000
+            activeConn.readTimeout = 12000
+            activeConn.setRequestProperty(
                 "User-Agent",
                 headers["User-Agent"] ?: headers["user-agent"]
                     ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
             )
-            headers["Referer"]?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Referer", it) }
-            headers["Cookie"]?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Cookie", it) }
-            val code = conn.responseCode
+            headers["Referer"]?.takeIf { it.isNotBlank() }?.let { activeConn.setRequestProperty("Referer", it) }
+            headers["Cookie"]?.takeIf { it.isNotBlank() }?.let { activeConn.setRequestProperty("Cookie", it) }
+            val code = activeConn.responseCode
             if (code !in 200..399) return null to "页面返回 HTTP $code"
             val buf = ByteArrayOutputStream()
             val chunk = ByteArray(8192)
             var total = 0
-            conn.inputStream.use { ins ->
+            activeConn.inputStream.use { ins ->
                 while (total < 1_200_000) {
                     val n = ins.read(chunk)
                     if (n <= 0) break

@@ -2483,7 +2483,7 @@ object NativeStore {
     ): NativeAppSnapshot {
         val cleanStream = streamUrl.trim()
         if (cleanStream.isEmpty()) return loadSnapshot(context)
-        val linkInfo = NativeParityEngines.analyzeStreamLink(
+        val linkInfo = NativeVideoSpecsAndProfileEngine.analyzeStreamLink(
             streamUrl = cleanStream,
             referer = referer,
             cookie = cookie,
