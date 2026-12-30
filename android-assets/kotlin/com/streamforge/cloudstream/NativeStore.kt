@@ -148,6 +148,9 @@ data class NativeReleaseCheckResult(
     val apkUrl: String = "",
     val htmlUrl: String = "",
     val message: String = "",
+    val buildCode: Int = 0,
+    val expectedSha256: String = "",
+    val certSha256: String = "",
 )
 
 data class NativeProbeResult(
@@ -247,6 +250,11 @@ data class NativePlayerPrefs(
     val enginePref: String = "auto",
     val cloudProvider: String = "free_cloud",
     val cloudEndpoint: String = "",
+    val tinyAsrDecodeMode: String = "accurate",
+    val asrUseItn: Boolean = false,
+    val asrThreads: Int = 0,
+    val streamingChunkMs: Int = 900,
+    val streamingOverlapMs: Int = 320,
 )
 
 data class NativeFavoriteItem(
@@ -3535,10 +3543,60 @@ class $className : MainAPI() {
      * Pure-native GitHub latest Release check routed through ProxyRouter.
      * Never throws; always returns a structured NativeReleaseCheckResult.
      */
+    fun isTrustedGitHubDownloadUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+        return try {
+            val u = URL(trimmed)
+            if (!u.protocol.equals("https", ignoreCase = true)) return false
+            val host = u.host.lowercase(Locale.US)
+            host == "github.com" ||
+                host.endsWith(".github.com") ||
+                host.endsWith(".githubusercontent.com")
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun parseReleaseBuildCode(body: String): Int {
+        if (body.isBlank()) return 0
+        val m = Regex("build\\s*`?(\\d{2,})`?", RegexOption.IGNORE_CASE).find(body) ?: return 0
+        return m.groupValues[1].toIntOrNull() ?: 0
+    }
+
+    fun extractReleaseSha256(body: String, assetName: String): String {
+        if (body.isBlank()) return ""
+        val escaped = Regex.escape(assetName.ifBlank { ".apk" })
+        val m = Regex("$escaped[\\s\\S]{0,140}?SHA-256[:：]\\s*`?([a-f0-9]{64})`?", RegexOption.IGNORE_CASE).find(body)
+            ?: Regex("SHA-256[:：]\\s*`?([a-f0-9]{64})`?", RegexOption.IGNORE_CASE).find(body)
+        return m?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+    }
+
+    fun extractReleaseCertSha256(body: String): String {
+        if (body.isBlank()) return ""
+        val m = Regex("证书\\s*SHA-256[:：]\\s*`?([a-f0-9]{64})`?", RegexOption.IGNORE_CASE).find(body)
+        return m?.groupValues?.getOrNull(1)?.lowercase(Locale.US).orEmpty()
+    }
+
+    fun getInstalledVersionCode(context: Context): Int {
+        return try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode.toInt()
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode
+            }
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     fun checkLatestGitHubRelease(
         rawRepo: String,
         currentVersion: String,
         useProxy: Boolean,
+        currentVersionCode: Int = 0,
     ): NativeReleaseCheckResult {
         val slug = rawRepo.trim()
             .removePrefix("https://github.com/")
@@ -3593,21 +3651,31 @@ class $className : MainAPI() {
             val json = JSONObject(bodyStr)
             val tag = json.optString("tag_name", "").trim()
             val name = json.optString("name", tag).ifBlank { tag }
-            val notes = json.optString("body", "").trim().take(1200)
+            val fullBody = json.optString("body", "").trim()
+            val notes = fullBody.take(1200)
             val htmlUrl = json.optString("html_url", "https://github.com/$slug/releases").trim()
             var apkUrl = ""
+            var apkName = ""
             val assets = json.optJSONArray("assets")
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val a = assets.optJSONObject(i) ?: continue
                     val dl = a.optString("browser_download_url", "")
-                    if (dl.endsWith(".apk", ignoreCase = true)) {
+                    if (dl.endsWith(".apk", ignoreCase = true) && isTrustedGitHubDownloadUrl(dl)) {
                         apkUrl = dl
+                        apkName = a.optString("name", "")
                         break
                     }
                 }
             }
-            val hasUpdate = compareVersionTags(tag, currentVersion) > 0
+            val buildCode = parseReleaseBuildCode(fullBody)
+            val expectedSha = if (apkName.isNotBlank()) extractReleaseSha256(fullBody, apkName) else ""
+            val certSha = extractReleaseCertSha256(fullBody)
+            val hasUpdate = if (currentVersionCode > 0 && buildCode > 0) {
+                buildCode > currentVersionCode
+            } else {
+                compareVersionTags(tag, currentVersion) > 0
+            }
             NativeReleaseCheckResult(
                 ok = true,
                 hasUpdate = hasUpdate,
@@ -3617,7 +3685,14 @@ class $className : MainAPI() {
                 body = notes,
                 apkUrl = apkUrl,
                 htmlUrl = htmlUrl,
-                message = if (hasUpdate) "发现新版本 $tag" else "当前已是最新版本 ($tag)",
+                message = if (hasUpdate) {
+                    if (buildCode > 0) "发现新版本 $tag (build $buildCode)" else "发现新版本 $tag"
+                } else {
+                    "当前已是最新版本 ($tag)"
+                },
+                buildCode = buildCode,
+                expectedSha256 = expectedSha,
+                certSha256 = certSha,
             )
         } catch (t: Throwable) {
             NativeReleaseCheckResult(
@@ -3656,12 +3731,17 @@ class $className : MainAPI() {
         downloadUrl: String,
         versionTag: String,
         useProxy: Boolean,
+        expectedSha256: String = "",
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): Result<File> {
         val startUrl = normalizeHttpUrlInput(downloadUrl)
         if (startUrl.isEmpty()) {
             return Result.failure(IllegalArgumentException("无效的 APK 下载地址"))
         }
+        if (!isTrustedGitHubDownloadUrl(startUrl)) {
+            return Result.failure(SecurityException("拒绝下载非 GitHub 可信域名的安装包：$startUrl"))
+        }
+        val cleanExpectedSha = expectedSha256.trim().lowercase(Locale.US)
         val updatesDir = File(context.applicationContext.cacheDir, "updates")
         if (!updatesDir.exists()) updatesDir.mkdirs()
         val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank { "latest" }
@@ -3673,25 +3753,28 @@ class $className : MainAPI() {
         while (redirects <= 5) {
             var conn: HttpURLConnection? = null
             try {
-                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = 15000
-                conn.readTimeout = 30000
-                conn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*")
-                conn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+                val activeConn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
+                conn = activeConn
+                activeConn.requestMethod = "GET"
+                activeConn.instanceFollowRedirects = false
+                activeConn.connectTimeout = 15000
+                activeConn.readTimeout = 30000
+                activeConn.setRequestProperty("Accept", "application/vnd.android.package-archive,application/octet-stream,*/*")
+                activeConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
 
-                val code = conn.responseCode
+                val code = activeConn.responseCode
                 if (code == HttpURLConnection.HTTP_MOVED_PERM ||
                     code == HttpURLConnection.HTTP_MOVED_TEMP ||
                     code == HttpURLConnection.HTTP_SEE_OTHER ||
                     code == 307 ||
                     code == 308
                 ) {
-                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
+                    val loc = activeConn.getHeaderField("Location")?.trim() ?: ""
                     if (loc.isEmpty()) return Result.failure(IllegalStateException("下载重定向缺少目标地址"))
                     val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
-                    if (resolved.isEmpty()) return Result.failure(IllegalStateException("不支持的下载重定向协议"))
+                    if (resolved.isEmpty() || !isTrustedGitHubDownloadUrl(resolved)) {
+                        return Result.failure(SecurityException("下载重定向到不受信任的域名，已拦截"))
+                    }
                     currentUrl = resolved
                     redirects++
                     continue
@@ -3700,13 +3783,16 @@ class $className : MainAPI() {
                     return Result.failure(IllegalStateException("下载失败（HTTP $code）"))
                 }
 
-                val totalLen = conn.contentLengthLong
+                val totalLen = activeConn.contentLengthLong
                 var downloaded = 0L
                 var lastReportMs = 0L
                 val buf = ByteArray(16 * 1024)
                 val header = ByteArray(4)
                 var headerRead = 0
-                conn.inputStream.use { input ->
+                val shaDigest = if (cleanExpectedSha.length == 64) {
+                    java.security.MessageDigest.getInstance("SHA-256")
+                } else null
+                activeConn.inputStream.use { input ->
                     FileOutputStream(tmpFile).use { output ->
                         while (true) {
                             val n = input.read(buf)
@@ -3716,6 +3802,7 @@ class $className : MainAPI() {
                                 System.arraycopy(buf, 0, header, headerRead, take)
                                 headerRead += take
                             }
+                            shaDigest?.update(buf, 0, n)
                             output.write(buf, 0, n)
                             downloaded += n.toLong()
                             val now = System.currentTimeMillis()
@@ -3738,13 +3825,21 @@ class $className : MainAPI() {
                     tmpFile.delete()
                     return Result.failure(IllegalStateException("下载文件校验失败（不是有效的 APK 安装包）"))
                 }
+                if (shaDigest != null) {
+                    val actualSha = shaDigest.digest().joinToString("") { "%02x".format(it) }
+                    if (!actualSha.equals(cleanExpectedSha, ignoreCase = true)) {
+                        tmpFile.delete()
+                        return Result.failure(SecurityException("安装包校验失败（SHA-256 不一致），已取消安装"))
+                    }
+                }
                 if (finalFile.exists()) finalFile.delete()
                 if (!tmpFile.renameTo(finalFile)) {
                     tmpFile.copyTo(finalFile, overwrite = true)
                     tmpFile.delete()
                 }
                 cleanupOldApkCache(context, keepFileName = finalFile.name)
-                appendLog("INFO", "UPD", "APK 下载完成：${finalFile.name} (${formatBytes(downloaded)})")
+                val shaHint = if (shaDigest != null) " · SHA-256 已通过" else ""
+                appendLog("INFO", "UPD", "APK 下载完成：${finalFile.name} (${formatBytes(downloaded)}$shaHint)")
                 return Result.success(finalFile)
             } catch (t: Throwable) {
                 try {
@@ -4902,6 +4997,13 @@ class $className : MainAPI() {
                 obj.optString("cloudProvider", LiveSubtitleEngine.CLOUD_PROVIDER_FREE)
             )
             val safeCloudEndpoint = obj.optString("cloudEndpoint", "").trim().trimEnd('/')
+            val safeTinyDecode = TinyAsrLocalRecognizer.normalizeDecodeMode(
+                obj.optString("tinyAsrDecodeMode", TinyAsrLocalRecognizer.DECODE_ACCURATE)
+            )
+            val safeAsrUseItn = obj.optBoolean("asrUseItn", false)
+            val safeAsrThreads = obj.optInt("asrThreads", 0).coerceIn(0, 6)
+            val safeChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(obj.optInt("streamingChunkMs", 900))
+            val safeOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(obj.optInt("streamingOverlapMs", 320))
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -4917,6 +5019,11 @@ class $className : MainAPI() {
                 enginePref = safeEnginePref,
                 cloudProvider = safeCloudProvider,
                 cloudEndpoint = safeCloudEndpoint,
+                tinyAsrDecodeMode = safeTinyDecode,
+                asrUseItn = safeAsrUseItn,
+                asrThreads = safeAsrThreads,
+                streamingChunkMs = safeChunkMs,
+                streamingOverlapMs = safeOverlapMs,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -4949,6 +5056,10 @@ class $className : MainAPI() {
         val safeEnginePref = LiveSubtitleEngine.normalizeEnginePreference(playerPrefs.enginePref)
         val safeCloudProvider = LiveSubtitleEngine.normalizeCloudProvider(playerPrefs.cloudProvider)
         val safeCloudEndpoint = playerPrefs.cloudEndpoint.trim().trimEnd('/')
+        val safeTinyDecode = TinyAsrLocalRecognizer.normalizeDecodeMode(playerPrefs.tinyAsrDecodeMode)
+        val safeAsrThreads = playerPrefs.asrThreads.coerceIn(0, 6)
+        val safeChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(playerPrefs.streamingChunkMs)
+        val safeOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(playerPrefs.streamingOverlapMs)
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -4964,6 +5075,11 @@ class $className : MainAPI() {
             enginePref = safeEnginePref,
             cloudProvider = safeCloudProvider,
             cloudEndpoint = safeCloudEndpoint,
+            tinyAsrDecodeMode = safeTinyDecode,
+            asrUseItn = playerPrefs.asrUseItn,
+            asrThreads = safeAsrThreads,
+            streamingChunkMs = safeChunkMs,
+            streamingOverlapMs = safeOverlapMs,
         )
         try {
             val obj = JSONObject()
@@ -4981,6 +5097,11 @@ class $className : MainAPI() {
                 .put("enginePref", clean.enginePref)
                 .put("cloudProvider", clean.cloudProvider)
                 .put("cloudEndpoint", clean.cloudEndpoint)
+                .put("tinyAsrDecodeMode", clean.tinyAsrDecodeMode)
+                .put("asrUseItn", clean.asrUseItn)
+                .put("asrThreads", clean.asrThreads)
+                .put("streamingChunkMs", clean.streamingChunkMs)
+                .put("streamingOverlapMs", clean.streamingOverlapMs)
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()
@@ -6072,43 +6193,230 @@ class $className : MainAPI() {
     }
 
     /** Extracts and auto-decrypts embedded stream URLs (player_aaaa, mac_url, video/source, raw m3u8/mp4) from HTML. */
+    private const val BASE62_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    private fun encodeBaseN(num: Int, radix: Int): String {
+        if (radix <= 36) return num.toString(radix)
+        if (num == 0) return "0"
+        var value = num
+        val sb = StringBuilder()
+        while (value > 0) {
+            sb.append(BASE62_ALPHABET[value % radix])
+            value /= radix
+        }
+        return sb.reverse().toString()
+    }
+
+    /** Unpacks Dean Edwards eval(function(p,a,c,k,e,d|r)...) obfuscated JS blocks (base 2..62). */
+    fun unpackDeanEdwardsPacker(code: String): List<String> {
+        if (!code.contains("function(p,a,c,k,e,")) return emptyList()
+        val results = ArrayList<String>()
+        val packerRe = Regex(
+            "eval\\s*\\(\\s*function\\s*\\(\\s*p\\s*,\\s*a\\s*,\\s*c\\s*,\\s*k\\s*,\\s*e\\s*,\\s*[dr]\\s*\\)\\s*\\{[\\s\\S]*?\\}\\s*\\(\\s*(['\"])([\\s\\S]*?)\\1\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(['\"])([\\s\\S]*?)\\5\\.split\\(\\s*['\"]\\|['\"]\\s*\\)",
+        )
+        val tokRe = Regex("\\b[0-9a-zA-Z]+\\b")
+        packerRe.findAll(code).forEach { m ->
+            try {
+                val quote = m.groupValues[1]
+                val rawPayload = m.groupValues[2]
+                val radix = m.groupValues[3].toIntOrNull() ?: return@forEach
+                val count = m.groupValues[4].toIntOrNull() ?: return@forEach
+                if (radix !in 2..62 || count !in 1..20000) return@forEach
+                val dict = m.groupValues[6].split('|')
+                val unescaped = rawPayload.replace("\\$quote", quote).replace("\\\\", "\\")
+                val lookup = HashMap<String, String>(count)
+                for (i in 0 until count) {
+                    val key = encodeBaseN(i, radix)
+                    val v = dict.getOrNull(i)
+                    lookup[key] = if (!v.isNullOrEmpty()) v else key
+                }
+                val unpacked = tokRe.replace(unescaped) { tm -> lookup[tm.value] ?: tm.value }
+                if (unpacked.isNotBlank()) results.add(unpacked)
+            } catch (_: Throwable) {
+            }
+        }
+        return results
+    }
+
+    /** Decodes String.fromCharCode(104, 116, ...) obfuscated payloads. */
+    fun decodeFromCharCodeBlocks(code: String): List<String> {
+        if (!code.contains("fromCharCode")) return emptyList()
+        val results = ArrayList<String>()
+        val re = Regex("String\\.fromCharCode\\s*\\(\\s*([\\d\\s,]+)\\s*\\)", RegexOption.IGNORE_CASE)
+        re.findAll(code).forEach { m ->
+            val nums = m.groupValues[1].split(',').mapNotNull { it.trim().toIntOrNull() }.filter { it in 9..0xFFFF }
+            if (nums.size >= 8) {
+                val chars = CharArray(nums.size) { nums[it].toChar() }
+                results.add(String(chars))
+            }
+        }
+        return results
+    }
+
+    /** Decodes WP-Rocket base64 lazy-loaded JS scripts. */
+    fun decodeRocketLazyScripts(html: String): List<String> {
+        if (!html.contains("rocketlazyloadscript")) return emptyList()
+        val results = ArrayList<String>()
+        val re = Regex(
+            "data-rocketlazyloadscript\\s*=\\s*['\"]data:(?:text|application)/javascript(?:;[^'\"]*)?;base64,([A-Za-z0-9+/=_\\-\\s]+)['\"]",
+            RegexOption.IGNORE_CASE,
+        )
+        re.findAll(html).forEach { m ->
+            tryDecodeBase64Utf8(m.groupValues[1].replace(Regex("\\s+"), ""))?.takeIf { it.isNotBlank() }?.let {
+                results.add(it)
+            }
+        }
+        return results
+    }
+
+    /** Resolves StreamTape / strtape.cloud obfuscated robotlink substring concatenation URLs. */
+    fun extractStreamTapeUrl(html: String): String? {
+        if (html.isBlank()) return null
+        val re = Regex(
+            "getElementById\\s*\\(\\s*['\"](robotlink|norobotlink|botlink|ideoolink)['\"]\\s*\\)\\.innerHTML\\s*=\\s*['\"]([^'\"]+)['\"](?:\\s*\\+\\s*['\"]{2})*\\s*\\+\\s*\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)\\.substring\\(\\s*(\\d+)\\s*\\)(?:\\.substring\\(\\s*(\\d+)\\s*\\))?",
+            RegexOption.IGNORE_CASE,
+        )
+        var bestUrl: String? = null
+        var bestIsRobot = false
+        re.findAll(html).forEach { m ->
+            val idName = m.groupValues[1].lowercase(Locale.US)
+            val prefix = m.groupValues[2]
+            val rawSuffix = m.groupValues[3]
+            val cut1 = m.groupValues[4].toIntOrNull() ?: return@forEach
+            if (cut1 !in 0..rawSuffix.length) return@forEach
+            var suffix = rawSuffix.substring(cut1)
+            val cut2Str = m.groupValues[5]
+            if (cut2Str.isNotEmpty()) {
+                val cut2 = cut2Str.toIntOrNull()
+                if (cut2 != null && cut2 in 0..suffix.length) suffix = suffix.substring(cut2)
+            }
+            val combined = (prefix + suffix).trim()
+            if ((combined.contains("get_video") || combined.contains("token=")) &&
+                (combined.startsWith("//") || combined.startsWith("http"))
+            ) {
+                val norm = if (combined.startsWith("//")) "https:$combined" else combined
+                val withStream = if (norm.contains("stream=1")) norm else "$norm${if (norm.contains('?')) '&' else '?'}stream=1"
+                val isRobot = idName == "robotlink" || idName == "norobotlink"
+                if (bestUrl == null || isRobot || (!bestIsRobot && idName == "botlink")) {
+                    bestUrl = withStream
+                    bestIsRobot = isRobot
+                }
+            }
+        }
+        return bestUrl
+    }
+
+    /** Decrypts CryptoJS OpenSSL Salted__ AES-256-CBC payloads using MD5 EVP_BytesToKey. */
+    private fun tryDecryptCryptoJsOpenSsl(cipherB64: String, passphrase: String): String? {
+        return try {
+            val full = Base64.decode(cipherB64.trim(), Base64.DEFAULT)
+            if (full.size <= 16) return null
+            val magic = String(full, 0, 8, Charsets.US_ASCII)
+            if (magic != "Salted__") return null
+            val salt = full.copyOfRange(8, 16)
+            val ct = full.copyOfRange(16, full.size)
+            val passBytes = passphrase.toByteArray(Charsets.UTF_8)
+            val md5 = java.security.MessageDigest.getInstance("MD5")
+            val derived = ByteArray(48)
+            var offset = 0
+            var prev = ByteArray(0)
+            while (offset < derived.size) {
+                md5.reset()
+                if (prev.isNotEmpty()) md5.update(prev)
+                md5.update(passBytes)
+                md5.update(salt)
+                prev = md5.digest()
+                val copyLen = minOf(prev.size, derived.size - offset)
+                System.arraycopy(prev, 0, derived, offset, copyLen)
+                offset += copyLen
+            }
+            val key = derived.copyOfRange(0, 32)
+            val iv = derived.copyOfRange(32, 48)
+            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Decrypts inline CryptoJS.AES.decrypt(...) blocks (UTF-8 key/IV and OpenSSL Salted__ passphrase modes). */
+    fun decryptCryptoJsAesBlocks(html: String): List<String> {
+        if (!html.contains("CryptoJS") || !html.contains("AES")) return emptyList()
+        val out = ArrayList<String>()
+        val directRe = Regex(
+            "CryptoJS\\.AES\\.decrypt\\s*\\(\\s*['\"]([A-Za-z0-9+/=]{16,8000})['\"]\\s*,\\s*CryptoJS\\.enc\\.Utf8\\.parse\\s*\\(\\s*['\"]([^'\"]{16,32})['\"]\\s*\\)(?:[\\s\\S]{0,160}?iv\\s*:\\s*CryptoJS\\.enc\\.Utf8\\.parse\\s*\\(\\s*['\"]([^'\"]{16})['\"]\\s*\\))?",
+            RegexOption.IGNORE_CASE,
+        )
+        directRe.findAll(html).forEach { m ->
+            val key = m.groupValues[2]
+            val iv = m.groupValues[3].ifEmpty { "\u0000".repeat(16) }
+            tryAesCbcDecrypt(m.groupValues[1], key, iv)?.let { out.add(it) }
+        }
+        val passRe = Regex(
+            "CryptoJS\\.AES\\.decrypt\\s*\\(\\s*['\"]([A-Za-z0-9+/=]{24,8000})['\"]\\s*,\\s*['\"]([^'\"]{1,128})['\"]\\s*\\)",
+            RegexOption.IGNORE_CASE,
+        )
+        passRe.findAll(html).forEach { m ->
+            tryDecryptCryptoJsOpenSsl(m.groupValues[1], m.groupValues[2])?.let { out.add(it) }
+        }
+        return out
+    }
+
     fun extractEmbeddedStreamsFromHtml(html: String, baseUrl: String): List<String> {
         if (html.isBlank()) return emptyList()
         val found = LinkedHashSet<String>()
 
-        // 1. MacCMS player_aaaa JSON object
-        PLAYER_AAAA_OBJ_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { jsonStr ->
-            try {
-                val obj = JSONObject(jsonStr)
-                val enc = obj.optInt("encrypt", 0)
-                val rawU = obj.optString("url", "")
-                val decrypted = autoDecryptPlayUrl(rawU, enc, html)
-                if (decrypted.isNotEmpty()) {
-                    found.add(decrypted)
+        // Collect extra decoded script payloads (rocket-lazyload, Dean Edwards packer, fromCharCode, CryptoJS AES)
+        val scanTargets = ArrayList<String>(8)
+        scanTargets.add(html)
+        scanTargets.addAll(decodeRocketLazyScripts(html))
+        scanTargets.addAll(unpackDeanEdwardsPacker(html))
+        scanTargets.addAll(decodeFromCharCodeBlocks(html))
+        scanTargets.addAll(decryptCryptoJsAesBlocks(html))
+        val combinedExtras = if (scanTargets.size > 1) scanTargets.subList(1, scanTargets.size).toList() else emptyList()
+        combinedExtras.forEach { extra ->
+            if (extra.contains("function(p,a,c,k,e,")) scanTargets.addAll(unpackDeanEdwardsPacker(extra))
+        }
+
+        // 0. StreamTape robotlink / norobotlink assembly
+        extractStreamTapeUrl(html)?.let { found.add(it) }
+
+        for (source in scanTargets) {
+            // 1. MacCMS player_aaaa JSON object
+            PLAYER_AAAA_OBJ_REGEX.find(source)?.groupValues?.getOrNull(1)?.let { jsonStr ->
+                try {
+                    val obj = JSONObject(jsonStr)
+                    val enc = obj.optInt("encrypt", 0)
+                    val rawU = obj.optString("url", "")
+                    val decrypted = autoDecryptPlayUrl(rawU, enc, source)
+                    if (decrypted.isNotEmpty()) {
+                        found.add(decrypted)
+                    }
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
             }
-        }
 
-        // 2. mac_url / MacPlayer.PlayUrl
-        MAC_URL_REGEX.findAll(html).forEach { m ->
-            val raw = m.groupValues[1]
-            val decrypted = autoDecryptPlayUrl(raw, 0, html)
-            if (decrypted.isNotEmpty()) found.add(decrypted)
-        }
+            // 2. mac_url / MacPlayer.PlayUrl
+            MAC_URL_REGEX.findAll(source).forEach { m ->
+                val raw = m.groupValues[1]
+                val decrypted = autoDecryptPlayUrl(raw, 0, source)
+                if (decrypted.isNotEmpty()) found.add(decrypted)
+            }
 
-        // 3. <video> / <source> tags
-        SOURCE_SRC_REGEX.findAll(html).forEach { m ->
-            val u = resolveRelativeHttpUrl(baseUrl, m.groupValues[1])
-            if (u.isNotEmpty() && isDirectMediaUrl(u)) found.add(u)
-        }
+            // 3. <video> / <source> tags
+            SOURCE_SRC_REGEX.findAll(source).forEach { m ->
+                val u = resolveRelativeHttpUrl(baseUrl, m.groupValues[1])
+                if (u.isNotEmpty() && isDirectMediaUrl(u)) found.add(u)
+            }
 
-        // 4. Inline m3u8/mp4/mkv/flv links
-        val unescaped = html.replace("\\/", "/")
-        INLINE_MEDIA_URL_REGEX.findAll(unescaped).take(12).forEach { m ->
-            val u = m.value.trim().trimEnd('"', '\'', ',', ';', ')', '}')
-            if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
-                found.add(u)
+            // 4. Inline m3u8/mp4/mkv/flv links
+            val unescaped = source.replace("\\/", "/")
+            INLINE_MEDIA_URL_REGEX.findAll(unescaped).take(12).forEach { m ->
+                val u = m.value.trim().trimEnd('"', '\'', ',', ';', ')', '}')
+                if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+                    found.add(u)
+                }
             }
         }
         return found.toList()
@@ -6295,7 +6603,129 @@ class $className : MainAPI() {
         WINDOW_STATE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()?.let { raw ->
             try { collectFromJsonNode(JSONObject(raw), 0) } catch (_: Throwable) {}
         }
+        // Nuxt 3 <script id="__NUXT_DATA__">[...]</script> devalue reference array decoding
+        val nuxtDataRe = Regex("<script[^>]+id\\s*=\\s*['\"]__NUXT_DATA__['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
+        nuxtDataRe.find(html)?.groupValues?.getOrNull(1)?.trim()?.let { raw ->
+            if (raw.startsWith("[")) {
+                try {
+                    val decoded = decodeNuxtDevaluePayload(JSONArray(raw))
+                    collectFromJsonNode(decoded, 0)
+                } catch (_: Throwable) {}
+            }
+        }
         return results
+    }
+
+    /** Decodes Nuxt 3 devalue reference-indexed JSON arrays (Reactive, ShallowReactive, Ref, Set, Map, Date). */
+    fun decodeNuxtDevaluePayload(arr: JSONArray): Any? {
+        if (arr.length() == 0) return arr
+        val cache = HashMap<Int, Any?>()
+        fun resolve(rawRef: Any?, depth: Int): Any? {
+            if (rawRef !is Int) return rawRef
+            if (rawRef < 0 || rawRef >= arr.length() || depth > 32) return null
+            if (cache.containsKey(rawRef)) return cache[rawRef]
+            val value = arr.opt(rawRef)
+            if (value == null || value === JSONObject.NULL) return null
+            return when (value) {
+                is JSONArray -> {
+                    if (value.length() >= 1 && value.opt(0) is String) {
+                        val tag = value.optString(0)
+                        if (tag == "Reactive" || tag == "ShallowReactive" || tag == "Ref" || tag == "ShallowRef") {
+                            val inner = if (value.length() >= 2) resolve(value.opt(1), depth + 1) else null
+                            cache[rawRef] = inner
+                            return inner
+                        }
+                        if (tag == "EmptyRef" || tag == "EmptyShallowRef" || tag == "null") {
+                            cache[rawRef] = null
+                            return null
+                        }
+                        if (tag == "Date" && value.length() >= 2 && value.opt(1) is String) {
+                            val d = value.optString(1)
+                            cache[rawRef] = d
+                            return d
+                        }
+                        if (tag == "Set") {
+                            val out = JSONArray()
+                            cache[rawRef] = out
+                            for (i in 1 until value.length()) {
+                                val el = resolve(value.opt(i), depth + 1)
+                                if (el != null) out.put(el)
+                            }
+                            return out
+                        }
+                        if (tag == "Map") {
+                            val out = JSONObject()
+                            cache[rawRef] = out
+                            var i = 1
+                            while (i + 1 < value.length()) {
+                                val k = resolve(value.opt(i), depth + 1)?.toString() ?: ""
+                                if (k.isNotEmpty()) out.put(k, resolve(value.opt(i + 1), depth + 1) ?: JSONObject.NULL)
+                                i += 2
+                            }
+                            return out
+                        }
+                    }
+                    val out = JSONArray()
+                    cache[rawRef] = out
+                    for (i in 0 until value.length()) {
+                        out.put(resolve(value.opt(i), depth + 1) ?: JSONObject.NULL)
+                    }
+                    out
+                }
+                is JSONObject -> {
+                    val out = JSONObject()
+                    cache[rawRef] = out
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        out.put(k, resolve(value.opt(k), depth + 1) ?: JSONObject.NULL)
+                    }
+                    out
+                }
+                else -> value
+            }
+        }
+        return resolve(0, 0)
+    }
+
+    /** Parses multi-source Proxy Aggregator JSON payloads (/api/proxy.php?action=home). */
+    fun extractProxyAggregatorItems(homePayload: JSONObject, origin: String, siteName: String = ""): List<NativeVodSearchItem> {
+        val cats = homePayload.optJSONObject("categories") ?: return emptyList()
+        val items = ArrayList<NativeVodSearchItem>()
+        val seen = HashSet<String>()
+        val keys = cats.keys()
+        while (keys.hasNext() && items.size < 40) {
+            val catName = keys.next()
+            val arr = cats.optJSONArray(catName) ?: continue
+            for (i in 0 until minOf(arr.length(), 20)) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("vod_name", obj.optString("title", obj.optString("name", ""))).trim()
+                val rawUrl = obj.optString("url", obj.optString("detailUrl", "")).trim()
+                if (title.isEmpty() || !seen.add(title.lowercase(Locale.US))) continue
+                val pic = resolveRelativeHttpUrl(origin, obj.optString("vod_pic", obj.optString("poster", obj.optString("pic", ""))))
+                val detail = if (rawUrl.isNotEmpty()) resolveRelativeHttpUrl(origin, rawUrl) else origin
+                val playLines = if (obj.has("vod_play_url")) {
+                    parseVodPlayLines(obj.optString("vod_play_from", catName), obj.optString("vod_play_url", ""))
+                } else emptyList()
+                items.add(
+                    NativeVodSearchItem(
+                        id = obj.optString("vod_id", obj.optString("id", "proxy_${items.size}")),
+                        title = stripHtmlTagsCompact(title, 90),
+                        posterUrl = pic,
+                        remarks = obj.optString("vod_remarks", catName).trim(),
+                        typeName = obj.optString("type_name", catName).trim(),
+                        year = obj.optString("vod_year", "").trim(),
+                        area = obj.optString("vod_area", "").trim(),
+                        playLines = playLines,
+                        sourceSiteName = siteName.ifBlank { extractHost(origin) },
+                        sourceBaseUrl = origin,
+                        detailUrl = detail,
+                        engineTag = "PROXY",
+                    )
+                )
+            }
+        }
+        return items
     }
 
     private fun parseHtmlVodCards(

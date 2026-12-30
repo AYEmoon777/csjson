@@ -72,7 +72,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -277,6 +280,11 @@ private fun NativeMainShell(
         intent.putExtra(NativeComposePlayerActivity.EXTRA_ENGINE_PREF, prefs.enginePref)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_CLOUD_PROVIDER, prefs.cloudProvider)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_CLOUD_ENDPOINT, prefs.cloudEndpoint)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_TINY_DECODE_MODE, prefs.tinyAsrDecodeMode)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_ASR_USE_ITN, prefs.asrUseItn)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_ASR_THREADS, prefs.asrThreads)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_STREAMING_CHUNK_MS, prefs.streamingChunkMs)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_STREAMING_OVERLAP_MS, prefs.streamingOverlapMs)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_ASR_LANGUAGE, prefs.asrLanguage)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_VAD_MODE, prefs.vadMode)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_OFFSET_MS, prefs.syncOffsetMs)
@@ -307,10 +315,12 @@ private fun NativeMainShell(
             val autoUpdate = withContext(Dispatchers.IO) {
                 try {
                     val curVer = CrashLogManager.getAppVersion(context).ifBlank { "1.0.0" }
+                    val curBuildCode = NativeStore.getInstalledVersionCode(context)
                     val res = NativeStore.checkLatestGitHubRelease(
                         rawRepo = loaded.updateRepo,
                         currentVersion = curVer,
                         useProxy = loaded.proxyConfig.enabled,
+                        currentVersionCode = curBuildCode,
                     )
                     val ignored = NativeStore.getDismissedUpdateTag(context)
                     if (res.ok && res.hasUpdate && res.latestTag.isNotBlank() && res.latestTag != ignored) res else null
@@ -387,6 +397,28 @@ private fun NativeMainShell(
                     ?: playerPrefs.cloudProvider,
                 cloudEndpoint = data.getStringExtra(NativeComposePlayerActivity.RESULT_CLOUD_ENDPOINT)
                     ?: playerPrefs.cloudEndpoint,
+                tinyAsrDecodeMode = data.getStringExtra(NativeComposePlayerActivity.RESULT_TINY_DECODE_MODE)
+                    ?: playerPrefs.tinyAsrDecodeMode,
+                asrUseItn = data.getBooleanExtra(
+                    NativeComposePlayerActivity.RESULT_ASR_USE_ITN,
+                    playerPrefs.asrUseItn,
+                ),
+                asrThreads = data.getIntExtra(
+                    NativeComposePlayerActivity.RESULT_ASR_THREADS,
+                    playerPrefs.asrThreads,
+                ).coerceIn(0, 6),
+                streamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(
+                    data.getIntExtra(
+                        NativeComposePlayerActivity.RESULT_STREAMING_CHUNK_MS,
+                        playerPrefs.streamingChunkMs,
+                    )
+                ),
+                streamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(
+                    data.getIntExtra(
+                        NativeComposePlayerActivity.RESULT_STREAMING_OVERLAP_MS,
+                        playerPrefs.streamingOverlapMs,
+                    )
+                ),
             )
             if (nextPrefs != playerPrefs) {
                 playerPrefs = nextPrefs
@@ -525,6 +557,23 @@ private fun NativeMainShell(
                     enginePref = data.getStringExtra(NativeAsrControlActivity.RESULT_ENGINE_PREF) ?: reloaded.enginePref,
                     cloudProvider = data.getStringExtra(NativeAsrControlActivity.RESULT_CLOUD_PROVIDER) ?: reloaded.cloudProvider,
                     cloudEndpoint = data.getStringExtra(NativeAsrControlActivity.RESULT_CLOUD_ENDPOINT) ?: reloaded.cloudEndpoint,
+                    tinyAsrDecodeMode = data.getStringExtra(NativeAsrControlActivity.RESULT_TINY_DECODE_MODE) ?: reloaded.tinyAsrDecodeMode,
+                    asrUseItn = if (data.hasExtra(NativeAsrControlActivity.RESULT_ASR_USE_ITN)) {
+                        data.getBooleanExtra(NativeAsrControlActivity.RESULT_ASR_USE_ITN, reloaded.asrUseItn)
+                    } else reloaded.asrUseItn,
+                    asrThreads = if (data.hasExtra(NativeAsrControlActivity.RESULT_ASR_THREADS)) {
+                        data.getIntExtra(NativeAsrControlActivity.RESULT_ASR_THREADS, reloaded.asrThreads).coerceIn(0, 6)
+                    } else reloaded.asrThreads,
+                    streamingChunkMs = if (data.hasExtra(NativeAsrControlActivity.RESULT_STREAMING_CHUNK_MS)) {
+                        LiveSubtitleEngine.clampStreamingChunkMs(
+                            data.getIntExtra(NativeAsrControlActivity.RESULT_STREAMING_CHUNK_MS, reloaded.streamingChunkMs)
+                        )
+                    } else reloaded.streamingChunkMs,
+                    streamingOverlapMs = if (data.hasExtra(NativeAsrControlActivity.RESULT_STREAMING_OVERLAP_MS)) {
+                        LiveSubtitleEngine.clampStreamingOverlapMs(
+                            data.getIntExtra(NativeAsrControlActivity.RESULT_STREAMING_OVERLAP_MS, reloaded.streamingOverlapMs)
+                        )
+                    } else reloaded.streamingOverlapMs,
                 )
             } else {
                 reloaded
@@ -544,6 +593,11 @@ private fun NativeMainShell(
             putExtra(NativeAsrControlActivity.EXTRA_ENGINE_PREF, playerPrefs.enginePref)
             putExtra(NativeAsrControlActivity.EXTRA_CLOUD_PROVIDER, playerPrefs.cloudProvider)
             putExtra(NativeAsrControlActivity.EXTRA_CLOUD_ENDPOINT, playerPrefs.cloudEndpoint)
+            putExtra(NativeAsrControlActivity.EXTRA_TINY_DECODE_MODE, playerPrefs.tinyAsrDecodeMode)
+            putExtra(NativeAsrControlActivity.EXTRA_ASR_USE_ITN, playerPrefs.asrUseItn)
+            putExtra(NativeAsrControlActivity.EXTRA_ASR_THREADS, playerPrefs.asrThreads)
+            putExtra(NativeAsrControlActivity.EXTRA_STREAMING_CHUNK_MS, playerPrefs.streamingChunkMs)
+            putExtra(NativeAsrControlActivity.EXTRA_STREAMING_OVERLAP_MS, playerPrefs.streamingOverlapMs)
         }
         asrPanelLauncher.launch(intent)
     }
@@ -1421,6 +1475,7 @@ private fun NativeMainShell(
                                             rawRepo = repoText,
                                             currentVersion = versionText,
                                             useProxy = snapshot.proxyConfig.enabled,
+                                            currentVersionCode = NativeStore.getInstalledVersionCode(context),
                                         )
                                     }
                                     releaseResult = res
@@ -8043,6 +8098,19 @@ private fun NativeReleaseCheckDialog(
                         )
                     }
                 }
+                if (result.buildCode > 0 || result.expectedSha256.isNotBlank()) {
+                    val verifyMeta = buildList {
+                        if (result.buildCode > 0) add("构建号 build ${result.buildCode}")
+                        if (result.expectedSha256.isNotBlank()) add("SHA-256 自动校验：${result.expectedSha256.take(12)}…")
+                        if (result.certSha256.isNotBlank()) add("签名指纹：${result.certSha256.take(12)}…")
+                    }.joinToString(" · ")
+                    Text(
+                        text = verifyMeta,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = StreamForgeLightColors.Emerald700,
+                    )
+                }
                 if (result.body.isNotBlank()) {
                     Surface(
                         color = StreamForgeLightColors.Slate50,
@@ -8106,6 +8174,7 @@ private fun NativeReleaseCheckDialog(
                                         downloadUrl = apkUrl,
                                         versionTag = result.latestTag,
                                         useProxy = useProxy,
+                                        expectedSha256 = result.expectedSha256,
                                         onProgress = { dl, tot ->
                                             scope.launch {
                                                 downloadedBytes = dl
@@ -9328,7 +9397,7 @@ private fun NativeDebugLogDialog(
                                         )
                                     }
                                     Text(
-                                        text = entry.message,
+                                        text = buildHighlightedLogAnnotatedString(entry.message, query),
                                         fontSize = 11.sp,
                                         lineHeight = 15.sp,
                                         color = StreamForgeLightColors.Slate800,
@@ -10109,6 +10178,18 @@ private fun NativeAutoUpdateModal(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (result.buildCode > 0 || result.expectedSha256.isNotBlank()) {
+                    val meta = buildList {
+                        if (result.buildCode > 0) add("build ${result.buildCode}")
+                        if (result.expectedSha256.isNotBlank()) add("SHA-256 校验 ${result.expectedSha256.take(10)}…")
+                    }.joinToString(" · ")
+                    Text(
+                        text = meta,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = StreamForgeLightColors.Emerald700,
+                    )
+                }
                 if (result.body.isNotBlank()) {
                     Surface(
                         color = StreamForgeLightColors.Slate50,
@@ -10162,6 +10243,7 @@ private fun NativeAutoUpdateModal(
                                         downloadUrl = result.apkUrl,
                                         versionTag = result.latestTag,
                                         useProxy = useProxy,
+                                        expectedSha256 = result.expectedSha256,
                                         onProgress = { dl, total ->
                                             val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
                                             scope.launch { progressPct = pct }
@@ -10375,4 +10457,66 @@ private fun NativeMemoryRuleEditorDialog(
             }
         },
     )
+}
+
+private val LOG_SEMANTIC_TOKEN_REGEX = Regex(
+    "(https?://[^\\s,;)）\"'<>]+)|(\\[(?:大脑决策|ERROR|ERR|WARN|WARNING|INFO|DEBUG|线路[^\\]]*|[^\\]\\n]{1,18})\\])|(HTTP\\s+[1-5]\\d\\d)|(\\b(?:E_ADBLOCK|CAPTCHA|Cloudflare|Turnstile|WebView|Playwright|CSRF|Cookie|Referer|m3u8|mp4|hls|JSON|HTML|RSS|POST|GET|WAF|api/proxy\\.php)\\b)|(请求失败|解析失败|抓取失败|验证失败|未能从响应中解析|返回空内容|无法播放|无法解析|失败|错误|异常|未通过|SyntaxError|TypeError|NetworkError)|(验证码|反爬|反广告|人机验证|门禁|拦截|超时|跳过|降级|回退|重试|无结果|疑似)|(精确匹配|重试成功|已自动修正|已成功通过|已自动同步|已自动获取|命中|通过|成功|已获取|已解析|已验证)",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun buildHighlightedLogAnnotatedString(
+    message: String,
+    searchQuery: String,
+): AnnotatedString {
+    if (message.isEmpty()) return AnnotatedString("")
+    return buildAnnotatedString {
+        append(message)
+        LOG_SEMANTIC_TOKEN_REGEX.findAll(message).forEach { m ->
+            val color = when {
+                m.groupValues[1].isNotEmpty() -> StreamForgeLightColors.Blue700
+                m.groupValues[2].isNotEmpty() -> StreamForgeLightColors.Slate700
+                m.groupValues[3].isNotEmpty() -> {
+                    val codeStr = m.groupValues[3]
+                    when {
+                        codeStr.contains(" 5") || codeStr.contains(" 404") -> StreamForgeLightColors.Rose700
+                        codeStr.contains(" 4") || codeStr.contains(" 3") -> StreamForgeLightColors.Amber700
+                        else -> StreamForgeLightColors.Emerald700
+                    }
+                }
+                m.groupValues[4].isNotEmpty() -> StreamForgeLightColors.Violet700
+                m.groupValues[5].isNotEmpty() -> StreamForgeLightColors.Rose700
+                m.groupValues[6].isNotEmpty() -> StreamForgeLightColors.Amber700
+                m.groupValues[7].isNotEmpty() -> StreamForgeLightColors.Emerald700
+                else -> StreamForgeLightColors.Slate800
+            }
+            val weight = if (m.groupValues[2].isNotEmpty() || m.groupValues[3].isNotEmpty() || m.groupValues[5].isNotEmpty()) {
+                FontWeight.SemiBold
+            } else {
+                FontWeight.Normal
+            }
+            addStyle(
+                style = SpanStyle(color = color, fontWeight = weight),
+                start = m.range.first,
+                end = m.range.last + 1,
+            )
+        }
+        val needle = searchQuery.trim()
+        if (needle.isNotEmpty()) {
+            val lowerMsg = message.lowercase(Locale.US)
+            val lowerNeedle = needle.lowercase(Locale.US)
+            var idx = lowerMsg.indexOf(lowerNeedle, 0)
+            while (idx >= 0) {
+                addStyle(
+                    style = SpanStyle(
+                        background = StreamForgeLightColors.Amber200,
+                        color = StreamForgeLightColors.Slate800,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    start = idx,
+                    end = (idx + needle.length).coerceAtMost(message.length),
+                )
+                idx = lowerMsg.indexOf(lowerNeedle, idx + needle.length)
+            }
+        }
+    }
 }

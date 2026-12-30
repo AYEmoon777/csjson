@@ -175,6 +175,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_MODEL = "model"
         const val EXTRA_PRECISION = "precision"
         const val EXTRA_TINY_DECODE_MODE = "tinyDecodeMode"
+        const val EXTRA_ASR_USE_ITN = "asrUseItn"
+        const val EXTRA_ASR_THREADS = "asrThreads"
+        const val EXTRA_STREAMING_CHUNK_MS = "streamingChunkMs"
+        const val EXTRA_STREAMING_OVERLAP_MS = "streamingOverlapMs"
         const val EXTRA_OPENASR_QUANT = "openAsrQuant"
         const val EXTRA_ASR_LANGUAGE = "asrLanguage"
         const val EXTRA_VAD_MODE = "vadMode"
@@ -213,6 +217,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val RESULT_ENGINE_PREF = "enginePref"
         const val RESULT_CLOUD_PROVIDER = "cloudProvider"
         const val RESULT_CLOUD_ENDPOINT = "cloudEndpoint"
+        const val RESULT_TINY_DECODE_MODE = "tinyAsrDecodeMode"
+        const val RESULT_ASR_USE_ITN = "asrUseItn"
+        const val RESULT_ASR_THREADS = "asrThreads"
+        const val RESULT_STREAMING_CHUNK_MS = "streamingChunkMs"
+        const val RESULT_STREAMING_OVERLAP_MS = "streamingOverlapMs"
     }
 
     private data class PlaylistEpisode(
@@ -246,6 +255,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private var cloudProvider = LiveSubtitleEngine.CLOUD_PROVIDER_FREE
     private var cloudEndpoint = ""
     private var tinyDecodeMode = TinyAsrLocalRecognizer.DECODE_ACCURATE
+    private var asrUseItn = false
+    private var asrThreads = 0
+    private var streamingChunkMs = 900
+    private var streamingOverlapMs = 320
     private var githubRepo = ""
     private var videoWidth = 16
     private var videoHeight = 9
@@ -296,6 +309,25 @@ class NativeComposePlayerActivity : ComponentActivity() {
             }
             d.getStringExtra(NativeAsrControlActivity.RESULT_CLOUD_ENDPOINT)?.let {
                 cloudEndpoint = it.trim().trimEnd('/')
+            }
+            d.getStringExtra(NativeAsrControlActivity.RESULT_TINY_DECODE_MODE)?.let {
+                tinyDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(it)
+            }
+            if (d.hasExtra(NativeAsrControlActivity.RESULT_ASR_USE_ITN)) {
+                asrUseItn = d.getBooleanExtra(NativeAsrControlActivity.RESULT_ASR_USE_ITN, false)
+            }
+            if (d.hasExtra(NativeAsrControlActivity.RESULT_ASR_THREADS)) {
+                asrThreads = d.getIntExtra(NativeAsrControlActivity.RESULT_ASR_THREADS, 0).coerceIn(0, 6)
+            }
+            if (d.hasExtra(NativeAsrControlActivity.RESULT_STREAMING_CHUNK_MS)) {
+                streamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(
+                    d.getIntExtra(NativeAsrControlActivity.RESULT_STREAMING_CHUNK_MS, 900)
+                )
+            }
+            if (d.hasExtra(NativeAsrControlActivity.RESULT_STREAMING_OVERLAP_MS)) {
+                streamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(
+                    d.getIntExtra(NativeAsrControlActivity.RESULT_STREAMING_OVERLAP_MS, 320)
+                )
             }
             if (d.hasExtra(NativeAsrControlActivity.RESULT_SYNC_OFFSET_MS)) {
                 syncOffsetMsState.intValue = LiveSubtitleEngine.clampSyncOffsetMs(
@@ -368,6 +400,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
         tinyDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(
             intent.getStringExtra(EXTRA_TINY_DECODE_MODE) ?: TinyAsrLocalRecognizer.DECODE_ACCURATE
         )
+        asrUseItn = intent.getBooleanExtra(EXTRA_ASR_USE_ITN, false)
+        asrThreads = intent.getIntExtra(EXTRA_ASR_THREADS, 0).coerceIn(0, 6)
+        streamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(intent.getIntExtra(EXTRA_STREAMING_CHUNK_MS, 900))
+        streamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(intent.getIntExtra(EXTRA_STREAMING_OVERLAP_MS, 320))
         openAsrQuantState.value = OpenAsrLocalRecognizer.normalizeQuant(
             intent.getStringExtra(EXTRA_OPENASR_QUANT) ?: OpenAsrLocalRecognizer.QUANT_Q4_K
         )
@@ -583,6 +619,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
                                 putExtra(NativeAsrControlActivity.EXTRA_ENGINE_PREF, enginePref)
                                 putExtra(NativeAsrControlActivity.EXTRA_CLOUD_PROVIDER, cloudProvider)
                                 putExtra(NativeAsrControlActivity.EXTRA_CLOUD_ENDPOINT, cloudEndpoint)
+                                putExtra(NativeAsrControlActivity.EXTRA_TINY_DECODE_MODE, tinyDecodeMode)
+                                putExtra(NativeAsrControlActivity.EXTRA_ASR_USE_ITN, asrUseItn)
+                                putExtra(NativeAsrControlActivity.EXTRA_ASR_THREADS, asrThreads)
+                                putExtra(NativeAsrControlActivity.EXTRA_STREAMING_CHUNK_MS, streamingChunkMs)
+                                putExtra(NativeAsrControlActivity.EXTRA_STREAMING_OVERLAP_MS, streamingOverlapMs)
                                 putExtra(NativeAsrControlActivity.EXTRA_GITHUB_REPO, githubRepo)
                             }
                             asrControlLauncher.launch(intent)
@@ -611,11 +652,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
                 tinyDecodeMode,
                 openAsrQuantState.value,
                 asrLanguageState.value,
-                false,
-                0,
+                asrUseItn,
+                asrThreads,
                 vadModeState.value,
-                900,
-                320,
+                streamingChunkMs,
+                streamingOverlapMs,
                 syncStrategyState.value,
                 syncOffsetMsState.intValue,
             )
@@ -809,6 +850,11 @@ class NativeComposePlayerActivity : ComponentActivity() {
             putExtra(RESULT_ENGINE_PREF, enginePref)
             putExtra(RESULT_CLOUD_PROVIDER, cloudProvider)
             putExtra(RESULT_CLOUD_ENDPOINT, cloudEndpoint)
+            putExtra(RESULT_TINY_DECODE_MODE, tinyDecodeMode)
+            putExtra(RESULT_ASR_USE_ITN, asrUseItn)
+            putExtra(RESULT_ASR_THREADS, asrThreads)
+            putExtra(RESULT_STREAMING_CHUNK_MS, streamingChunkMs)
+            putExtra(RESULT_STREAMING_OVERLAP_MS, streamingOverlapMs)
         }
         setResult(Activity.RESULT_OK, result)
         finish()

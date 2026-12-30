@@ -99,6 +99,11 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val EXTRA_KARAOKE_ENABLED = "karaokeEnabled"
         const val EXTRA_CLOUD_PROVIDER = "cloudProvider"
         const val EXTRA_CLOUD_ENDPOINT = "cloudEndpoint"
+        const val EXTRA_TINY_DECODE_MODE = "tinyAsrDecodeMode"
+        const val EXTRA_ASR_USE_ITN = "asrUseItn"
+        const val EXTRA_ASR_THREADS = "asrThreads"
+        const val EXTRA_STREAMING_CHUNK_MS = "streamingChunkMs"
+        const val EXTRA_STREAMING_OVERLAP_MS = "streamingOverlapMs"
 
         const val RESULT_MODEL = "model"
         const val RESULT_PRECISION = "precision"
@@ -114,6 +119,11 @@ class NativeAsrControlActivity : ComponentActivity() {
         const val RESULT_KARAOKE_ENABLED = "karaokeEnabled"
         const val RESULT_CLOUD_PROVIDER = "cloudProvider"
         const val RESULT_CLOUD_ENDPOINT = "cloudEndpoint"
+        const val RESULT_TINY_DECODE_MODE = "tinyAsrDecodeMode"
+        const val RESULT_ASR_USE_ITN = "asrUseItn"
+        const val RESULT_ASR_THREADS = "asrThreads"
+        const val RESULT_STREAMING_CHUNK_MS = "streamingChunkMs"
+        const val RESULT_STREAMING_OVERLAP_MS = "streamingOverlapMs"
         const val RESULT_OPEN_WEB_PANEL = "openWebPanel"
     }
 
@@ -166,6 +176,29 @@ class NativeAsrControlActivity : ComponentActivity() {
             it == "sm" || it == "md" || it == "lg"
         } ?: savedPrefs.subtitleFontSize
         val initialKaraokeEnabled = intent.getBooleanExtra(EXTRA_KARAOKE_ENABLED, savedPrefs.karaokeEnabled)
+        val initialTinyDecodeMode = TinyAsrLocalRecognizer.normalizeDecodeMode(
+            intent.getStringExtra(EXTRA_TINY_DECODE_MODE) ?: savedPrefs.tinyAsrDecodeMode
+        )
+        val initialAsrUseItn = intent.getBooleanExtra(EXTRA_ASR_USE_ITN, savedPrefs.asrUseItn)
+        val initialAsrThreads = (if (intent.hasExtra(EXTRA_ASR_THREADS)) {
+            intent.getIntExtra(EXTRA_ASR_THREADS, savedPrefs.asrThreads)
+        } else {
+            savedPrefs.asrThreads
+        }).coerceIn(0, 6)
+        val initialStreamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(
+            if (intent.hasExtra(EXTRA_STREAMING_CHUNK_MS)) {
+                intent.getIntExtra(EXTRA_STREAMING_CHUNK_MS, savedPrefs.streamingChunkMs)
+            } else {
+                savedPrefs.streamingChunkMs
+            }
+        )
+        val initialStreamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(
+            if (intent.hasExtra(EXTRA_STREAMING_OVERLAP_MS)) {
+                intent.getIntExtra(EXTRA_STREAMING_OVERLAP_MS, savedPrefs.streamingOverlapMs)
+            } else {
+                savedPrefs.streamingOverlapMs
+            }
+        )
 
         setContent {
             StreamForgeM3Theme {
@@ -186,11 +219,16 @@ class NativeAsrControlActivity : ComponentActivity() {
                     initialSubtitleMode = initialSubtitleMode,
                     initialSubtitleFontSize = initialSubtitleFontSize,
                     initialKaraokeEnabled = initialKaraokeEnabled,
+                    initialTinyDecodeMode = initialTinyDecodeMode,
+                    initialAsrUseItn = initialAsrUseItn,
+                    initialAsrThreads = initialAsrThreads,
+                    initialStreamingChunkMs = initialStreamingChunkMs,
+                    initialStreamingOverlapMs = initialStreamingOverlapMs,
                     onCancel = {
                         setResult(Activity.RESULT_CANCELED)
                         finish()
                     },
-                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, cloudProvider, cloudEndpoint, subMode, subFontSize, karaokeEnabled, openWebPanel ->
+                    onApplyAndClose = { model, precision, quant, offsetMs, language, vadMode, syncStrategy, subEnabled, enginePref, cloudProvider, cloudEndpoint, subMode, subFontSize, karaokeEnabled, tinyDecodeMode, asrUseItn, asrThreads, streamingChunkMs, streamingOverlapMs, openWebPanel ->
                         val cur = NativeStore.getPlayerPrefs(this)
                         NativeStore.savePlayerPrefs(
                             this,
@@ -206,6 +244,11 @@ class NativeAsrControlActivity : ComponentActivity() {
                                 subtitleMode = if (showDisplayControls) subMode else cur.subtitleMode,
                                 subtitleFontSize = if (showDisplayControls) subFontSize else cur.subtitleFontSize,
                                 karaokeEnabled = if (showDisplayControls) karaokeEnabled else cur.karaokeEnabled,
+                                tinyAsrDecodeMode = tinyDecodeMode,
+                                asrUseItn = asrUseItn,
+                                asrThreads = asrThreads,
+                                streamingChunkMs = streamingChunkMs,
+                                streamingOverlapMs = streamingOverlapMs,
                             ),
                         )
                         val result = Intent().apply {
@@ -219,6 +262,11 @@ class NativeAsrControlActivity : ComponentActivity() {
                             putExtra(RESULT_ENGINE_PREF, enginePref)
                             putExtra(RESULT_CLOUD_PROVIDER, cloudProvider)
                             putExtra(RESULT_CLOUD_ENDPOINT, cloudEndpoint)
+                            putExtra(RESULT_TINY_DECODE_MODE, tinyDecodeMode)
+                            putExtra(RESULT_ASR_USE_ITN, asrUseItn)
+                            putExtra(RESULT_ASR_THREADS, asrThreads)
+                            putExtra(RESULT_STREAMING_CHUNK_MS, streamingChunkMs)
+                            putExtra(RESULT_STREAMING_OVERLAP_MS, streamingOverlapMs)
                             if (showDisplayControls) {
                                 putExtra(RESULT_SUBTITLE_ENABLED, subEnabled)
                                 putExtra(RESULT_SUBTITLE_MODE, subMode)
@@ -427,6 +475,11 @@ private fun NativeAsrControlScreen(
     initialSubtitleMode: String,
     initialSubtitleFontSize: String,
     initialKaraokeEnabled: Boolean,
+    initialTinyDecodeMode: String,
+    initialAsrUseItn: Boolean,
+    initialAsrThreads: Int,
+    initialStreamingChunkMs: Int,
+    initialStreamingOverlapMs: Int,
     onCancel: () -> Unit,
     onApplyAndClose: (
         model: String,
@@ -443,6 +496,11 @@ private fun NativeAsrControlScreen(
         subtitleMode: String,
         subtitleFontSize: String,
         karaokeEnabled: Boolean,
+        tinyDecodeMode: String,
+        asrUseItn: Boolean,
+        asrThreads: Int,
+        streamingChunkMs: Int,
+        streamingOverlapMs: Int,
         openWebPanel: Boolean,
     ) -> Unit,
 ) {
@@ -465,6 +523,11 @@ private fun NativeAsrControlScreen(
     var subtitleMode by remember { mutableStateOf(initialSubtitleMode) }
     var subtitleFontSize by remember { mutableStateOf(initialSubtitleFontSize) }
     var karaokeEnabled by remember { mutableStateOf(initialKaraokeEnabled) }
+    var tinyDecodeMode by remember { mutableStateOf(initialTinyDecodeMode) }
+    var asrUseItn by remember { mutableStateOf(initialAsrUseItn) }
+    var asrThreads by remember { mutableIntStateOf(initialAsrThreads) }
+    var streamingChunkMs by remember { mutableIntStateOf(initialStreamingChunkMs) }
+    var streamingOverlapMs by remember { mutableIntStateOf(initialStreamingOverlapMs) }
     var snapshot by remember { mutableStateOf(emptyNativeAsrSnapshot()) }
     var confirmDeleteKey by remember { mutableStateOf("") }
 
@@ -561,6 +624,11 @@ private fun NativeAsrControlScreen(
                                     subtitleMode,
                                     subtitleFontSize,
                                     karaokeEnabled,
+                                    tinyDecodeMode,
+                                    asrUseItn,
+                                    asrThreads,
+                                    streamingChunkMs,
+                                    streamingOverlapMs,
                                     true,
                                 )
                             },
@@ -620,6 +688,11 @@ private fun NativeAsrControlScreen(
                                     subtitleMode,
                                     subtitleFontSize,
                                     karaokeEnabled,
+                                    tinyDecodeMode,
+                                    asrUseItn,
+                                    asrThreads,
+                                    streamingChunkMs,
+                                    streamingOverlapMs,
                                     false,
                                 )
                             },
@@ -1279,6 +1352,153 @@ private fun NativeAsrControlScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // 2.5 Advanced ASR Inference & Streaming Tuning Card
+            ElevatedCard(
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "高级推理与流式调优",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "逆文本规范化（ITN）",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "开启后自动保留标点符号与阿拉伯数字",
+                                fontSize = 9.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = asrUseItn,
+                            onCheckedChange = { asrUseItn = it },
+                            modifier = Modifier.scale(0.85f),
+                        )
+                    }
+
+                    Text(
+                        text = "TinyASR 解码模式",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            TinyAsrLocalRecognizer.DECODE_FAST to "极速",
+                            TinyAsrLocalRecognizer.DECODE_BALANCED to "均衡",
+                            TinyAsrLocalRecognizer.DECODE_ACCURATE to "精确",
+                        ).forEach { (id, label) ->
+                            FilterChip(
+                                selected = tinyDecodeMode == id,
+                                onClick = { tinyDecodeMode = id },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(30.dp),
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "推理线程数（0=自动）",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(0 to "自动", 1 to "1核", 2 to "2核", 4 to "4核", 6 to "6核").forEach { (n, label) ->
+                            FilterChip(
+                                selected = asrThreads == n,
+                                onClick = { asrThreads = n },
+                                label = { Text(label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.height(30.dp),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "流式分片时长",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "${streamingChunkMs}ms",
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = streamingChunkMs.toFloat(),
+                        onValueChange = { raw ->
+                            streamingChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(
+                                (raw / 100f).roundToInt() * 100
+                            )
+                        },
+                        valueRange = 600f..1600f,
+                        steps = 9,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "流式重叠时长",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "${streamingOverlapMs}ms",
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = streamingOverlapMs.toFloat(),
+                        onValueChange = { raw ->
+                            streamingOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(
+                                (raw / 40f).roundToInt() * 40
+                            )
+                        },
+                        valueRange = 160f..520f,
+                        steps = 8,
+                    )
                 }
             }
 

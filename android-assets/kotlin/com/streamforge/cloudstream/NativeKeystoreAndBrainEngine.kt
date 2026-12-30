@@ -900,7 +900,33 @@ object NativeKeystoreAndBrainEngine {
         val error: String = "",
     )
 
+    fun isAutoPassableJsWafHtml(html: String): Boolean {
+        if (html.isBlank()) return false
+        val cleaned = html.replace(Regex("cf-turnstile-lazy", RegexOption.IGNORE_CASE), "")
+        val hasInteractiveCaptcha = Regex(
+            "(?:(?<![a-z0-9_-])(?:cf-turnstile|h-captcha|g-recaptcha)(?![a-z0-9_-])|challenges\\.cloudflare\\.com/turnstile|js\\.hcaptcha\\.com|google\\.com/recaptcha)",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(cleaned)
+        if (hasInteractiveCaptcha) return false
+        val hasBaotaCheck = Regex(
+            "防火墙正在检查您的访问|正在进行人机识别|id=[\"']bt-info[\"']|action=[\"'][^\"']*/robot\\.php|fetch\\(\\s*['\"][^'\"]*/robot\\.php",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(html) || (
+            Regex("<title>[^<]*人机验证[^<]*</title>", RegexOption.IGNORE_CASE).containsMatchIn(html) &&
+                html.contains("/robot.php", ignoreCase = true)
+        )
+        if (!hasBaotaCheck) return false
+        val visibleTextLen = html
+            .replace(Regex("<script[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<style[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<[^>]+>"), "")
+            .replace(Regex("\\s+"), "")
+            .length
+        return visibleTextLen < 1200
+    }
+
     private fun isAntiBotChallengeHtml(html: String): Boolean {
+        if (isAutoPassableJsWafHtml(html)) return true
         val low = html.take(8000).lowercase(Locale.US)
         return low.contains("cf-browser-verification") ||
             low.contains("challenges.cloudflare.com") ||
