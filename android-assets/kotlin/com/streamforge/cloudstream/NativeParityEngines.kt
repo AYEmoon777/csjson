@@ -2503,7 +2503,11 @@ object NativeSilentSniffAndAdblockEngine {
         val fullPlayable = ranked.filter { it.playable && !it.isAdSuspect && !it.isShortClip }
         val best = fullPlayable.firstOrNull() ?: ranked.firstOrNull { !it.isAdSuspect } ?: ranked.firstOrNull()
         val elapsed = max(1L, System.currentTimeMillis() - started)
-        val shouldPrompt = challengeDetected && fullPlayable.isEmpty()
+        val shouldPrompt = shouldPromptVisibleChallengeBrowser(
+            challengeExpired = challengeDetected,
+            routes = ranked,
+            skipAutoBrowserPrompt = false,
+        )
         val summary = when {
             fullPlayable.isNotEmpty() -> "静默嗅探成功：${fullPlayable.size} 条可用正片 · 最佳 ${fullPlayable.first().latencyMs}ms"
             shouldPrompt -> "检测到人机验证，需打开内置浏览器过一次验证"
@@ -2526,5 +2530,29 @@ object NativeSilentSniffAndAdblockEngine {
             summaryText = summary,
             logs = logs,
         )
+    }
+
+    /**
+     * Returns true when a site declares requiresWebView without a dedicated dynamic player API endpoint,
+     * so callers should bypass redundant HTTP parsing and jump straight to silent WebView sniffing.
+     */
+    fun shouldPreferDirectSilentSniff(
+        requiresWebView: Boolean,
+        dynamicPlayerEndpoint: String?,
+    ): Boolean {
+        return requiresWebView && dynamicPlayerEndpoint.isNullOrBlank()
+    }
+
+    /**
+     * Returns true only when an anti-bot challenge expired AND no verified full-length non-ad stream exists.
+     */
+    fun shouldPromptVisibleChallengeBrowser(
+        challengeExpired: Boolean,
+        routes: List<NativeVerifiedSniffRoute>,
+        skipAutoBrowserPrompt: Boolean = false,
+    ): Boolean {
+        if (skipAutoBrowserPrompt || !challengeExpired) return false
+        val fullLengthCount = routes.count { it.playable && !it.isAdSuspect && !it.isShortClip }
+        return fullLengthCount == 0
     }
 }

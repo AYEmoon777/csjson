@@ -73,6 +73,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.content.FileProvider
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -603,7 +604,92 @@ private fun NativeMainShell(
         asrPanelLauncher.launch(intent)
     }
 
-    fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false) {
+    fun launchBrowserRecapture(item: NativeWatchHistoryItem, onSuccessResume: (NativeWatchHistoryItem) -> Unit) {
+        val targetUrl = (NativeStore.getResumeTargetPageUrl(item)
+            ?: item.pageUrl.ifBlank { item.detailUrl }.ifBlank { item.streamUrl }).trim()
+        if (targetUrl.isEmpty() || !(targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
+            Toast.makeText(context, "当前记录缺少可重抓的网页地址", Toast.LENGTH_SHORT).show()
+            return
+        }
+        pendingBrowserCaptureCallback = { captured ->
+            val streams = captured?.streams.orEmpty()
+            val picked = streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) && it.streamType.equals("hls", true) }
+                ?: streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) }
+                ?: streams.firstOrNull()
+            if (picked != null && picked.url.isNotBlank()) {
+                val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
+                val badUrls = streams.map { it.url }.filter { it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it) }
+                val rawRef = picked.headers.entries
+                    .firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                val rawOrigin = picked.headers.entries
+                    .firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
+                val ua = picked.headers.entries
+                    .firstOrNull { it.key.equals("user-agent", true) }?.value?.ifBlank { captured?.userAgent.orEmpty() }
+                    ?: captured?.userAgent.orEmpty()
+                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                    streamUrl = picked.url,
+                    rawReferer = rawRef,
+                    rawOrigin = rawOrigin,
+                    pageUrl = captured?.url.orEmpty().ifBlank { item.pageUrl },
+                    userAgent = ua,
+                )
+                val referer = bestHeaders["Referer"].orEmpty().ifBlank { captured?.url.orEmpty() }
+                val cookie = picked.headers.entries
+                    .firstOrNull { it.key.equals("cookie", true) }?.value?.ifBlank { captured?.cookies.orEmpty() }
+                    ?: captured?.cookies.orEmpty()
+                scope.launch {
+                    val updatedSnap = withContext(Dispatchers.IO) {
+                        val siteHost = NativeStore.extractHost(captured?.url.orEmpty().ifBlank { item.pageUrl })
+                        if (badUrls.isNotEmpty() && siteHost.isNotEmpty()) {
+                            NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
+                        }
+                        NativeStore.updateWatchHistoryCapturedStream(
+                            context = context,
+                            itemKey = item.key,
+                            streamUrl = picked.url,
+                            isHls = isHls,
+                            referer = referer,
+                            userAgent = ua,
+                            pageUrl = captured?.url.orEmpty().ifBlank { item.pageUrl },
+                            cookie = cookie,
+                        )
+                    }
+                    snapshot = updatedSnap
+                    val refreshed = updatedSnap.watchHistory.firstOrNull { it.key == item.key }
+                        ?: item.copy(
+                            streamUrl = picked.url,
+                            isHls = isHls,
+                            referer = referer.ifBlank { item.referer },
+                            userAgent = ua.ifBlank { item.userAgent },
+                        )
+                    Toast.makeText(context, "已捕获最新直链，正在继续播放", Toast.LENGTH_SHORT).show()
+                    onSuccessResume(refreshed)
+                }
+            } else {
+                Toast.makeText(context, "未捕获到新的视频流，请确认页面已加载播放", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val intent = Intent(context, InAppBrowserActivity::class.java).apply {
+            putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, false)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
+            putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, false)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, true)
+        }
+        browserCaptureLauncher.launch(intent)
+    }
+
+    fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false, skipAutoSniff: Boolean = false) {
+        if (!skipAutoSniff && NativeStore.shouldAutoResumeViaSniff(item)) {
+            val targetPage = NativeStore.getResumeTargetPageUrl(item)
+            if (!targetPage.isNullOrBlank()) {
+                Toast.makeText(context, "直链可能已过期或为干扰流，正在自动重抓...", Toast.LENGTH_SHORT).show()
+                launchBrowserRecapture(item) { refreshed ->
+                    resumeHistoryItem(refreshed, fromStart = fromStart, skipAutoSniff = true)
+                }
+                return
+            }
+        }
         if (item.streamUrl.isNotBlank()) {
             scope.launch {
                 val savedPlaylist = withContext(Dispatchers.IO) {
@@ -652,62 +738,9 @@ private fun NativeMainShell(
     }
 
     fun recaptureHistoryItemViaBrowser(item: NativeWatchHistoryItem) {
-        val targetUrl = item.pageUrl.ifBlank { item.detailUrl }.ifBlank { item.streamUrl }.trim()
-        if (targetUrl.isEmpty() || !(targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
-            Toast.makeText(context, "当前记录缺少可重抓的网页地址", Toast.LENGTH_SHORT).show()
-            return
+        launchBrowserRecapture(item) { refreshed ->
+            resumeHistoryItem(refreshed, fromStart = false, skipAutoSniff = true)
         }
-        pendingBrowserCaptureCallback = { captured ->
-            val streams = captured?.streams.orEmpty()
-            val picked = streams.firstOrNull { it.streamType.equals("hls", true) }
-                ?: streams.firstOrNull()
-            if (picked != null && picked.url.isNotBlank()) {
-                val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
-                val referer = picked.headers.entries
-                    .firstOrNull { it.key.equals("referer", true) }?.value?.ifBlank { captured?.url.orEmpty() }
-                    ?: captured?.url.orEmpty()
-                val ua = picked.headers.entries
-                    .firstOrNull { it.key.equals("user-agent", true) }?.value?.ifBlank { captured?.userAgent.orEmpty() }
-                    ?: captured?.userAgent.orEmpty()
-                val cookie = picked.headers.entries
-                    .firstOrNull { it.key.equals("cookie", true) }?.value?.ifBlank { captured?.cookies.orEmpty() }
-                    ?: captured?.cookies.orEmpty()
-                scope.launch {
-                    val updatedSnap = withContext(Dispatchers.IO) {
-                        NativeStore.updateWatchHistoryCapturedStream(
-                            context = context,
-                            itemKey = item.key,
-                            streamUrl = picked.url,
-                            isHls = isHls,
-                            referer = referer,
-                            userAgent = ua,
-                            pageUrl = captured?.url.orEmpty().ifBlank { item.pageUrl },
-                            cookie = cookie,
-                        )
-                    }
-                    snapshot = updatedSnap
-                    val refreshed = updatedSnap.watchHistory.firstOrNull { it.key == item.key }
-                        ?: item.copy(
-                            streamUrl = picked.url,
-                            isHls = isHls,
-                            referer = referer.ifBlank { item.referer },
-                            userAgent = ua.ifBlank { item.userAgent },
-                        )
-                    Toast.makeText(context, "已捕获最新直链，正在继续播放", Toast.LENGTH_SHORT).show()
-                    resumeHistoryItem(refreshed, fromStart = false)
-                }
-            } else {
-                Toast.makeText(context, "未捕获到新的视频流，请确认页面已加载播放", Toast.LENGTH_SHORT).show()
-            }
-        }
-        val intent = Intent(context, InAppBrowserActivity::class.java).apply {
-            putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, false)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
-            putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, false)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, true)
-        }
-        browserCaptureLauncher.launch(intent)
     }
 
     fun playNextHistoryEpisode(item: NativeWatchHistoryItem) {
@@ -1267,6 +1300,21 @@ private fun NativeMainShell(
                         val mainUrl = rec.rawJson.optString("mainUrl", "").trim().ifBlank { "https://${rec.host}" }
                         autoPipelineInitialUrl = mainUrl
                         showAutoPipelineDialog = true
+                    },
+                    onApplyMemoryRecipe = { rec ->
+                        val activeWsId = snapshot.activeWorkspace?.id ?: ""
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                NativeStore.applyMemoryRecipeToWorkspaceSite(context, activeWsId, rec)
+                            }
+                            res.onSuccess { (msg, updated) ->
+                                snapshot = updated
+                                statusBanner = msg
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "套用配方失败", Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     },
                     onSyncVerifiedSitesToMemory = {
                         scope.launch {
@@ -3863,6 +3911,7 @@ private fun NativeMemoryAndHistoryScreen(
     onPromoteAllPlayableMemories: () -> Unit,
     onEditMemoryRecord: (NativeMemoryItem) -> Unit = {},
     onRetestMemorySite: (NativeMemoryItem) -> Unit = {},
+    onApplyMemoryRecipe: (NativeMemoryItem) -> Unit = {},
     onSyncVerifiedSitesToMemory: () -> Unit = {},
     onHistoryPosterRecovered: (NativeAppSnapshot) -> Unit = {},
     onDeleteMemory: (String) -> Unit,
@@ -5134,12 +5183,21 @@ private fun NativeMemoryAndHistoryScreen(
                                                     .clickable { onPromoteMemorySite(rec) },
                                             )
                                         } else {
-                                            Icon(
-                                                imageVector = StreamForgeIcons.Check,
-                                                contentDescription = "已在当前仓库",
-                                                tint = StreamForgeLightColors.Emerald600,
-                                                modifier = Modifier.size(14.dp),
-                                            )
+                                            Surface(
+                                                color = StreamForgeLightColors.Emerald50,
+                                                border = BorderStroke(1.dp, StreamForgeLightColors.Emerald200),
+                                                shape = RoundedCornerShape(6.dp),
+                                                modifier = Modifier.clickable { onApplyMemoryRecipe(rec) },
+                                            ) {
+                                                Text(
+                                                    text = "套用配方",
+                                                    fontSize = 9.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = StreamForgeLightColors.Emerald700,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                                    maxLines = 1,
+                                                )
+                                            }
                                         }
                                         Icon(
                                             imageVector = StreamForgeIcons.RefreshCw,
@@ -9691,9 +9749,29 @@ private fun NativeDebugLogDialog(
                     ) {
                         Text("清空", fontSize = 11.5.sp, color = StreamForgeLightColors.Rose700)
                     }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val file = NativeStore.saveDebugLogsToFile(context)
+                                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(share, "导出运行日志"))
+                            }.onFailure { err ->
+                                Toast.makeText(context, "导出失败：${err.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                    ) {
+                        Text("导出 .log", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate700)
+                    }
                     Button(
                         onClick = {
-                            copyPlainText(context, "运行日志", NativeStore.formatDebugLogsText())
+                            copyPlainText(context, "运行日志", NativeStore.formatDebugLogExportText())
                         },
                         shape = RoundedCornerShape(8.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),

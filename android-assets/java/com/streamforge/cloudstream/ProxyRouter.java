@@ -437,6 +437,91 @@ public final class ProxyRouter {
         return true;
     }
 
+    /**
+     * Full private/reserved IP & cloud-metadata guard mirroring Web ssrf.ts.
+     * Used for remote media/fetch targets (NOT for user-configured local proxy endpoints).
+     */
+    public static boolean isPrivateOrReservedTargetHost(String rawHost) {
+        String host = sanitizeHost(rawHost).toLowerCase(Locale.ROOT);
+        if (host.isEmpty()) return true;
+        if (host.equals("localhost")
+                || host.endsWith(".localhost")
+                || host.endsWith(".local")
+                || host.endsWith(".internal")
+                || host.equals("metadata.google.internal")
+                || host.equals("metadata.goog")) {
+            return true;
+        }
+        if (host.startsWith("::ffff:")) {
+            String mapped = host.substring(7);
+            if (parseIpv4Int(mapped) != null) {
+                return isPrivateIpv4(mapped);
+            }
+        }
+        if (parseIpv4Int(host) != null) {
+            return isPrivateIpv4(host);
+        }
+        if (host.contains(":")) {
+            if (host.equals("::") || host.equals("::1")) return true;
+            if (host.startsWith("fc")
+                    || host.startsWith("fd")
+                    || host.startsWith("fe8")
+                    || host.startsWith("fe9")
+                    || host.startsWith("fea")
+                    || host.startsWith("feb")
+                    || host.startsWith("ff")) {
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static Long parseIpv4Int(String ip) {
+        if (ip == null || ip.isEmpty()) return null;
+        String[] parts = ip.split("\\.", -1);
+        if (parts.length != 4) return null;
+        long result = 0L;
+        for (String p : parts) {
+            if (p.isEmpty() || p.length() > 3) return null;
+            for (int i = 0; i < p.length(); i++) {
+                char c = p.charAt(i);
+                if (c < '0' || c > '9') return null;
+            }
+            int octet;
+            try {
+                octet = Integer.parseInt(p);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            if (octet < 0 || octet > 255) return null;
+            result = (result << 8) | octet;
+        }
+        return result;
+    }
+
+    private static boolean inCidr4(long ipInt, long baseInt, int prefixLen) {
+        long mask = prefixLen == 0 ? 0L : (0xFFFFFFFFL << (32 - prefixLen)) & 0xFFFFFFFFL;
+        return (ipInt & mask) == (baseInt & mask);
+    }
+
+    private static boolean isPrivateIpv4(String ip) {
+        Long ipObj = parseIpv4Int(ip);
+        if (ipObj == null) return true;
+        long v = ipObj;
+        return inCidr4(v, 0x00000000L, 8)    // 0.0.0.0/8
+                || inCidr4(v, 0x0A000000L, 8)  // 10.0.0.0/8
+                || inCidr4(v, 0x64400000L, 10) // 100.64.0.0/10
+                || inCidr4(v, 0x7F000000L, 8)  // 127.0.0.0/8
+                || inCidr4(v, 0xA9FE0000L, 16) // 169.254.0.0/16
+                || inCidr4(v, 0xAC100000L, 12) // 172.16.0.0/12
+                || inCidr4(v, 0xC0000000L, 24) // 192.0.0.0/24
+                || inCidr4(v, 0xC0A80000L, 16) // 192.168.0.0/16
+                || inCidr4(v, 0xC6120000L, 15) // 198.18.0.0/15
+                || inCidr4(v, 0xE0000000L, 4)  // 224.0.0.0/4
+                || inCidr4(v, 0xF0000000L, 4); // 240.0.0.0/4
+    }
+
     private static int sanitizePort(int port) {
         return (port >= 1 && port <= 65535) ? port : 0;
     }

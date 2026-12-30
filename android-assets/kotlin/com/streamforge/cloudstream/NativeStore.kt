@@ -617,6 +617,32 @@ object NativeStore {
         return sb.toString().trimEnd()
     }
 
+    fun formatDebugLogExportText(): String {
+        val entries = getDebugLogs()
+        val fullFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val header = buildString {
+            appendLine("=== CloudStreamForge 运行日志导出 ===")
+            appendLine("导出时间：${fullFmt.format(Date())}")
+            appendLine("日志条数：${entries.size}")
+            appendLine("统计：INFO=${entries.count { it.level == "INFO" }} | WARN=${entries.count { it.level == "WARN" }} | ERROR=${entries.count { it.level == "ERROR" }}")
+            appendLine("======================================")
+        }
+        return if (entries.isEmpty()) {
+            header + "暂无运行日志"
+        } else {
+            header + formatDebugLogsText()
+        }
+    }
+
+    fun saveDebugLogsToFile(context: Context): File {
+        val exportDir = File(context.applicationContext.cacheDir, "debug_logs")
+        if (!exportDir.exists()) exportDir.mkdirs()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val out = File(exportDir, "streamforge_debug_$stamp.log")
+        out.writeText(formatDebugLogExportText(), Charsets.UTF_8)
+        return out
+    }
+
     private val utcIsoMillisFmt = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue(): SimpleDateFormat {
             return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
@@ -2946,10 +2972,17 @@ object NativeStore {
     }
 
     fun buildHeadersJson(item: NativeWatchHistoryItem): String {
+        val best = resolveBestBrowserStreamHeaders(
+            streamUrl = item.streamUrl,
+            rawReferer = item.referer,
+            rawOrigin = item.origin,
+            pageUrl = item.pageUrl.ifBlank { item.detailUrl },
+            userAgent = item.userAgent,
+        )
         val obj = JSONObject()
-        if (item.referer.isNotBlank()) obj.put("Referer", item.referer.trim())
-        if (item.origin.isNotBlank()) obj.put("Origin", item.origin.trim())
-        if (item.userAgent.isNotBlank()) obj.put("User-Agent", item.userAgent.trim())
+        best["Referer"]?.takeIf { it.isNotBlank() }?.let { obj.put("Referer", it) }
+        best["Origin"]?.takeIf { it.isNotBlank() }?.let { obj.put("Origin", it) }
+        best["User-Agent"]?.takeIf { it.isNotBlank() }?.let { obj.put("User-Agent", it) }
         return if (obj.length() > 0) obj.toString() else ""
     }
 
@@ -3040,10 +3073,36 @@ object NativeStore {
         }.toString(2)
     }
 
+    private val DANGEROUS_JSON_KEYS = setOf("__proto__", "constructor", "prototype")
+
+    /** Recursively removes prototype-pollution keys (__proto__, constructor, prototype) from imported JSON. */
+    fun stripDangerousJsonKeys(value: Any?): Any? {
+        return when (value) {
+            is JSONObject -> {
+                val out = JSONObject()
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k in DANGEROUS_JSON_KEYS) continue
+                    out.put(k, stripDangerousJsonKeys(value.opt(k)))
+                }
+                out
+            }
+            is JSONArray -> {
+                val out = JSONArray()
+                for (i in 0 until value.length()) {
+                    out.put(stripDangerousJsonKeys(value.opt(i)))
+                }
+                out
+            }
+            else -> value
+        }
+    }
+
     fun importBackupJson(context: Context, rawText: String): Result<String> {
         synchronized(ioLock) {
             return try {
-                val root = JSONObject(rawText)
+                val root = stripDangerousJsonKeys(JSONObject(rawText)) as JSONObject
                 val storeDir = dir(context)
                 var importedRepos = 0
                 var importedSites = 0
@@ -3982,6 +4041,9 @@ class $className : MainAPI() {
         if (resp.isWaf || resp.challengeDetected || html.contains("cf-chl-", ignoreCase = true) || html.contains("just a moment", ignoreCase = true)) {
             hints.add("WAF/人机验证")
         }
+        if (isSpaShellHtml(html)) {
+            hints.add("SPA空壳(建议WebView)")
+        }
         if (resp.retriedProfiles.size > 1) {
             hints.add("指纹重试:${resp.usedProfile}")
         }
@@ -4084,6 +4146,7 @@ class $className : MainAPI() {
             html.contains("cf-chl-", ignoreCase = true) ||
             html.contains("just a moment", ignoreCase = true) ||
             (httpCode == 403 && html.contains("cloudflare", ignoreCase = true))
+        val isSpaShell = isSpaShellHtml(html)
 
         val ogSiteName = OG_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val rawTitle = HTML_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1).orEmpty()
@@ -4096,12 +4159,15 @@ class $className : MainAPI() {
         }.take(40).ifBlank { finalHost }
 
         // Detect inline/direct media streams (unescaped \/ from JSON blocks like player_aaaa)
-        val unescapedHtml = html.replace("\\/", "/")
+        val unescapedHtml = decodeEscapedJsText(html)
         val streams = LinkedHashSet<String>()
         M3U8_URL_REGEX.findAll(unescapedHtml).take(4).forEach { streams.add(it.value) }
         MP4_URL_REGEX.findAll(unescapedHtml).take(3).forEach { streams.add(it.value) }
         PLAYER_AAAA_URL_REGEX.find(unescapedHtml)?.groupValues?.getOrNull(1)?.trim()?.let { rawP ->
             if (rawP.startsWith("http", ignoreCase = true)) streams.add(rawP)
+        }
+        if (isSpaShell && streams.isEmpty()) {
+            appendLog("WARN", "SNIFF", "$finalHost 识别为 SPA 空壳页，建议升级内置浏览器抓取")
         }
 
         // Detect popular Chinese VOD CMS HTML templates & selectors
@@ -4537,20 +4603,118 @@ class $className : MainAPI() {
         return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
     }
 
-    private fun parseVodCategories(root: JSONObject): List<NativeVodCategory> {
+    private val CATEGORY_NOISE_CONTAINS_RE = Regex(
+        "(?:登录|注册|退出|登出|个人中心|用户中心|会员中心|充值|开通会员|升级会员|扫码|二维码|关注我们|联系我们|关于我们|意见反馈|问题反馈|在线客服|人工客服|帮助中心|常见问题|使用帮助|求片|留言板|免责声明|隐私政策|隐私条款|服务条款|使用条款|用户协议|版权声明|侵权投诉|友情链接|网站地图|站点地图|永久域名|最新域名|发布页|防迷路|收藏本站|设为主页|返回顶部|回到顶部|分享给|复制链接|切换语言|简体中文|繁体中文|夜间模式|深色模式|浅色模式|广告合作|商务合作|投放广告|赞助|打赏|招聘|加入我们|投屏|倍速|清晰度|全屏|换一换|加载更多|展开全部|收起|清空|清除历史|重置|取消|确认|确定|提交|搜索|\\b(?:app|apk|ios|android|windows|macos|download|downloads|watch\\s*history|play\\s*history|continue\\s*watching|recently\\s*watched|login|sign\\s*in|sign\\s*up|register|logout|sign\\s*out|privacy|terms|dmca|copyright|disclaimer|sitemap|feedback|contact\\s*us|about\\s*us|qr\\s*code|vip\\s*upgrade|recharge)\\b)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val CATEGORY_NOISE_EXACT_RE = Regex(
+        "^(?:首页|主页|网站首页|返回首页|推荐|今日推荐|精品推荐|全部|所有|全部影片|全部视频|全部剧集|更多|查看全部|查看更多|尾页|上一页|下一页|最新|最热|热门|排行|排行榜|热榜|榜单|评分|年份|地区|语言|类型|分类|排序|筛选|时间|人气|历史|记录|足迹|收藏|追剧|关注|订阅|消息|通知|设置|账户|账号|会员|充值|福利|活动|公告|资讯|新闻|动态|帮助|客服|关于|联系|反馈|版权|隐私|条款|协议|网址|分享|留言|首页推荐|正在热播|热播|更新|今日更新|本周更新|home|index|all|more|view\\s*all|see\\s*all|next|prev|previous|last|first|back|top|new|latest|hot|popular|trending|top\\s*rated|ranking|rank|history|favorites?|favourites?|watchlist|bookmarks?|saved|collections?|account|profile|settings|member|vip|search|filter|sort|reset|clear|submit|cancel|ok|help|faq|support|contact|about|news|blog|notice|rss|feed|app|apk|pc|mac|hd|bd|4k|1080p|720p|fhd|uhd|(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|type|cat|cate|sort|list|menu|nav|tab|item|vod|channel|show|slug|id)[_-]?\\d*)$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val PROTECTED_CORE_CATEGORIES = setOf(
+        "电影", "电视剧", "剧集", "综艺", "动漫", "动画", "番剧", "短剧", "纪录片", "直播",
+        "国产剧", "美剧", "韩剧", "日剧", "港剧", "台剧", "港台剧", "泰剧", "英剧", "国漫", "日漫", "欧美",
+    )
+
+    /** Strips glued CMS slugs, counters, symbols, NEW/HOT badges, and invisible chars from category labels. */
+    fun cleanCategoryLabel(raw: String): String {
+        if (raw.isBlank()) return ""
+        val noEmoji = buildString(raw.length) {
+            var i = 0
+            while (i < raw.length) {
+                val cp = raw.codePointAt(i)
+                val skip = cp in 0x200B..0x200F || cp == 0xFEFF || cp in 0x1F300..0x1FAFF || cp in 0x2600..0x27BF
+                if (!skip) appendCodePoint(cp)
+                i += Character.charCount(cp)
+            }
+        }
+        var s = noEmoji.replace(Regex("\\s+"), " ").trim()
+        s = s.replace(Regex("\\s*[(\\[（【]\\s*\\d+\\+?\\s*[)\\]）】]\\s*$"), "")
+        s = s.replace(Regex("\\s+\\d+\\+\\s*$"), "")
+        s = s.replace(Regex("^[\\s>›»▸▶►→·•|｜—–\\-+]+|[\\s>›»▸▶►→·•|｜—–\\-+]+$"), "")
+        s = s.replace(Regex("\\s+(?:NEW|HOT)$", RegexOption.IGNORE_CASE), "")
+        s = s.replace(Regex("^\\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|vodtype|vodshow|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id)[_-]?\\d*\\s*([\\u4e00-\\u9fff])", RegexOption.IGNORE_CASE), "$1")
+        s = s.replace(Regex("([\\u4e00-\\u9fff])\\s*(?:fenlei|leixing|pindao|lanmu|biaoqian|quyu|nianfen|zhuanti|vodtype|vodshow|type|cat|category|class|sort|list|menu|nav|tab|item|vod|channel|show|cate|slug|id|sec|box|btn|col)[_-]?\\d*\\s*$", RegexOption.IGNORE_CASE), "$1")
+        s = s.replace(Regex("([\\u4e00-\\u9fff])\\s*[a-z]{3,}[_-]?\\d+\\s*$"), "$1")
+        s = s.replace(Regex("([\\u4e00-\\u9fff])[_-]\\d+\\s*$"), "$1")
+        s = s.replace(Regex("([\\u4e00-\\u9fff])\\s+\\d{1,3}\\s*$"), "$1")
+        return s.trim()
+    }
+
+    private fun normalizeBrandToken(raw: String): String =
+        raw.lowercase(Locale.US).replace(Regex("[\\s\\-_|｜·•.。,，!！?？:：()（）\\[\\]【】\"'`]"), "").trim()
+
+    /** Filters noise/navigation/brand-token items and deduplicates cleaned VOD category entries. */
+    fun proofreadCategories(
+        categories: List<NativeVodCategory>,
+        siteName: String = "",
+        mainUrl: String = "",
+    ): List<NativeVodCategory> {
+        if (categories.isEmpty()) return emptyList()
+        val brandTokens = HashSet<String>()
+        fun addBrand(raw: String) {
+            if (raw.isBlank()) return
+            val norm = normalizeBrandToken(raw)
+            if (norm.length >= 2) brandTokens.add(norm)
+            val stripped = norm.replace(Regex("(?:官方网站|官网|首页|在线观看|高清在线|免费看|最新地址|主站|备用站)$"), "")
+            if (stripped.length >= 2) brandTokens.add(stripped)
+        }
+        addBrand(siteName)
+        if (mainUrl.isNotBlank()) {
+            val h = extractHost(mainUrl).removePrefix("www.")
+            addBrand(h)
+            addBrand(h.substringBefore('.'))
+        }
+        brandTokens.removeAll(PROTECTED_CORE_CATEGORIES)
+
+        val seenNames = HashSet<String>(categories.size)
+        val out = ArrayList<NativeVodCategory>(categories.size)
+        for (cat in categories) {
+            val cleaned = cleanCategoryLabel(cat.name)
+            if (cleaned.length < 2 || cleaned.length > 16) continue
+            if (Regex("^\\d+$").matches(cleaned)) continue
+            if (Regex("^(?:19|20)\\d{2}s?年?$").matches(cleaned)) continue
+            if (Regex("^[a-zA-Z]$").matches(cleaned)) continue
+            if (Regex("https?://|\\.(?:com|cn|net|org|tv|cc|io|xyz|vip|me|top|app)\\b", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)) continue
+            if (Regex("[|｜。！？?!]").containsMatchIn(cleaned)) continue
+            if (cleaned !in PROTECTED_CORE_CATEGORIES) {
+                if (CATEGORY_NOISE_CONTAINS_RE.containsMatchIn(cleaned)) continue
+                if (CATEGORY_NOISE_EXACT_RE.containsMatchIn(cleaned)) continue
+                val norm = normalizeBrandToken(cleaned)
+                val isBrand = brandTokens.any { token ->
+                    norm == token ||
+                        (token.length >= 3 && (norm == "${token}app" || norm == "${token}tv" || norm == "${token}hd")) ||
+                        (token.length >= 4 && norm.contains(token) && norm.length <= token.length + 4)
+                }
+                if (isBrand) continue
+            }
+            if (seenNames.add(cleaned.lowercase(Locale.US))) {
+                out.add(NativeVodCategory(id = cat.id, name = cleaned))
+            }
+        }
+        return out
+    }
+
+    private fun parseVodCategories(
+        root: JSONObject,
+        siteName: String = "",
+        mainUrl: String = "",
+    ): List<NativeVodCategory> {
         val arr = root.optJSONArray("class") ?: return emptyList()
         val limit = minOf(arr.length(), 40)
-        val out = ArrayList<NativeVodCategory>(limit)
+        val rawOut = ArrayList<NativeVodCategory>(limit)
         val seenIds = HashSet<String>(limit)
         for (i in 0 until limit) {
             val obj = arr.optJSONObject(i) ?: continue
             val id = obj.optString("type_id", "").trim()
             val name = obj.optString("type_name", "").trim()
             if (id.isNotEmpty() && name.isNotEmpty() && seenIds.add(id)) {
-                out.add(NativeVodCategory(id = id, name = name))
+                rawOut.add(NativeVodCategory(id = id, name = name))
             }
         }
-        return out
+        return proofreadCategories(rawOut, siteName = siteName, mainUrl = mainUrl)
     }
 
     private fun buildVodSearchCandidates(
@@ -4672,7 +4836,7 @@ class $className : MainAPI() {
                 val stream = conn.inputStream ?: continue
                 val body = readBoundedUtf8(stream, 131_072).trim()
                 if (!body.startsWith("{")) continue
-                val cats = parseVodCategories(JSONObject(body))
+                val cats = parseVodCategories(JSONObject(body), mainUrl = endpoint)
                 if (cats.isNotEmpty()) return cats
             } catch (_: Throwable) {
             } finally {
@@ -4747,7 +4911,7 @@ class $className : MainAPI() {
                     continue
                 }
                 val root = JSONObject(body)
-                val categories = parseVodCategories(root)
+                val categories = parseVodCategories(root, siteName = siteName, mainUrl = rawBaseUrl)
                 val resPage = root.optString("page", "$safePage").trim().toIntOrNull()?.coerceAtLeast(1) ?: safePage
                 val resPageCount = root.optString("pagecount", "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val listArr = root.optJSONArray("list") ?: JSONArray()
@@ -6900,6 +7064,33 @@ class $className : MainAPI() {
                 slugs.add(clean)
             }
         }
+        val hasCjk = Regex("[\\u4e00-\\u9fff]").containsMatchIn(trimmed)
+        if (hasCjk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val seasonNormalized = trimmed
+                    .replace(Regex("第([一二三四五六七八九十])[季部辑]")) { m ->
+                        when (m.groupValues[1]) {
+                            "一" -> "1"; "二" -> "2"; "三" -> "3"; "四" -> "4"; "五" -> "5"
+                            "六" -> "6"; "七" -> "7"; "八" -> "8"; "九" -> "9"; "十" -> "10"
+                            else -> m.groupValues[1]
+                        }
+                    }
+                    .replace(Regex("第(\\d+)[季部辑]"), "$1")
+                val tr = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
+                val latin = tr.transliterate(seasonNormalized).lowercase(Locale.US)
+                val cleanTokens = latin.replace(Regex("[^a-z0-9]+"), " ").trim()
+                if (cleanTokens.isNotEmpty()) {
+                    val joinedPy = cleanTokens.replace(Regex("\\s+"), "")
+                    val hyphenPy = cleanTokens.replace(Regex("\\s+"), "-")
+                    push(joinedPy)
+                    push(hyphenPy)
+                    if (!Regex("\\d$").containsMatchIn(joinedPy)) {
+                        push("${joinedPy}2")
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
         val asciiWords = trimmed.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), " ").trim()
         if (asciiWords.isNotEmpty()) {
             val hyphen = asciiWords.replace(Regex("\\s+"), "-")
@@ -6950,46 +7141,9 @@ class $className : MainAPI() {
                 if (activeConn.responseCode !in 200..299) continue
                 val html = readBoundedUtf8(activeConn.inputStream ?: continue, 300_000)
                 val finalUrl = activeConn.url?.toString() ?: targetUrl
-                val structured = extractStructuredVideoItems(html, finalUrl, siteName).firstOrNull()
-                if (structured != null && seen.add(structured.detailUrl)) {
-                    items.add(structured)
-                    continue
-                }
-                val streams = extractEmbeddedStreamsFromHtml(html, finalUrl)
-                val title = META_IMG_REGEX.let {
-                    Regex("<meta[^>]+property\\s*=\\s*['\"]og:title['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
-                        .find(html)?.groupValues?.getOrNull(1)
-                        ?: Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
-                }?.let { stripHtmlTagsCompact(it, 90) }.orEmpty()
-                if (title.isNotEmpty() && streams.isNotEmpty() && seen.add(finalUrl)) {
-                    items.add(
-                        NativeVodSearchItem(
-                            id = "slug_${items.size}",
-                            title = title,
-                            posterUrl = META_IMG_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { resolveRelativeHttpUrl(finalUrl, it) }.orEmpty(),
-                            remarks = "Slug直达",
-                            typeName = "直达",
-                            year = "",
-                            area = "",
-                            playLines = listOf(
-                                NativeVodPlayLine(
-                                    lineName = "直达线路",
-                                    episodes = streams.take(10).mapIndexed { i, u ->
-                                        NativeVodEpisode(
-                                            name = "第${i + 1}源",
-                                            url = u,
-                                            isHls = u.contains(".m3u8", ignoreCase = true),
-                                        )
-                                    },
-                                    hasDirectStream = streams.any { isDirectMediaUrl(it) },
-                                )
-                            ),
-                            sourceSiteName = siteName.ifBlank { extractHost(origin) },
-                            sourceBaseUrl = origin,
-                            detailUrl = finalUrl,
-                            engineTag = "SLUG",
-                        )
-                    )
+                val parsedGuardItem = parseDetailPageAsSearchItem(html, finalUrl, origin, siteName)
+                if (parsedGuardItem != null && seen.add(parsedGuardItem.detailUrl)) {
+                    items.add(parsedGuardItem)
                 }
             } catch (_: Throwable) {
             } finally {
@@ -6999,16 +7153,524 @@ class $className : MainAPI() {
         return items
     }
 
+    private val DETAIL_TITLE_SUFFIX_RE = Regex("(?:详情介绍|剧情介绍|在线观看|免费观看|高清完整版|全集|迅雷下载|百度云|完整版).*$", RegexOption.IGNORE_CASE)
+    private val DETAIL_TITLE_TAIL_RE = Regex("\\s*[-_|｜—–]\\s*[^-_|｜—–]{1,30}$")
+    private val ERROR_PAGE_TITLE_RE = Regex("^(?:404|error|not found|页面不存在|找不到页面|系统发生错误|出错了)", RegexOption.IGNORE_CASE)
+    private val DETAIL_SIGNAL_RE = Regex("/(?:player|vodplay|play|watch)/|stui-content__playlist|module-play-list|stui-content__detail|module-info-heading|详情介绍|主演|导演|立即播放|线路|选集|player_aaaa", RegexOption.IGNORE_CASE)
+
+    /**
+     * Parses a direct-slug detail HTML response with soft-404, captcha, cookie-gate,
+     * and title-suffix guards mirroring Web parseDetailPageAsSearchItem.
+     */
+    fun parseDetailPageAsSearchItem(
+        html: String,
+        pageUrl: String,
+        origin: String,
+        siteName: String = "",
+    ): NativeVodSearchItem? {
+        val trimmed = html.trim()
+        if (trimmed.length < 400) return null
+        if (extractJsCookieGate(trimmed) != null) return null
+        if (Regex("captcha|验证码|cf-chl-bypass|Just a moment", RegexOption.IGNORE_CASE).containsMatchIn(trimmed.take(20000))) {
+            return null
+        }
+        val pageTitleRaw = Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.getOrNull(1)?.let { stripHtmlTagsCompact(it, 120) }.orEmpty()
+        if (pageTitleRaw.isNotEmpty() && ERROR_PAGE_TITLE_RE.containsMatchIn(pageTitleRaw)) {
+            return null
+        }
+        if (!DETAIL_SIGNAL_RE.containsMatchIn(trimmed)) {
+            return null
+        }
+        val ogTitle = Regex("<meta[^>]+property\\s*=\\s*['\"]og:title['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.getOrNull(1)?.let { stripHtmlTagsCompact(it, 120) }.orEmpty()
+        val h1Title = Regex("<h1[^>]*>([\\s\\S]{1,220}?)</h1>", RegexOption.IGNORE_CASE)
+            .find(trimmed)?.groupValues?.getOrNull(1)?.let { stripHtmlTagsCompact(it, 120) }.orEmpty()
+        val cleanTitle = listOf(h1Title, ogTitle, pageTitleRaw)
+            .map { raw ->
+                raw.replace(Regex("\\s+"), " ")
+                    .replace(DETAIL_TITLE_SUFFIX_RE, "")
+                    .replace(DETAIL_TITLE_TAIL_RE, "")
+                    .trim()
+            }
+            .firstOrNull { it.length in 1..120 && !ERROR_PAGE_TITLE_RE.containsMatchIn(it) }
+            ?: return null
+
+        val structured = extractStructuredVideoItems(trimmed, pageUrl, siteName).firstOrNull()
+        if (structured != null) {
+            return structured.copy(title = structured.title.ifBlank { cleanTitle })
+        }
+        val streams = extractEmbeddedStreamsFromHtml(trimmed, pageUrl)
+        if (streams.isEmpty()) return null
+        val poster = META_IMG_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+            ?.let { resolveRelativeHttpUrl(pageUrl, it) }.orEmpty()
+        return NativeVodSearchItem(
+            id = "slug_${pageUrl.hashCode() and 0xFFFF}",
+            title = cleanTitle,
+            posterUrl = poster,
+            remarks = "Slug直达",
+            typeName = "直达",
+            year = "",
+            area = "",
+            playLines = listOf(
+                NativeVodPlayLine(
+                    lineName = "直达线路",
+                    episodes = streams.take(10).mapIndexed { i, u ->
+                        NativeVodEpisode(
+                            name = "第${i + 1}源",
+                            url = u,
+                            isHls = u.contains(".m3u8", ignoreCase = true),
+                        )
+                    },
+                    hasDirectStream = streams.any { isDirectMediaUrl(it) },
+                ),
+            ),
+            sourceSiteName = siteName.ifBlank { extractHost(origin) },
+            sourceBaseUrl = origin,
+            detailUrl = pageUrl,
+            engineTag = "SLUG",
+        )
+    }
+
+    /** Discovers hidden $.ajax / $.get / $.post / fetch search endpoints embedded in inline JS scripts. */
+    fun extractJsSearchCandidates(jsText: String, origin: String): List<Pair<String, String>> {
+        if (jsText.isBlank() || origin.isBlank()) return emptyList()
+        val results = ArrayList<Pair<String, String>>()
+        val seen = HashSet<String>()
+        fun push(method: String, template: String) {
+            val cleanTpl = template.trim()
+            if (cleanTpl.isEmpty() || !cleanTpl.startsWith("/")) return
+            val key = "$method:$cleanTpl"
+            if (seen.add(key)) results.add(method to cleanTpl)
+        }
+
+        // 1. $.ajax({ url: '/ajax/search', method/type: 'POST'|'GET', data: { q: ... } })
+        val ajaxObjRe = Regex("\\$\\.ajax\\s*\\(\\s*\\{([\\s\\S]{0,600}?url\\s*:\\s*['\"](/[^'\"]*(?:search|suggest|lookup|find)[^'\"]*)['\"][\\s\\S]{0,400}?)\\}", RegexOption.IGNORE_CASE)
+        ajaxObjRe.findAll(jsText).forEach { m ->
+            val block = m.groupValues[1]
+            val path = m.groupValues[2].substringBefore('?')
+            if (path.isNotEmpty() && !Regex("\\.(?:css|js|png|jpg|svg)$", RegexOption.IGNORE_CASE).containsMatchIn(path)) {
+                val isPost = Regex("\\b(?:method|type)\\s*:\\s*['\"]POST['\"]", RegexOption.IGNORE_CASE).containsMatchIn(block)
+                val param = Regex("data\\s*:\\s*\\{\\s*['\"]?([a-zA-Z0-9_]+)['\"]?\\s*:").find(block)?.groupValues?.getOrNull(1) ?: "q"
+                if (isPost) push("POST", "$path?$param={q}") else push("GET", "$path?$param={q}")
+            }
+        }
+
+        // 2. $.post / $.get / $.getJSON('/ajax/search', { q: ... })
+        val jqShortRe = Regex("\\$\\.(post|get|getJSON)\\s*\\(\\s*['\"](/[^'\"]*(?:search|suggest)[^'\"]*)['\"](?:\\s*,\\s*\\{\\s*['\"]?([a-zA-Z0-9_]+)['\"]?\\s*:)?", RegexOption.IGNORE_CASE)
+        jqShortRe.findAll(jsText).forEach { m ->
+            val fn = m.groupValues[1].lowercase(Locale.US)
+            val path = m.groupValues[2].substringBefore('?')
+            val param = m.groupValues[3].ifBlank { "q" }
+            val method = if (fn == "post") "POST" else "GET"
+            push(method, "$path?$param={q}")
+        }
+
+        // 3. fetch('/api/search?wd=' + encodeURIComponent(...))
+        val fetchRe = Regex("fetch\\s*\\(\\s*['\"`](/[^'\"`]*(?:search|suggest)[^'\"`]*[?&][a-zA-Z0-9_]+=)", RegexOption.IGNORE_CASE)
+        fetchRe.findAll(jsText).forEach { m ->
+            push("GET", m.groupValues[1] + "{q}")
+        }
+        return results
+    }
+
+    /** Extracts ad/broken stream hostnames that aren't already caught by built-in filters or used by playable streams. */
+    fun extractNonUniversalIgnoredStreamHosts(
+        badUrls: List<String>,
+        goodUrls: List<String>,
+        maxHosts: Int = 6,
+    ): List<String> {
+        val goodHosts = goodUrls.map { extractHost(it).lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+        val out = LinkedHashSet<String>()
+        for (url in badUrls) {
+            if (url.isBlank() || AD_OR_PREVIEW_STREAM_REGEX.containsMatchIn(url)) continue
+            val host = extractHost(url).lowercase(Locale.US)
+            if (host.isEmpty() || host in goodHosts) continue
+            out.add(host)
+            if (out.size >= maxHosts) break
+        }
+        return out.toList()
+    }
+
+    /** Picks optimal Referer/Origin headers, preventing cross-origin CDN self-referers from breaking playback. */
+    fun resolveBestBrowserStreamHeaders(
+        streamUrl: String,
+        rawReferer: String,
+        rawOrigin: String,
+        pageUrl: String,
+        userAgent: String = "",
+    ): Map<String, String> {
+        fun safeOrigin(u: String): String {
+            if (u.isBlank()) return ""
+            return try {
+                val parsed = URL(u.trim())
+                val portPart = if (parsed.port > 0 && parsed.port != parsed.defaultPort) ":${parsed.port}" else ""
+                "${parsed.protocol}://${parsed.host}$portPart"
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+        val streamHost = extractHost(streamUrl).lowercase(Locale.US)
+        val pageOrigin = safeOrigin(pageUrl)
+        val pageHost = extractHost(pageUrl).lowercase(Locale.US)
+        val refHost = extractHost(rawReferer).lowercase(Locale.US)
+        val originHost = extractHost(rawOrigin).lowercase(Locale.US)
+
+        val isSelfRef = rawReferer.isNotBlank() && streamHost.isNotEmpty() && refHost == streamHost && pageHost.isNotEmpty() && pageHost != streamHost
+        val isSelfOrigin = rawOrigin.isNotBlank() && streamHost.isNotEmpty() && originHost == streamHost && pageHost.isNotEmpty() && pageHost != streamHost
+
+        val referer = when {
+            isSelfRef -> if (pageOrigin.isNotEmpty()) "$pageOrigin/" else pageUrl
+            rawReferer.isNotBlank() -> rawReferer.trim()
+            pageOrigin.isNotEmpty() -> "$pageOrigin/"
+            pageUrl.isNotBlank() -> pageUrl.trim()
+            else -> ""
+        }
+        val origin = when {
+            isSelfOrigin -> pageOrigin
+            rawOrigin.isNotBlank() -> rawOrigin.trim()
+            pageOrigin.isNotEmpty() && streamHost.isNotEmpty() && streamHost != pageHost -> pageOrigin
+            else -> ""
+        }
+        val headers = LinkedHashMap<String, String>(3)
+        if (referer.isNotBlank()) headers["Referer"] = referer
+        if (origin.isNotBlank()) headers["Origin"] = origin
+        if (userAgent.isNotBlank()) headers["User-Agent"] = userAgent.trim()
+        return headers
+    }
+
+    /**
+     * Returns true when a watch-history item should automatically re-sniff instead of
+     * launching a dead, ad/preview, challenge-gated, or >25m expired browser-sniffed URL.
+     */
+    fun shouldAutoResumeViaSniff(item: NativeWatchHistoryItem): Boolean {
+        val url = item.streamUrl.trim()
+        if (url.isEmpty() || !(url.startsWith("http://", true) || url.startsWith("https://", true))) {
+            return true
+        }
+        if (isLikelyAdOrPreviewStreamUrl(url)) return true
+        if (item.rawJson.optBoolean("requiresChallenge", false)) return true
+        val method = item.rawJson.optString("captureMethod", "")
+        if (Regex("browser|sniff|webview", RegexOption.IGNORE_CASE).containsMatchIn(method)) {
+            val ageMs = System.currentTimeMillis() - item.updatedAtMs
+            if (item.updatedAtMs > 0L && ageMs > 25L * 60L * 1000L) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Returns the best non-media webpage URL to re-sniff a watch-history entry from. */
+    fun getResumeTargetPageUrl(item: NativeWatchHistoryItem): String? {
+        val candidates = listOf(
+            item.detailUrl,
+            item.rawJson.optString("embedUrl", ""),
+            item.pageUrl,
+            item.rawJson.optString("siteUrl", ""),
+        )
+        for (c in candidates) {
+            val t = c.trim()
+            if ((t.startsWith("http://", true) || t.startsWith("https://", true)) &&
+                !Regex("\\.(?:m3u8|mp4|mpd)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(t)
+            ) {
+                return t
+            }
+        }
+        return null
+    }
+
+    /** Persists newly detected non-universal ignored stream hosts into site memory (best effort). */
+    fun recordIgnoredStreamHostsInMemory(context: Context?, siteHost: String, badUrls: List<String>, goodUrls: List<String>) {
+        if (context == null || badUrls.isEmpty() || goodUrls.isEmpty()) return
+        val hosts = extractNonUniversalIgnoredStreamHosts(badUrls, goodUrls)
+        if (hosts.isEmpty()) return
+        val cleanHost = siteHost.trim().lowercase(Locale.US)
+        if (cleanHost.isEmpty()) return
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            var changed = false
+            val outArr = JSONArray()
+            for (rec in snap.memoryRecords) {
+                if (rec.host.equals(cleanHost, ignoreCase = true)) {
+                    val copy = copyJsonObject(rec.rawJson)
+                    val existingArr = copy.optJSONArray("ignoredStreamHosts") ?: JSONArray()
+                    val merged = LinkedHashSet<String>()
+                    for (i in 0 until existingArr.length()) {
+                        existingArr.optString(i, "").trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }?.let { merged.add(it) }
+                    }
+                    val before = merged.size
+                    hosts.forEach { merged.add(it) }
+                    if (merged.size > before) {
+                        val nextArr = JSONArray()
+                        merged.take(10).forEach { nextArr.put(it) }
+                        copy.put("ignoredStreamHosts", nextArr)
+                        copy.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+                        changed = true
+                    }
+                    outArr.put(copy)
+                } else {
+                    outArr.put(rec.rawJson)
+                }
+            }
+            if (changed) {
+                writeText(File(dir(context), FILE_MEMORY), outArr.toString())
+                cachedSnapshot = null
+            }
+        }
+    }
+
+    /** Applies a verified site memory recipe onto matching site(s) in the active workspace (or creates it if absent). */
+    fun applyMemoryRecipeToWorkspaceSite(
+        context: Context,
+        workspaceId: String,
+        memory: NativeMemoryItem,
+    ): Result<Pair<String, NativeAppSnapshot>> {
+        val cleanHost = memory.host.trim().lowercase(Locale.US)
+        if (cleanHost.isEmpty()) return Result.failure(IllegalArgumentException("记忆域名无效"))
+        synchronized(ioLock) {
+            val snap = loadSnapshot(context)
+            val chosenId = if (snap.workspaces.any { it.id == workspaceId }) workspaceId
+            else snap.activeWorkspace?.id ?: return addSiteFromMemory(context, workspaceId, memory).map { "已加入当前仓库并套用配方" to it }
+            val targetWs = snap.workspaces.firstOrNull { it.id == chosenId }
+                ?: return Result.failure(IllegalStateException("当前无可用仓库"))
+            val matched = targetWs.sites.any { it.host.equals(cleanHost, ignoreCase = true) }
+            if (!matched) {
+                return addSiteFromMemory(context, chosenId, memory).map { "已加入当前仓库并套用配方" to it }
+            }
+            val nowIso = formatIsoUtc(System.currentTimeMillis())
+            val nextWorkspaces = snap.workspaces.map { ws ->
+                if (ws.id != chosenId) ws
+                else ws.copy(
+                    sites = ws.sites.map { site ->
+                        if (!site.host.equals(cleanHost, ignoreCase = true)) site
+                        else {
+                            val copy = copyJsonObject(site.rawJson)
+                            copy.put("useProxy", memory.useProxy)
+                            if (memory.playableVerified) copy.put("playableVerified", true)
+                            if (memory.searchVerified) copy.put("searchVerified", true)
+                            memory.rawJson.optString("cmsApiUrl", "").trim().takeIf { it.isNotEmpty() }?.let { copy.put("cmsApiUrl", it) }
+                            memory.rawJson.optString("searchUrlTemplate", "").trim().takeIf { it.isNotEmpty() }?.let { copy.put("searchUrlTemplate", it) }
+                            memory.rawJson.optJSONArray("ignoredStreamHosts")?.let { copy.put("ignoredStreamHosts", it) }
+                            memory.rawJson.opt("rules")?.let { copy.put("rules", it) }
+                            copy.put("updatedAt", nowIso)
+                            parseSingleSiteItem(copy, 0, 0)
+                        }
+                    },
+                )
+            }
+            persistWorkspacesFromSnapshot(context, nextWorkspaces)
+            appendLog("INFO", "MEMORY_RECIPE", "已将「${memory.siteName.ifBlank { cleanHost }}」配方套用到仓库「${targetWs.label}」")
+            return Result.success("已将配方套用到仓库「${targetWs.label}」" to patchWorkspacesSnapshot(context, nextWorkspaces, chosenId))
+        }
+    }
+
+    /** Decodes \xHH, \uHHHH, and \/ escaped sequences inside obfuscated JS strings. */
+    fun decodeEscapedJsText(text: String): String {
+        if (text.isEmpty()) return ""
+        if (!text.contains('\\')) return text
+        var s = Regex("\\\\x([0-9a-fA-F]{2})").replace(text) { m ->
+            m.groupValues[1].toInt(16).toChar().toString()
+        }
+        s = Regex("\\\\u([0-9a-fA-F]{4})").replace(s) { m ->
+            m.groupValues[1].toInt(16).toChar().toString()
+        }
+        return s.replace("\\/", "/")
+    }
+
+    /** Extracts and Base64-decodes inline atob('...') string payloads. */
+    fun decodeInlineAtobBlocks(code: String): List<String> {
+        if (!code.contains("atob", ignoreCase = true)) return emptyList()
+        val out = ArrayList<String>()
+        Regex("atob\\s*\\(\\s*['\"]([A-Za-z0-9+/=_\\-\\s]{12,8000})['\"]\\s*\\)", RegexOption.IGNORE_CASE)
+            .findAll(code)
+            .forEach { m ->
+                val decoded = decodeBase64Xor(m.groupValues[1], "")
+                if (decoded.isNotBlank()) out.add(decoded)
+            }
+        return out
+    }
+
+    private val AD_OR_PREVIEW_STREAM_REGEX = Regex(
+        "(?:^|[/_.-])(?:ads?|advert|preroll|midroll|sponsor|promo|teaser|trailer|banner|doubleclick|googlesyndication|adserver|adsystem|vast)(?:[/_.-]|$)|preview\\.m3u8",
+        RegexOption.IGNORE_CASE,
+    )
+
+    /** Flags likely ad, preroll, teaser, or preview stream URLs for deprioritization/filtering. */
+    fun isLikelyAdOrPreviewStreamUrl(url: String, extraIgnoredHosts: List<String> = emptyList()): Boolean {
+        if (url.isBlank()) return false
+        if (AD_OR_PREVIEW_STREAM_REGEX.containsMatchIn(url)) return true
+        if (extraIgnoredHosts.isNotEmpty()) {
+            val h = extractHost(url).lowercase(Locale.US)
+            if (h.isNotEmpty()) {
+                for (raw in extraIgnoredHosts) {
+                    val ig = raw.trim().lowercase(Locale.US)
+                    if (ig.isNotEmpty() && (h == ig || h.endsWith(".$ig"))) return true
+                }
+            }
+        }
+        return false
+    }
+
+    /** Drops redundant .txt / same-host /stream/ proxies when external HLS exists and ranks best playable streams first. */
+    fun rankAndFilterExtractedStreams(urls: List<String>, baseUrl: String): List<String> {
+        val pool = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (pool.size <= 1) return pool
+        val embedHost = extractHost(baseUrl).lowercase(Locale.US)
+        val hasStandardMedia = pool.any { Regex("\\.(?:m3u8|mp4|mpd)(?:[/?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+        val hasExternalM3u8 = pool.any { u ->
+            val h = extractHost(u).lowercase(Locale.US)
+            Regex("\\.m3u8(?:[/?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(u) && h.isNotEmpty() && (embedHost.isEmpty() || h != embedHost)
+        }
+        val filtered = pool.filter { u ->
+            val low = u.lowercase(Locale.US)
+            val h = extractHost(u).lowercase(Locale.US)
+            val isTxt = low.substringBefore('?').endsWith(".txt")
+            val isSameHostProxy = hasExternalM3u8 && low.contains(".m3u8") && ((embedHost.isNotEmpty() && h == embedHost) || low.contains("/stream/"))
+            (!hasStandardMedia || !isTxt) && !isSameHostProxy
+        }
+        val target = if (filtered.isNotEmpty()) filtered else pool
+        return target.sortedBy { u ->
+            val adPenalty = if (isLikelyAdOrPreviewStreamUrl(u)) 100 else 0
+            val low = u.lowercase(Locale.US)
+            val h = extractHost(u).lowercase(Locale.US)
+            when {
+                low.contains(".m3u8") && h.isNotEmpty() && (embedHost.isEmpty() || h != embedHost) && !low.contains("/stream/") -> adPenalty + 0
+                low.contains(".m3u8") -> adPenalty + 1
+                low.contains(".mp4") -> adPenalty + 2
+                low.contains(".mpd") -> adPenalty + 3
+                else -> adPenalty + 4
+            }
+        }
+    }
+
+    /** Extracts a login/signin redirect or anchor URL from a response page. */
+    fun extractLoginUrlFromResponse(rawText: String, finalUrl: String, baseUrl: String): String? {
+        val loginPathRe = Regex("/(?:account/|member/|user/|auth/)?(?:login|signin|sign-in)(?:[/?#.]|$)", RegexOption.IGNORE_CASE)
+        if (finalUrl.isNotBlank()) {
+            try {
+                if (loginPathRe.containsMatchIn(URL(finalUrl).path)) return finalUrl
+            } catch (_: Throwable) {
+            }
+        }
+        val trimmed = rawText.trim()
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            Regex("href\\s*=\\s*['\"]([^'\"]*/(?:account/|member/|user/|auth/)?(?:login|signin|sign-in)(?:[/?#.\"']|$)[^'\"]*)['\"]", RegexOption.IGNORE_CASE)
+                .find(trimmed)?.groupValues?.getOrNull(1)?.let { href ->
+                    return resolveRelativeHttpUrl(baseUrl, href).takeIf { it.isNotEmpty() }
+                }
+        }
+        return null
+    }
+
+    /** Handles /api/proxy.php need_captcha JSON by fetching ?action=captcha, solving arithmetic, and retrying once. */
+    fun retryProxySearchWithMathCaptcha(
+        targetUrl: String,
+        body: String,
+        origin: String,
+        useProxy: Boolean,
+        cookie: String = "",
+    ): Pair<String, Boolean> {
+        if (!targetUrl.contains("proxy.php", ignoreCase = true) ||
+            !Regex("\"need_captcha\"\\s*:\\s*true", RegexOption.IGNORE_CASE).containsMatchIn(body)
+        ) {
+            return body to false
+        }
+        var capConn: HttpURLConnection? = null
+        var retryConn: HttpURLConnection? = null
+        return try {
+            val u = URL(targetUrl)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            val captchaUrl = "${u.protocol}://${u.host}$portPart${u.path}?action=captcha"
+            val activeCap = ProxyRouter.openConnection(URL(captchaUrl), useProxy)
+            capConn = activeCap
+            activeCap.requestMethod = "GET"
+            activeCap.connectTimeout = 5000
+            activeCap.readTimeout = 6000
+            activeCap.setRequestProperty("Accept", "application/json,*/*")
+            activeCap.setRequestProperty("Referer", "$origin/")
+            if (cookie.isNotBlank()) activeCap.setRequestProperty("Cookie", cookie)
+            if (activeCap.responseCode !in 200..299) return body to false
+            val capJson = JSONObject(readBoundedUtf8(activeCap.inputStream ?: return body to false, 16_000))
+            val answer = solveSimpleMathCaptcha(capJson.optString("question", "")) ?: return body to false
+            val token = capJson.optString("token", "").trim()
+            if (token.isEmpty()) return body to false
+
+            val sep = if (targetUrl.contains('?')) '&' else '?'
+            val retryUrl = "$targetUrl${sep}captcha=${Uri.encode(token)}&captcha_answer=${Uri.encode(answer.toString())}"
+            val activeRetry = ProxyRouter.openConnection(URL(retryUrl), useProxy)
+            retryConn = activeRetry
+            activeRetry.requestMethod = "GET"
+            activeRetry.connectTimeout = 5500
+            activeRetry.readTimeout = 7500
+            activeRetry.setRequestProperty("Accept", "application/json,*/*")
+            activeRetry.setRequestProperty("Referer", "$origin/")
+            if (cookie.isNotBlank()) activeRetry.setRequestProperty("Cookie", cookie)
+            if (activeRetry.responseCode !in 200..299) return body to false
+            val retryBody = readBoundedUtf8(activeRetry.inputStream ?: return body to false, 450_000)
+            retryBody to true
+        } catch (_: Throwable) {
+            body to false
+        } finally {
+            try { capConn?.disconnect() } catch (_: Throwable) {}
+            try { retryConn?.disconnect() } catch (_: Throwable) {}
+        }
+    }
+
+    /** Actively probes /rss.xml, MacCMS RSS page 2, and /feed/ as zero-CAPTCHA search fallbacks. */
+    fun probeRssFeedSearch(
+        rawQuery: String,
+        baseUrl: String,
+        siteName: String = "",
+        useProxy: Boolean = false,
+        cookie: String = "",
+    ): List<NativeVodSearchItem> {
+        val origin = try {
+            val u = URL(baseUrl)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        val feedPaths = listOf("/rss.xml", "/index.php/rss/index/page/2.xml", "/feed/")
+        val allItems = ArrayList<NativeVodSearchItem>()
+        val seen = HashSet<String>()
+        for (fp in feedPaths) {
+            var conn: HttpURLConnection? = null
+            try {
+                val activeConn = ProxyRouter.openConnection(URL("$origin$fp"), useProxy)
+                conn = activeConn
+                activeConn.requestMethod = "GET"
+                activeConn.instanceFollowRedirects = true
+                activeConn.connectTimeout = 4000
+                activeConn.readTimeout = 5000
+                activeConn.setRequestProperty("Referer", "$origin/")
+                if (cookie.isNotBlank()) activeConn.setRequestProperty("Cookie", cookie)
+                if (activeConn.responseCode !in 200..299) continue
+                val body = readBoundedUtf8(activeConn.inputStream ?: continue, 300_000)
+                extractItemsFromXmlFeed(body, origin, siteName, rawQuery).forEach { it ->
+                    val key = it.detailUrl.trimEnd('/')
+                    if (seen.add(key)) allItems.add(it)
+                }
+                if (allItems.size >= 6) break
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return allItems
+    }
+
     fun extractEmbeddedStreamsFromHtml(html: String, baseUrl: String): List<String> {
         if (html.isBlank()) return emptyList()
         val found = LinkedHashSet<String>()
 
-        // Collect extra decoded script payloads (rocket-lazyload, Dean Edwards packer, fromCharCode, CryptoJS AES & JSON envelope)
-        val scanTargets = ArrayList<String>(10)
+        // Collect extra decoded script payloads (rocket-lazyload, Dean Edwards packer, fromCharCode, atob, CryptoJS AES & JSON envelope)
+        val scanTargets = ArrayList<String>(12)
         scanTargets.add(html)
         scanTargets.addAll(decodeRocketLazyScripts(html))
         scanTargets.addAll(unpackDeanEdwardsPacker(html))
         scanTargets.addAll(decodeFromCharCodeBlocks(html))
+        scanTargets.addAll(decodeInlineAtobBlocks(html))
         scanTargets.addAll(decryptCryptoJsAesBlocks(html))
         scanTargets.addAll(decryptCryptoJsJsonEnvelope(html))
         val combinedExtras = if (scanTargets.size > 1) scanTargets.subList(1, scanTargets.size).toList() else emptyList()
@@ -7021,6 +7683,8 @@ class $className : MainAPI() {
         extractEncodedServerLinks(html, baseUrl).forEach { found.add(it) }
 
         for (source in scanTargets) {
+            val unescaped = decodeEscapedJsText(source)
+
             // 1. MacCMS player_aaaa JSON object
             PLAYER_AAAA_OBJ_REGEX.find(source)?.groupValues?.getOrNull(1)?.let { jsonStr ->
                 try {
@@ -7036,20 +7700,19 @@ class $className : MainAPI() {
             }
 
             // 2. mac_url / MacPlayer.PlayUrl
-            MAC_URL_REGEX.findAll(source).forEach { m ->
+            MAC_URL_REGEX.findAll(unescaped).forEach { m ->
                 val raw = m.groupValues[1]
-                val decrypted = autoDecryptPlayUrl(raw, 0, source)
+                val decrypted = autoDecryptPlayUrl(raw, 0, unescaped)
                 if (decrypted.isNotEmpty()) found.add(decrypted)
             }
 
             // 3. <video> / <source> tags
-            SOURCE_SRC_REGEX.findAll(source).forEach { m ->
+            SOURCE_SRC_REGEX.findAll(unescaped).forEach { m ->
                 val u = resolveRelativeHttpUrl(baseUrl, m.groupValues[1])
                 if (u.isNotEmpty() && isDirectMediaUrl(u)) found.add(u)
             }
 
             // 4. Inline m3u8/mp4/mkv/flv links
-            val unescaped = source.replace("\\/", "/")
             INLINE_MEDIA_URL_REGEX.findAll(unescaped).take(12).forEach { m ->
                 val u = m.value.trim().trimEnd('"', '\'', ',', ';', ')', '}')
                 if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
@@ -7057,7 +7720,7 @@ class $className : MainAPI() {
                 }
             }
         }
-        return found.toList()
+        return rankAndFilterExtractedStreams(found.toList(), baseUrl)
     }
 
     private fun extractXmlTag(block: String, tag: String): String {
@@ -7464,86 +8127,260 @@ class $className : MainAPI() {
         }
 
         val t0 = System.currentTimeMillis()
+        var gateCookie = ""
+        var sawSpaShell = false
+        var detectedLoginUrl: String? = null
+        val discoveredDetailUrls = ArrayList<String>(16)
+        val discoveredJsSearch = ArrayList<Pair<String, String>>(6)
+        val hrefRe = Regex("href\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+
         for (target in candidates) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = ProxyRouter.openConnection(URL(target), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 5500
-                conn.readTimeout = 7500
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
-                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*")
-                if (conn.responseCode !in 200..299) continue
-                val html = readBoundedUtf8(conn.inputStream ?: continue, 450_000)
-                if (html.length < 120) continue
-                val finalUrl = conn.url?.toString() ?: target
+            var attempt = 0
+            while (attempt < 2) {
+                attempt++
+                var conn: HttpURLConnection? = null
+                try {
+                    val activeConn = ProxyRouter.openConnection(URL(target), useProxy)
+                    conn = activeConn
+                    activeConn.requestMethod = "GET"
+                    activeConn.instanceFollowRedirects = true
+                    activeConn.connectTimeout = 5500
+                    activeConn.readTimeout = 7500
+                    activeConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                    activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*")
+                    if (gateCookie.isNotBlank()) activeConn.setRequestProperty("Cookie", gateCookie)
+                    if (activeConn.responseCode !in 200..299) break
+                    var body = readBoundedUtf8(activeConn.inputStream ?: break, 450_000)
+                    if (body.length < 20) break
+                    val finalUrl = activeConn.url?.toString() ?: target
 
-                // 1. SSR Hydration first
-                val ssrItems = extractSsrHydrationVodItems(html, siteName, finalUrl, cleanKw)
-                if (ssrItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "SSR_VOD", "${siteName.ifBlank { extractHost(base) }} SSR 命中 ${ssrItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "SSR 水合命中 ${ssrItems.size} 部 · ${latency}ms",
-                        endpointUrl = "",
-                        latencyMs = latency,
-                        items = ssrItems,
-                        total = ssrItems.size,
-                    )
-                }
+                    // Auto-retry /api/proxy.php arithmetic captcha challenges
+                    if (target.contains("proxy.php", ignoreCase = true)) {
+                        val (retriedBody, solved) = retryProxySearchWithMathCaptcha(target, body, origin, useProxy, gateCookie)
+                        if (solved) body = retriedBody
+                    }
 
-                // 2. HTML rule card parser
-                val htmlItems = parseHtmlVodCards(html, siteName, finalUrl, cleanKw)
-                if (htmlItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "HTML_VOD", "${siteName.ifBlank { extractHost(base) }} HTML 命中 ${htmlItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "HTML 规则命中 ${htmlItems.size} 部 · ${latency}ms（点详情自动解析选集）",
-                        endpointUrl = "",
-                        latencyMs = latency,
-                        items = htmlItems,
-                        total = htmlItems.size,
-                    )
-                }
+                    // 0. Proxy Aggregator JSON (/api/proxy.php?action=home / search)
+                    val trimmedBody = body.trim()
+                    if (trimmedBody.startsWith("{") && trimmedBody.contains("\"categories\"")) {
+                        try {
+                            val proxyItems = extractProxyAggregatorItems(JSONObject(trimmedBody), origin, siteName)
+                            if (proxyItems.isNotEmpty()) {
+                                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                appendLog("INFO", "PROXY_VOD", "${siteName.ifBlank { extractHost(base) }} 聚合代理命中 ${proxyItems.size} 部 (${latency}ms)")
+                                return NativeVodSearchResult(
+                                    ok = true,
+                                    message = "聚合代理命中 ${proxyItems.size} 部 · ${latency}ms",
+                                    endpointUrl = finalUrl,
+                                    latencyMs = latency,
+                                    items = proxyItems,
+                                    total = proxyItems.size,
+                                )
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
 
-                // 3. Structured JSON-LD / og:video fallback
-                val ldItems = extractStructuredVideoItems(html, finalUrl, siteName)
-                if (ldItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "JSONLD_VOD", "${siteName.ifBlank { extractHost(base) }} 结构化命中 ${ldItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "JSON-LD 命中 ${ldItems.size} 部 · ${latency}ms",
-                        endpointUrl = "",
-                        latencyMs = latency,
-                        items = ldItems,
-                        total = ldItems.size,
-                    )
-                }
+                    if (body.length < 120) break
 
-                // 4. RSS / Atom / Sitemap XML feed fallback
-                val xmlItems = extractItemsFromXmlFeed(html, finalUrl, siteName, cleanKw)
-                if (xmlItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "XML_VOD", "${siteName.ifBlank { extractHost(base) }} XML/RSS 命中 ${xmlItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "RSS/XML 命中 ${xmlItems.size} 部 · ${latency}ms",
-                        endpointUrl = "",
-                        latencyMs = latency,
-                        items = xmlItems,
-                        total = xmlItems.size,
-                    )
+                    // Auto-unlock lightweight JS cookie gates once per candidate
+                    if (attempt == 1 && gateCookie.isEmpty()) {
+                        val gate = extractJsCookieGate(body)
+                        if (!gate.isNullOrBlank()) {
+                            gateCookie = gate
+                            appendLog("INFO", "COOKIE_GATE", "${extractHost(base)} 自动提取门禁 Cookie 重试")
+                            continue
+                        }
+                    }
+
+                    if (isSpaShellHtml(body)) sawSpaShell = true
+                    if (detectedLoginUrl == null) {
+                        detectedLoginUrl = extractLoginUrlFromResponse(body, finalUrl, origin)
+                    }
+                    if (discoveredDetailUrls.size < 30) {
+                        hrefRe.findAll(body).take(40).forEach { hm ->
+                            val u = hm.groupValues[1]
+                            if (u.contains("/vod") || u.contains("/video") || u.contains("/movie") || u.contains("/detail") || u.contains("/drama")) {
+                                discoveredDetailUrls.add(u)
+                            }
+                        }
+                    }
+                    if (discoveredJsSearch.size < 4 && cleanKw.isNotEmpty()) {
+                        extractJsSearchCandidates(body, origin).take(4).forEach { cand ->
+                            if (discoveredJsSearch.none { it.first == cand.first && it.second == cand.second }) {
+                                discoveredJsSearch.add(cand)
+                            }
+                        }
+                    }
+
+                    // 1. SSR Hydration first
+                    val ssrItems = extractSsrHydrationVodItems(body, siteName, finalUrl, cleanKw)
+                    if (ssrItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        appendLog("INFO", "SSR_VOD", "${siteName.ifBlank { extractHost(base) }} SSR 命中 ${ssrItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = "SSR 水合命中 ${ssrItems.size} 部 · ${latency}ms",
+                            endpointUrl = "",
+                            latencyMs = latency,
+                            items = ssrItems,
+                            total = ssrItems.size,
+                        )
+                    }
+
+                    // 2. HTML rule card parser
+                    val htmlItems = parseHtmlVodCards(body, siteName, finalUrl, cleanKw)
+                    if (htmlItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        appendLog("INFO", "HTML_VOD", "${siteName.ifBlank { extractHost(base) }} HTML 命中 ${htmlItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = "HTML 规则命中 ${htmlItems.size} 部 · ${latency}ms（点详情自动解析选集）",
+                            endpointUrl = "",
+                            latencyMs = latency,
+                            items = htmlItems,
+                            total = htmlItems.size,
+                        )
+                    }
+
+                    // 3. Structured JSON-LD / og:video fallback
+                    val ldItems = extractStructuredVideoItems(body, finalUrl, siteName)
+                    if (ldItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        appendLog("INFO", "JSONLD_VOD", "${siteName.ifBlank { extractHost(base) }} 结构化命中 ${ldItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = "JSON-LD 命中 ${ldItems.size} 部 · ${latency}ms",
+                            endpointUrl = "",
+                            latencyMs = latency,
+                            items = ldItems,
+                            total = ldItems.size,
+                        )
+                    }
+
+                    // 4. RSS / Atom / Sitemap XML feed fallback
+                    val xmlItems = extractItemsFromXmlFeed(body, finalUrl, siteName, cleanKw)
+                    if (xmlItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        appendLog("INFO", "XML_VOD", "${siteName.ifBlank { extractHost(base) }} XML/RSS 命中 ${xmlItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = "RSS/XML 命中 ${xmlItems.size} 部 · ${latency}ms",
+                            endpointUrl = "",
+                            latencyMs = latency,
+                            items = xmlItems,
+                            total = xmlItems.size,
+                        )
+                    }
+                    break
+                } catch (_: Throwable) {
+                    break
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
                 }
-            } catch (_: Throwable) {
-            } finally {
-                try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
-        return NativeVodSearchResult(ok = false, message = "HTML/SSR 未命中结果")
+
+        if (cleanKw.isNotEmpty()) {
+            // 4b. Hidden JS AJAX search endpoints discovered from inline scripts
+            if (discoveredJsSearch.isNotEmpty()) {
+                for ((method, tpl) in discoveredJsSearch.take(2)) {
+                    val pathWithQuery = tpl.replace("{q}", encoded)
+                    val apiUrl = resolveRelativeHttpUrl(origin, pathWithQuery)
+                    if (apiUrl.isEmpty()) continue
+                    var jsConn: HttpURLConnection? = null
+                    try {
+                        val activeJs = ProxyRouter.openConnection(
+                            URL(if (method == "POST") apiUrl.substringBefore('?') else apiUrl),
+                            useProxy,
+                        )
+                        jsConn = activeJs
+                        activeJs.requestMethod = method
+                        activeJs.connectTimeout = 4500
+                        activeJs.readTimeout = 6000
+                        activeJs.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                        activeJs.setRequestProperty("Accept", "application/json,text/html,*/*")
+                        activeJs.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+                        activeJs.setRequestProperty("Referer", "$origin/")
+                        if (gateCookie.isNotBlank()) activeJs.setRequestProperty("Cookie", gateCookie)
+                        if (method == "POST") {
+                            activeJs.doOutput = true
+                            activeJs.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                            val postBody = apiUrl.substringAfter('?', "q=$encoded")
+                            activeJs.outputStream.use { it.write(postBody.toByteArray(Charsets.UTF_8)) }
+                        }
+                        if (activeJs.responseCode in 200..299) {
+                            val jsBody = readBoundedUtf8(activeJs.inputStream ?: continue, 300_000).trim()
+                            val jsItems = if (jsBody.startsWith("{") && jsBody.contains("\"categories\"")) {
+                                extractProxyAggregatorItems(JSONObject(jsBody), origin, siteName)
+                            } else if (jsBody.startsWith("<") || jsBody.contains("<a ", ignoreCase = true)) {
+                                parseHtmlVodCards(jsBody, siteName, origin, cleanKw)
+                            } else {
+                                emptyList()
+                            }
+                            if (jsItems.isNotEmpty()) {
+                                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                appendLog("INFO", "JS_SEARCH", "${siteName.ifBlank { extractHost(base) }} JS异步接口命中 ${jsItems.size} 部 (${latency}ms)")
+                                return NativeVodSearchResult(
+                                    ok = true,
+                                    message = "JS 接口命中 ${jsItems.size} 部 · ${latency}ms",
+                                    endpointUrl = apiUrl,
+                                    latencyMs = latency,
+                                    items = jsItems,
+                                    total = jsItems.size,
+                                )
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { jsConn?.disconnect() } catch (_: Throwable) {}
+                    }
+                }
+            }
+
+            // 5. Active RSS feed probe fallback (/rss.xml, MacCMS page 2, /feed/)
+            val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie)
+            if (rssItems.isNotEmpty()) {
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                appendLog("INFO", "RSS_PROBE", "${siteName.ifBlank { extractHost(base) }} 主动 RSS 命中 ${rssItems.size} 部 (${latency}ms)")
+                return NativeVodSearchResult(
+                    ok = true,
+                    message = "RSS 源命中 ${rssItems.size} 部 · ${latency}ms",
+                    endpointUrl = "$origin/rss.xml",
+                    latencyMs = latency,
+                    items = rssItems,
+                    total = rssItems.size,
+                )
+            }
+
+            // 6. Direct Slug probe fallback from inferred detail URL pattern
+            val slugPattern = inferSlugDetailPatternFromUrls(discoveredDetailUrls, origin)
+                ?: "/video/{slug}.html"
+            val slugItems = probeDirectSlugSearch(slugPattern, cleanKw, origin, siteName, useProxy, gateCookie)
+            if (slugItems.isNotEmpty()) {
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                appendLog("INFO", "SLUG_PROBE", "${siteName.ifBlank { extractHost(base) }} Slug 直达命中 ${slugItems.size} 部 (${latency}ms)")
+                return NativeVodSearchResult(
+                    ok = true,
+                    message = "Slug 直达命中 ${slugItems.size} 部 · ${latency}ms",
+                    endpointUrl = origin,
+                    latencyMs = latency,
+                    items = slugItems,
+                    total = slugItems.size,
+                )
+            }
+        }
+
+        val preferSilentSniff = NativeSilentSniffAndAdblockEngine.shouldPreferDirectSilentSniff(
+            requiresWebView = sawSpaShell,
+            dynamicPlayerEndpoint = null,
+        )
+        val hint = when {
+            preferSilentSniff -> "HTML/SSR 未命中（检测到 SPA 空壳，建议直接走静默嗅探或内置浏览器抓取）"
+            !detectedLoginUrl.isNullOrBlank() -> "站点可能需要登录（登录页：$detectedLoginUrl）"
+            else -> "HTML/SSR 未命中结果"
+        }
+        return NativeVodSearchResult(ok = false, message = hint)
     }
 
     /**
@@ -8339,7 +9176,7 @@ class $className : MainAPI() {
         sel: NativeBackupModuleSelection,
     ): Result<String> {
         return try {
-            val src = JSONObject(rawText)
+            val src = stripDangerousJsonKeys(JSONObject(rawText)) as JSONObject
             val filtered = JSONObject().apply {
                 put("schemaVersion", src.optInt("schemaVersion", 2))
                 put("app", src.optString("app", "CloudStreamForge"))

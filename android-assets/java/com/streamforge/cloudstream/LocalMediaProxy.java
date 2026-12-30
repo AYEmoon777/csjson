@@ -667,16 +667,10 @@ public final class LocalMediaProxy {
             URL u = new URL(rawUrl.trim());
             String proto = u.getProtocol().toLowerCase(Locale.ROOT);
             if (!"http".equals(proto) && !"https".equals(proto)) return false;
+            if (u.getUserInfo() != null && !u.getUserInfo().isEmpty()) return false;
             String host = u.getHost();
             if (host == null || host.isEmpty()) return false;
-            String low = host.toLowerCase(Locale.ROOT);
-            if ("127.0.0.1".equals(low)
-                    || "localhost".equals(low)
-                    || "::1".equals(low)
-                    || "0.0.0.0".equals(low)
-                    || low.startsWith("169.254.")
-                    || "metadata.google.internal".equals(low)
-                    || "metadata.goog".equals(low)) {
+            if (ProxyRouter.isPrivateOrReservedTargetHost(host)) {
                 return false;
             }
             return true;
