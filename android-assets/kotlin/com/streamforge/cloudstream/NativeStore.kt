@@ -1023,12 +1023,14 @@ object NativeStore {
                 if (cleanGhToken.isNotEmpty()) {
                     val existingSyncCfg = getGitHubSyncConfig(appCtx)
                     if (existingSyncCfg.token.isBlank()) {
+                        val fallbackSlug = existingSyncCfg.repoSlug.ifBlank {
+                            if (cleanGhLogin.isNotEmpty()) "$cleanGhLogin/cloudstream-forge-cloud-sync" else ""
+                        }
                         saveGitHubSyncConfig(
                             context = appCtx,
-                            token = cleanGhToken,
-                            repoName = existingSyncCfg.repoName,
-                            isPrivate = existingSyncCfg.isPrivate,
-                            owner = cleanGhLogin.ifBlank { existingSyncCfg.owner },
+                            rawToken = cleanGhToken,
+                            rawRepoSlug = fallbackSlug,
+                            rawBranch = existingSyncCfg.branch.ifBlank { "main" },
                         )
                     }
                 }
