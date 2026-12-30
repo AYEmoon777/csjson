@@ -293,6 +293,9 @@ private fun NativeMainShell(
         intent.putExtra(NativeComposePlayerActivity.EXTRA_PLAYBACK_SPEED, prefs.playbackSpeed)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_ASPECT_MODE, prefs.aspectMode)
         intent.putExtra(NativeComposePlayerActivity.EXTRA_INTRO_SKIP_SEC, prefs.introSkipSec)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_PRECISION, prefs.precision)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_OPENASR_QUANT, prefs.openAsrQuant)
+        intent.putExtra(NativeComposePlayerActivity.EXTRA_SYNC_STRATEGY, prefs.syncStrategy)
     }
 
     LaunchedEffect(Unit) {
@@ -422,6 +425,12 @@ private fun NativeMainShell(
                         playerPrefs.streamingOverlapMs,
                     )
                 ),
+                precision = data.getStringExtra(NativeComposePlayerActivity.RESULT_PRECISION)
+                    ?: playerPrefs.precision,
+                openAsrQuant = data.getStringExtra(NativeComposePlayerActivity.RESULT_OPENASR_QUANT)
+                    ?: playerPrefs.openAsrQuant,
+                syncStrategy = data.getStringExtra(NativeComposePlayerActivity.RESULT_SYNC_STRATEGY)
+                    ?: playerPrefs.syncStrategy,
             )
             if (nextPrefs != playerPrefs) {
                 playerPrefs = nextPrefs
@@ -577,6 +586,9 @@ private fun NativeMainShell(
                             data.getIntExtra(NativeAsrControlActivity.RESULT_STREAMING_OVERLAP_MS, reloaded.streamingOverlapMs)
                         )
                     } else reloaded.streamingOverlapMs,
+                    precision = data.getStringExtra(NativeAsrControlActivity.RESULT_PRECISION) ?: reloaded.precision,
+                    openAsrQuant = data.getStringExtra(NativeAsrControlActivity.RESULT_OPENASR_QUANT) ?: reloaded.openAsrQuant,
+                    syncStrategy = data.getStringExtra(NativeAsrControlActivity.RESULT_SYNC_STRATEGY) ?: reloaded.syncStrategy,
                 )
             } else {
                 reloaded
@@ -590,6 +602,9 @@ private fun NativeMainShell(
             if (playerPrefs.localModel.isNotBlank()) {
                 putExtra(NativeAsrControlActivity.EXTRA_MODEL, playerPrefs.localModel)
             }
+            putExtra(NativeAsrControlActivity.EXTRA_PRECISION, playerPrefs.precision)
+            putExtra(NativeAsrControlActivity.EXTRA_OPENASR_QUANT, playerPrefs.openAsrQuant)
+            putExtra(NativeAsrControlActivity.EXTRA_SYNC_STRATEGY, playerPrefs.syncStrategy)
             putExtra(NativeAsrControlActivity.EXTRA_ASR_LANGUAGE, playerPrefs.asrLanguage)
             putExtra(NativeAsrControlActivity.EXTRA_VAD_MODE, playerPrefs.vadMode)
             putExtra(NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS, playerPrefs.syncOffsetMs)
@@ -9253,6 +9268,7 @@ private fun NativeVodSearchDialog(
     var selectedLineIndex by remember(sessionKey) { mutableStateOf(0) }
     var showAllEpisodesForKey by remember(sessionKey) { mutableStateOf<String?>(null) }
     var directStreamOnly by remember(sessionKey) { mutableStateOf(false) }
+    var searchPageSize by remember { mutableIntStateOf(NativeStore.getSearchPageSize(context)) }
     var recentKeywords by remember(sessionKey) { mutableStateOf<List<String>>(emptyList()) }
     var suggestBatchIndex by remember(sessionKey) { mutableStateOf(0) }
     val suggestedPool = remember(site?.id, sites) {
@@ -9312,6 +9328,7 @@ private fun NativeVodSearchDialog(
                                 homePageUrl = site.homePageUrl,
                                 searchTemplateLocked = site.searchTemplateLocked,
                                 dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
+                                maxItems = searchPageSize,
                             )
                         }
                         hasSearched = true
@@ -9581,13 +9598,35 @@ private fun NativeVodSearchDialog(
                     )
                 }
 
-                if (resultItems.isNotEmpty() && directCount > 0 && directCount < resultItems.size) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (resultItems.isNotEmpty() && directCount > 0 && directCount < resultItems.size) {
                         FilterChipPill("全部(${resultItems.size})", active = !directStreamOnly, onClick = { directStreamOnly = false })
                         FilterChipPill("仅直链($directCount)", active = directStreamOnly, onClick = { directStreamOnly = true })
+                    }
+                    Text(
+                        text = "每页",
+                        fontSize = 10.sp,
+                        color = StreamForgeLightColors.Slate500,
+                    )
+                    listOf(12, 24, 36, 48).forEach { sz ->
+                        FilterChipPill(
+                            label = "$sz",
+                            active = searchPageSize == sz,
+                            onClick = {
+                                if (searchPageSize != sz) {
+                                    searchPageSize = NativeStore.saveSearchPageSize(context, sz)
+                                    if (hasSearched && site != null) {
+                                        executeQuery(keyword, 1, selectedTypeId, false)
+                                    }
+                                }
+                            },
+                        )
                     }
                 }
 

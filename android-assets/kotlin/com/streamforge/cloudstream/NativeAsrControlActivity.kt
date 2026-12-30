@@ -250,6 +250,9 @@ class NativeAsrControlActivity : ComponentActivity() {
                                 asrThreads = asrThreads,
                                 streamingChunkMs = streamingChunkMs,
                                 streamingOverlapMs = streamingOverlapMs,
+                                precision = precision,
+                                openAsrQuant = quant,
+                                syncStrategy = syncStrategy,
                             ),
                         )
                         val result = Intent().apply {

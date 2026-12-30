@@ -766,6 +766,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
                 if (currentReferer.isNotBlank()) putExtra(FloatingPipService.EXTRA_REFERER, currentReferer)
                 if (currentUserAgent.isNotBlank()) putExtra(FloatingPipService.EXTRA_USER_AGENT, currentUserAgent)
                 if (currentCookie.isNotBlank()) putExtra(FloatingPipService.EXTRA_COOKIE, currentCookie)
+                if (currentPageUrlState.value.isNotBlank()) putExtra(FloatingPipService.EXTRA_PAGE_URL, currentPageUrlState.value)
+                putExtra(FloatingPipService.EXTRA_USE_PROXY, currentUseProxy)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svcIntent)

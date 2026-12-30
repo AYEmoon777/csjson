@@ -272,6 +272,9 @@ data class NativePlayerPrefs(
     val asrThreads: Int = 0,
     val streamingChunkMs: Int = 900,
     val streamingOverlapMs: Int = 320,
+    val precision: String = SherpaLocalRecognizer.PRECISION_INT8,
+    val openAsrQuant: String = OpenAsrLocalRecognizer.QUANT_Q4_K,
+    val syncStrategy: String = LiveSubtitleEngine.SYNC_STRATEGY_AUTO,
 )
 
 data class NativeFavoriteItem(
@@ -520,6 +523,7 @@ object NativeStore {
     private const val KEY_GESTURE_MEMORY = "native_gesture_memory_v1"
     private const val KEY_HISTORY_LAYOUT = "watch_history_layout_v1"
     private const val KEY_GH_SYNC_PRIVATE = "github_cloud_sync_private_v1"
+    private const val KEY_SEARCH_PAGE_SIZE = "search_page_size_v1"
     private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
@@ -3580,6 +3584,9 @@ object NativeStore {
             put("asrThreads", pPrefs.asrThreads)
             put("streamingChunkMs", pPrefs.streamingChunkMs)
             put("streamingOverlapMs", pPrefs.streamingOverlapMs)
+            put("precision", pPrefs.precision)
+            put("openAsrQuant", pPrefs.openAsrQuant)
+            put("syncStrategy", pPrefs.syncStrategy)
         }
 
         val iso = formatIsoUtc(System.currentTimeMillis())
@@ -3750,6 +3757,9 @@ object NativeStore {
                             asrThreads = prefInput.optInt("asrThreads", curPrefs.asrThreads),
                             streamingChunkMs = prefInput.optInt("streamingChunkMs", curPrefs.streamingChunkMs),
                             streamingOverlapMs = prefInput.optInt("streamingOverlapMs", curPrefs.streamingOverlapMs),
+                            precision = prefInput.optString("precision", curPrefs.precision),
+                            openAsrQuant = prefInput.optString("openAsrQuant", curPrefs.openAsrQuant),
+                            syncStrategy = prefInput.optString("syncStrategy", curPrefs.syncStrategy),
                         ),
                     )
                     importedPrefs = true
@@ -5474,8 +5484,10 @@ class $className : MainAPI() {
         homePageUrl: String = "",
         searchTemplateLocked: Boolean = false,
         dynamicPlayerEndpoint: String? = null,
+        maxItems: Int = 40,
     ): NativeVodSearchResult {
         val safePage = page.coerceAtLeast(1)
+        val safeLimit = maxItems.coerceIn(6, 48)
         val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl, safePage, typeId)
         if (candidates.isEmpty()) {
             return NativeVodSearchResult(ok = false, message = "无效的站点地址")
@@ -5535,7 +5547,7 @@ class $className : MainAPI() {
                 val resPage = root.optString("page", "$safePage").trim().toIntOrNull()?.coerceAtLeast(1) ?: safePage
                 val resPageCount = root.optString("pagecount", "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
                 val listArr = root.optJSONArray("list") ?: JSONArray()
-                val limit = minOf(listArr.length(), 40)
+                val limit = minOf(listArr.length(), safeLimit)
                 val items = ArrayList<NativeVodSearchItem>(limit)
                 for (i in 0 until limit) {
                     val obj = listArr.optJSONObject(i) ?: continue
@@ -5676,6 +5688,10 @@ class $className : MainAPI() {
                     keyword = keyword,
                     useProxy = site.useProxy || globalProxyEnabled,
                     cachedCmsApiUrl = site.cmsApiUrl,
+                    customSearchTemplate = site.searchUrlTemplate,
+                    homePageUrl = site.homePageUrl,
+                    searchTemplateLocked = site.searchTemplateLocked,
+                    dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
                 )
                 collectResult(site, res)
             } catch (_: Throwable) {
@@ -5692,6 +5708,10 @@ class $className : MainAPI() {
                             keyword = keyword,
                             useProxy = site.useProxy || globalProxyEnabled,
                             cachedCmsApiUrl = site.cmsApiUrl,
+                            customSearchTemplate = site.searchUrlTemplate,
+                            homePageUrl = site.homePageUrl,
+                            searchTemplateLocked = site.searchTemplateLocked,
+                            dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
                         )
                     })
                 }
@@ -6025,6 +6045,15 @@ class $className : MainAPI() {
             val safeAsrThreads = obj.optInt("asrThreads", 0).coerceIn(0, 6)
             val safeChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(obj.optInt("streamingChunkMs", 900))
             val safeOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(obj.optInt("streamingOverlapMs", 320))
+            val safePrecision = SherpaLocalRecognizer.normalizePrecision(
+                obj.optString("precision", SherpaLocalRecognizer.PRECISION_INT8)
+            )
+            val safeOpenAsrQuant = OpenAsrLocalRecognizer.normalizeQuant(
+                obj.optString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+            )
+            val safeSyncStrategy = LiveSubtitleEngine.normalizeSyncStrategy(
+                obj.optString("syncStrategy", LiveSubtitleEngine.SYNC_STRATEGY_AUTO)
+            )
             NativePlayerPrefs(
                 subtitleEnabled = obj.optBoolean("subtitleEnabled", false),
                 subtitleMode = mode,
@@ -6045,6 +6074,9 @@ class $className : MainAPI() {
                 asrThreads = safeAsrThreads,
                 streamingChunkMs = safeChunkMs,
                 streamingOverlapMs = safeOverlapMs,
+                precision = safePrecision,
+                openAsrQuant = safeOpenAsrQuant,
+                syncStrategy = safeSyncStrategy,
             )
         } catch (_: Exception) {
             NativePlayerPrefs()
@@ -6081,6 +6113,9 @@ class $className : MainAPI() {
         val safeAsrThreads = playerPrefs.asrThreads.coerceIn(0, 6)
         val safeChunkMs = LiveSubtitleEngine.clampStreamingChunkMs(playerPrefs.streamingChunkMs)
         val safeOverlapMs = LiveSubtitleEngine.clampStreamingOverlapMs(playerPrefs.streamingOverlapMs)
+        val safePrecision = SherpaLocalRecognizer.normalizePrecision(playerPrefs.precision)
+        val safeOpenAsrQuant = OpenAsrLocalRecognizer.normalizeQuant(playerPrefs.openAsrQuant)
+        val safeSyncStrategy = LiveSubtitleEngine.normalizeSyncStrategy(playerPrefs.syncStrategy)
         val clean = NativePlayerPrefs(
             subtitleEnabled = playerPrefs.subtitleEnabled,
             subtitleMode = safeMode,
@@ -6101,6 +6136,9 @@ class $className : MainAPI() {
             asrThreads = safeAsrThreads,
             streamingChunkMs = safeChunkMs,
             streamingOverlapMs = safeOverlapMs,
+            precision = safePrecision,
+            openAsrQuant = safeOpenAsrQuant,
+            syncStrategy = safeSyncStrategy,
         )
         try {
             val obj = JSONObject()
@@ -6123,6 +6161,9 @@ class $className : MainAPI() {
                 .put("asrThreads", clean.asrThreads)
                 .put("streamingChunkMs", clean.streamingChunkMs)
                 .put("streamingOverlapMs", clean.streamingOverlapMs)
+                .put("precision", clean.precision)
+                .put("openAsrQuant", clean.openAsrQuant)
+                .put("syncStrategy", clean.syncStrategy)
             context.applicationContext
                 .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
                 .edit()
@@ -6131,6 +6172,21 @@ class $className : MainAPI() {
         } catch (_: Exception) {
         }
         return clean
+    }
+
+    fun getSearchPageSize(context: Context): Int {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_SEARCH_PAGE_SIZE, 24).coerceIn(6, 48)
+    }
+
+    fun saveSearchPageSize(context: Context, rawSize: Int): Int {
+        val safe = rawSize.coerceIn(6, 48)
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_SEARCH_PAGE_SIZE, safe)
+            .apply()
+        return safe
     }
 
     /** Stable normalized favorite key shared between VOD catalog and watch history entries. */
@@ -10809,6 +10865,9 @@ class $className : MainAPI() {
                     put("asrThreads", pp.asrThreads)
                     put("streamingChunkMs", pp.streamingChunkMs)
                     put("streamingOverlapMs", pp.streamingOverlapMs)
+                    put("precision", pp.precision)
+                    put("openAsrQuant", pp.openAsrQuant)
+                    put("syncStrategy", pp.syncStrategy)
                 }
             )
         }
