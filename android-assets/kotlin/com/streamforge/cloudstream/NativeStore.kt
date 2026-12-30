@@ -3805,132 +3805,73 @@ class $className : MainAPI() {
                 message = "请输入有效的 http/https 网址",
             )
         }
-        val t0 = System.currentTimeMillis()
-        var currentUrl = startUrl
-        var redirects = 0
-        while (redirects <= 3) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = 6000
-                conn.readTimeout = 7000
-                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+        val resp = NativeKeystoreAndBrainEngine.openGetWithProfileRetry(
+            rawUrl = startUrl,
+            useProxy = useProxy,
+            preferredProfile = "mobile",
+            acceptJsonOrXml = false,
+            connectTimeoutMs = 6000,
+            readTimeoutMs = 7000,
+            maxBytes = 192 * 1024,
+            maxRedirects = 3,
+        )
+        val html = resp.body
+        val titleMatch = HTML_TITLE_REGEX.find(html)
+        val rawTitle = titleMatch?.groupValues?.getOrNull(1) ?: ""
+        val title = rawTitle
+            .replace(WHITESPACE_REGEX, " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .trim()
+            .take(80)
 
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
-                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
-                    code == HttpURLConnection.HTTP_SEE_OTHER ||
-                    code == 307 ||
-                    code == 308
-                ) {
-                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
-                    if (loc.isEmpty()) {
-                        return NativeProbeResult(
-                            ok = false,
-                            url = startUrl,
-                            finalUrl = currentUrl,
-                            httpCode = code,
-                            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
-                            message = "重定向缺少目标地址 (HTTP $code)",
-                        )
-                    }
-                    val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
-                    if (resolved.isEmpty()) {
-                        return NativeProbeResult(
-                            ok = false,
-                            url = startUrl,
-                            finalUrl = currentUrl,
-                            httpCode = code,
-                            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
-                            message = "重定向目标协议不受支持",
-                        )
-                    }
-                    currentUrl = resolved
-                    redirects++
-                    continue
-                }
+        val hints = ArrayList<String>(8)
+        val m3u8Match = M3U8_URL_REGEX.find(html)?.value ?: ""
+        if (m3u8Match.isNotEmpty() || html.contains(".m3u8", ignoreCase = true)) hints.add("HLS(.m3u8)")
+        if (html.contains(".mp4", ignoreCase = true)) hints.add("MP4")
+        if (html.contains("api.php/provide/vod", ignoreCase = true) || html.contains("vod_play_url", ignoreCase = true)) hints.add("苹果CMS/采集API")
+        if (html.contains("hls.js", ignoreCase = true)) hints.add("hls.js")
+        if (html.contains("dplayer", ignoreCase = true)) hints.add("DPlayer")
+        if (html.contains("artplayer", ignoreCase = true)) hints.add("ArtPlayer")
+        if (html.contains("plyr", ignoreCase = true)) hints.add("Plyr")
+        if (resp.isWaf || resp.challengeDetected || html.contains("cf-chl-", ignoreCase = true) || html.contains("just a moment", ignoreCase = true)) {
+            hints.add("WAF/人机验证")
+        }
+        if (resp.retriedProfiles.size > 1) {
+            hints.add("指纹重试:${resp.usedProfile}")
+        }
 
-                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-                val html = stream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val maxChars = 192 * 1024
-                    val buf = CharArray(8192)
-                    val sb = StringBuilder(8192)
-                    var total = 0
-                    while (total < maxChars) {
-                        val n = reader.read(buf, 0, minOf(buf.size, maxChars - total))
-                        if (n == -1) break
-                        sb.append(buf, 0, n)
-                        total += n
-                    }
-                    sb.toString()
-                }
-                val titleMatch = HTML_TITLE_REGEX.find(html)
-                val rawTitle = titleMatch?.groupValues?.getOrNull(1) ?: ""
-                val title = rawTitle
-                    .replace(WHITESPACE_REGEX, " ")
-                    .replace("&amp;", "&")
-                    .replace("&lt;", "<")
-                    .replace("&gt;", ">")
-                    .replace("&quot;", "\"")
-                    .replace("&#39;", "'")
-                    .trim()
-                    .take(80)
-
-                val hints = ArrayList<String>(6)
-                val m3u8Match = M3U8_URL_REGEX.find(html)?.value ?: ""
-                if (m3u8Match.isNotEmpty() || html.contains(".m3u8", ignoreCase = true)) hints.add("HLS(.m3u8)")
-                if (html.contains(".mp4", ignoreCase = true)) hints.add("MP4")
-                if (html.contains("api.php/provide/vod", ignoreCase = true) || html.contains("vod_play_url", ignoreCase = true)) hints.add("苹果CMS/采集API")
-                if (html.contains("hls.js", ignoreCase = true)) hints.add("hls.js")
-                if (html.contains("dplayer", ignoreCase = true)) hints.add("DPlayer")
-                if (html.contains("artplayer", ignoreCase = true)) hints.add("ArtPlayer")
-                if (html.contains("plyr", ignoreCase = true)) hints.add("Plyr")
-                if (html.contains("cf-chl-", ignoreCase = true) || html.contains("just a moment", ignoreCase = true)) hints.add("Cloudflare验证")
-
-                val ok = code in 200..299
-                return NativeProbeResult(
-                    ok = ok,
-                    url = startUrl,
-                    finalUrl = currentUrl,
-                    title = title,
-                    httpCode = code,
-                    latencyMs = latency,
-                    detectedHints = hints,
-                    sampleM3u8Url = m3u8Match,
-                    message = if (ok) {
-                        "探测成功 (HTTP $code · ${latency}ms)"
-                    } else {
-                        "站点返回异常状态 (HTTP $code · ${latency}ms)"
-                    },
-                )
-            } catch (t: Throwable) {
-                return NativeProbeResult(
-                    ok = false,
-                    url = startUrl,
-                    finalUrl = currentUrl,
-                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
-                    message = "探测失败：${t.message ?: t.javaClass.simpleName}",
-                )
-            } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Throwable) {
-                    // ignore
-                }
-            }
+        val ok = resp.statusCode in 200..299 && !resp.challengeDetected
+        val msg = when {
+            ok && resp.retriedProfiles.size > 1 ->
+                "探测成功 (HTTP ${resp.statusCode} · ${resp.latencyMsOr(resp.elapsedMs)}ms · 切换 ${resp.usedProfile} 放行)"
+            ok ->
+                "探测成功 (HTTP ${resp.statusCode} · ${resp.elapsedMs}ms)"
+            resp.statusCode == 0 ->
+                "探测失败：${resp.error.ifBlank { "网络连接异常" }}"
+            resp.isWaf || resp.statusCode == 403 || resp.statusCode == 406 || resp.statusCode == 412 ->
+                "${resp.error} (${resp.elapsedMs}ms)"
+            else ->
+                "站点返回异常状态 (HTTP ${resp.statusCode} · ${resp.elapsedMs}ms)"
         }
         return NativeProbeResult(
-            ok = false,
+            ok = ok,
             url = startUrl,
-            finalUrl = currentUrl,
-            latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
-            message = "重定向次数过多",
+            finalUrl = resp.finalUrl.ifBlank { startUrl },
+            title = title,
+            httpCode = resp.statusCode,
+            latencyMs = resp.elapsedMs.coerceAtLeast(0L),
+            detectedHints = hints,
+            sampleM3u8Url = m3u8Match,
+            message = msg,
         )
     }
+
+    private fun NativeKeystoreAndBrainEngine.ProfiledHttpResponse.latencyMsOr(fallback: Long): Long =
+        elapsedMs.coerceAtLeast(fallback).coerceAtLeast(0L)
 
     private val EXTRACT_URL_IN_TEXT_REGEX = Regex("https?://[^\\s<>\"'\\]\\)]+", RegexOption.IGNORE_CASE)
     private val MP4_URL_REGEX = Regex("https?://[^\"'\\s<>\\\\]+\\.mp4(?:\\?[^\"'\\s<>\\\\]*)?", RegexOption.IGNORE_CASE)
@@ -3963,55 +3904,29 @@ class $className : MainAPI() {
             return NativeAutoExtractResult(ok = false, url = rawUrl, message = "无效的 http/https 网址")
         }
         val t0 = System.currentTimeMillis()
-        var currentUrl = startUrl
-        var redirects = 0
-        var html = ""
-        var httpCode = 0
-        while (redirects <= 3) {
-            var conn: HttpURLConnection? = null
-            try {
-                conn = ProxyRouter.openConnection(URL(currentUrl), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = 6500
-                conn.readTimeout = 8000
-                conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
-                val code = conn.responseCode
-                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
-                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
-                    code == HttpURLConnection.HTTP_SEE_OTHER ||
-                    code == 307 ||
-                    code == 308
-                ) {
-                    val loc = conn.getHeaderField("Location")?.trim() ?: ""
-                    if (loc.isEmpty()) break
-                    val resolved = normalizeHttpUrlInput(URL(URL(currentUrl), loc).toString())
-                    if (resolved.isEmpty()) break
-                    currentUrl = resolved
-                    redirects++
-                    continue
-                }
-                httpCode = code
-                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-                html = readBoundedUtf8(stream, 256 * 1024)
-                break
-            } catch (t: Throwable) {
-                return NativeAutoExtractResult(
-                    ok = false,
-                    url = startUrl,
-                    finalUrl = currentUrl,
-                    host = initialHost,
-                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
-                    message = "连接失败：${t.message ?: t.javaClass.simpleName}",
-                )
-            } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Throwable) {
-                }
-            }
+        val fetchResp = NativeKeystoreAndBrainEngine.openGetWithProfileRetry(
+            rawUrl = startUrl,
+            useProxy = useProxy,
+            preferredProfile = "desktop",
+            acceptJsonOrXml = false,
+            connectTimeoutMs = 6500,
+            readTimeoutMs = 8000,
+            maxBytes = 256 * 1024,
+            maxRedirects = 3,
+        )
+        if (fetchResp.statusCode == 0 && fetchResp.body.isEmpty()) {
+            return NativeAutoExtractResult(
+                ok = false,
+                url = startUrl,
+                finalUrl = fetchResp.finalUrl.ifBlank { startUrl },
+                host = initialHost,
+                latencyMs = fetchResp.elapsedMs.coerceAtLeast(0L),
+                message = "连接失败：${fetchResp.error.ifBlank { "网络异常" }}",
+            )
         }
+        val currentUrl = fetchResp.finalUrl.ifBlank { startUrl }
+        val httpCode = fetchResp.statusCode
+        val html = fetchResp.body
 
         val finalHost = extractHost(currentUrl).ifBlank { initialHost }
         val baseOrigin = try {
@@ -4022,9 +3937,11 @@ class $className : MainAPI() {
             currentUrl.trimEnd('/')
         }
 
-        val hasCf = html.contains("cf-chl-", ignoreCase = true) ||
+        val hasCf = fetchResp.isWaf ||
+            fetchResp.challengeDetected ||
+            html.contains("cf-chl-", ignoreCase = true) ||
             html.contains("just a moment", ignoreCase = true) ||
-            httpCode == 403 && html.contains("cloudflare", ignoreCase = true)
+            (httpCode == 403 && html.contains("cloudflare", ignoreCase = true))
 
         val ogSiteName = OG_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
         val rawTitle = HTML_TITLE_REGEX.find(html)?.groupValues?.getOrNull(1).orEmpty()
@@ -4146,11 +4063,16 @@ class $className : MainAPI() {
         }
 
         val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+        val profileSuffix = if (fetchResp.retriedProfiles.size > 1) {
+            " · 指纹切换 ${fetchResp.usedProfile}"
+        } else ""
         val msg = when {
-            verifiedCmsUrl.isNotEmpty() -> "已识别 CMS 采集接口，可直接免 WebView 搜片 (${latency}ms)"
-            streams.isNotEmpty() -> "已提取规则并发现 ${streams.size} 条媒体流 (${latency}ms)"
-            hasCf -> "触发 Cloudflare 验证，建议开启代理或使用浏览器嗅探 (${latency}ms)"
-            extractedOk -> "已识别 $cmsType 规则模板 (${latency}ms)"
+            verifiedCmsUrl.isNotEmpty() -> "已识别 CMS 采集接口，可直接免 WebView 搜片 (${latency}ms$profileSuffix)"
+            streams.isNotEmpty() -> "已提取规则并发现 ${streams.size} 条媒体流 (${latency}ms$profileSuffix)"
+            hasCf -> "${NativeKeystoreAndBrainEngine.formatHttpBlockError(httpCode.takeIf { it > 0 } ?: 403, true)} (${latency}ms)"
+            extractedOk -> "已识别 $cmsType 规则模板 (${latency}ms$profileSuffix)"
+            httpCode == 403 || httpCode == 406 || httpCode == 412 ->
+                "${NativeKeystoreAndBrainEngine.formatHttpBlockError(httpCode, fetchResp.isWaf)} (${latency}ms)"
             else -> "提取失败 (HTTP $httpCode · ${latency}ms)"
         }
         return NativeAutoExtractResult(

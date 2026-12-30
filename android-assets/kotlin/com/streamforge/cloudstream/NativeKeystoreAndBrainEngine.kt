@@ -907,83 +907,437 @@ object NativeKeystoreAndBrainEngine {
             low.contains("just a moment...") ||
             low.contains("checking your browser before accessing") ||
             low.contains("ddos-guard") ||
-            low.contains("verify you are human")
+            low.contains("verify you are human") ||
+            low.contains("imperva") ||
+            low.contains("attention required")
+    }
+
+    const val HEADER_PROFILE_CHROME_NAV = "chrome-nav"
+    const val HEADER_PROFILE_MOBILE_NAV = "mobile-nav"
+    const val HEADER_PROFILE_DESKTOP_CLEAN = "desktop-clean"
+    const val HEADER_PROFILE_MINIMAL_COMPAT = "minimal-compat"
+
+    private const val DESKTOP_CHROME_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val MOBILE_CHROME_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private const val SAFARI_MOBILE_UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+
+    data class ProfiledHttpResponse(
+        val ok: Boolean,
+        val statusCode: Int,
+        val finalUrl: String,
+        val body: String,
+        val elapsedMs: Long,
+        val usedProfile: String,
+        val retriedProfiles: List<String>,
+        val isWaf: Boolean,
+        val challengeDetected: Boolean,
+        val error: String = "",
+        val serverHeader: String = "",
+        val cfMitigatedHeader: String = "",
+    )
+
+    fun getHeaderProfileOrder(preferred: String = "desktop"): List<String> {
+        return if (preferred.equals("mobile", ignoreCase = true)) {
+            listOf(
+                HEADER_PROFILE_MOBILE_NAV,
+                HEADER_PROFILE_CHROME_NAV,
+                HEADER_PROFILE_DESKTOP_CLEAN,
+                HEADER_PROFILE_MINIMAL_COMPAT,
+            )
+        } else {
+            listOf(
+                HEADER_PROFILE_CHROME_NAV,
+                HEADER_PROFILE_MOBILE_NAV,
+                HEADER_PROFILE_DESKTOP_CLEAN,
+                HEADER_PROFILE_MINIMAL_COMPAT,
+            )
+        }
+    }
+
+    fun buildRetryHeaders(
+        url: URL,
+        strategy: String,
+        customCookie: String = "",
+        customReferer: String = "",
+        customUserAgent: String = "",
+        acceptJsonOrXml: Boolean = false,
+    ): LinkedHashMap<String, String> {
+        val htmlAccept =
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        val accept = if (acceptJsonOrXml) {
+            "application/json, application/xml, text/xml, text/html;q=0.8, */*;q=0.5"
+        } else {
+            htmlAccept
+        }
+        val customUa = customUserAgent.trim()
+        val customRef = customReferer.trim()
+        val customCk = customCookie.trim()
+        val portPart = if (url.port > 0 && url.port != url.defaultPort) ":${url.port}" else ""
+        val origin = "${url.protocol}://${url.host}$portPart"
+
+        val headers = LinkedHashMap<String, String>(12)
+        when (strategy) {
+            HEADER_PROFILE_CHROME_NAV -> {
+                headers["User-Agent"] = (if (customUa.isNotEmpty()) customUa else DESKTOP_CHROME_UA).take(300)
+                headers["Accept"] = accept
+                headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
+                headers["Cache-Control"] = "max-age=0"
+                headers["Upgrade-Insecure-Requests"] = "1"
+                headers["Sec-Fetch-Dest"] = "document"
+                headers["Sec-Fetch-Mode"] = "navigate"
+                headers["Sec-Fetch-Site"] = if (customRef.isNotEmpty()) "same-origin" else "none"
+                headers["Sec-Fetch-User"] = "?1"
+                headers["sec-ch-ua"] = "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
+                headers["sec-ch-ua-mobile"] = "?0"
+                headers["sec-ch-ua-platform"] = "\"Windows\""
+                if (customRef.isNotEmpty()) headers["Referer"] = customRef
+            }
+            HEADER_PROFILE_MOBILE_NAV -> {
+                headers["User-Agent"] = (if (customUa.isNotEmpty()) customUa else MOBILE_CHROME_UA).take(300)
+                headers["Accept"] = accept
+                headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
+                headers["Upgrade-Insecure-Requests"] = "1"
+                headers["Sec-Fetch-Dest"] = "document"
+                headers["Sec-Fetch-Mode"] = "navigate"
+                headers["Sec-Fetch-Site"] = if (customRef.isNotEmpty()) "same-origin" else "none"
+                headers["Sec-Fetch-User"] = "?1"
+                headers["sec-ch-ua"] = "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
+                headers["sec-ch-ua-mobile"] = "?1"
+                headers["sec-ch-ua-platform"] = "\"Android\""
+                if (customRef.isNotEmpty()) headers["Referer"] = customRef
+            }
+            HEADER_PROFILE_DESKTOP_CLEAN -> {
+                headers["User-Agent"] = (if (customUa.isNotEmpty()) customUa else DESKTOP_CHROME_UA).take(300)
+                headers["Accept"] = if (acceptJsonOrXml) {
+                    "application/json, text/plain, */*"
+                } else {
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                }
+                headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
+                headers["Referer"] = if (customRef.isNotEmpty()) customRef else "$origin/"
+            }
+            else -> {
+                // minimal-compat: iOS Safari UA without Chromium Client Hints
+                headers["User-Agent"] = (if (customUa.isNotEmpty()) customUa else SAFARI_MOBILE_UA).take(300)
+                headers["Accept"] = if (acceptJsonOrXml) {
+                    "application/json, */*"
+                } else {
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                }
+                headers["Accept-Language"] = "zh-CN,zh-Hans;q=0.9,en;q=0.7"
+                if (customRef.isNotEmpty()) headers["Referer"] = customRef
+            }
+        }
+        if (customCk.isNotEmpty()) {
+            headers["Cookie"] = customCk.take(4096)
+        }
+        return headers
+    }
+
+    fun isWafOrBotBlock(
+        status: Int,
+        bodySnippet: String,
+        serverHeader: String = "",
+        cfMitigatedHeader: String = "",
+    ): Boolean {
+        if (status != 403 && status != 503 && status != 429) return false
+        val srv = serverHeader.lowercase(Locale.US)
+        val cfMit = cfMitigatedHeader.lowercase(Locale.US)
+        if (cfMit.contains("challenge")) return true
+        if (srv.contains("cloudflare") || srv.contains("ddos-guard") || srv.contains("imperva")) return true
+        val lower = bodySnippet.lowercase(Locale.US)
+        return lower.contains("just a moment") ||
+            lower.contains("cf-browser-verification") ||
+            lower.contains("cf-chl-") ||
+            lower.contains("attention required") ||
+            lower.contains("access denied") ||
+            lower.contains("verify you are human") ||
+            lower.contains("enable javascript and cookies") ||
+            lower.contains("tspd") ||
+            lower.contains("captcha")
+    }
+
+    fun formatHttpBlockError(status: Int, isWaf: Boolean): String {
+        if (status == 403) {
+            return if (isWaf) {
+                "目标网站返回 HTTP 403（触发 Cloudflare / DDoS-Guard / Imperva 防护验证）。已自动切换 4 档请求头重试仍被拦截，请使用内置浏览器过验证或粘贴 cURL 源码。"
+            } else {
+                "目标网站返回 HTTP 403（拒绝直接访问，可能开启了防盗链、地区限制或登录校验）。已自动尝试 4 档请求头，请尝试填写 Cookie/Referer、切换代理或改用内置浏览器。"
+            }
+        }
+        if (status == 406 || status == 412) {
+            return "目标网站返回 HTTP $status（请求头校验拒绝），已自动完成 4 档浏览器指纹重试仍未放行。"
+        }
+        return if (isWaf) {
+            "目标网站返回 HTTP $status（疑似人机验证拦截），请改用内置浏览器过盾后抓取。"
+        } else {
+            "目标网站返回状态码 HTTP $status"
+        }
+    }
+
+    fun openGetWithProfileRetry(
+        rawUrl: String,
+        useProxy: Boolean,
+        preferredProfile: String = "desktop",
+        customCookie: String = "",
+        customReferer: String = "",
+        customUserAgent: String = "",
+        extraHeaders: Map<String, String> = emptyMap(),
+        acceptJsonOrXml: Boolean = false,
+        connectTimeoutMs: Int = 8_000,
+        readTimeoutMs: Int = 11_000,
+        maxBytes: Int = 384_000,
+        maxRedirects: Int = 3,
+    ): ProfiledHttpResponse {
+        val started = System.currentTimeMillis()
+        val startUrl = rawUrl.trim()
+        if (!startUrl.startsWith("http://", true) && !startUrl.startsWith("https://", true)) {
+            return ProfiledHttpResponse(
+                ok = false,
+                statusCode = 0,
+                finalUrl = startUrl,
+                body = "",
+                elapsedMs = 0L,
+                usedProfile = "",
+                retriedProfiles = emptyList(),
+                isWaf = false,
+                challengeDetected = false,
+                error = "无效的 HTTP/HTTPS 网址",
+            )
+        }
+
+        val order = getHeaderProfileOrder(preferredProfile)
+        val attempted = ArrayList<String>(order.size)
+        var lastResp: ProfiledHttpResponse? = null
+
+        for (profileId in order) {
+            attempted.add(profileId)
+            var currentUrl = startUrl
+            var redirects = 0
+            var conn: HttpURLConnection? = null
+            var profileOutcome: ProfiledHttpResponse? = null
+            try {
+                while (redirects <= maxRedirects) {
+                    val parsedUrl = URL(currentUrl)
+                    conn = ProxyRouter.openConnection(parsedUrl, useProxy)
+                    conn.requestMethod = "GET"
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = connectTimeoutMs
+                    conn.readTimeout = readTimeoutMs
+                    val hdrs = buildRetryHeaders(
+                        url = parsedUrl,
+                        strategy = profileId,
+                        customCookie = customCookie,
+                        customReferer = customReferer,
+                        customUserAgent = customUserAgent,
+                        acceptJsonOrXml = acceptJsonOrXml,
+                    )
+                    hdrs.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                    extraHeaders.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) conn.setRequestProperty(k, v)
+                    }
+
+                    val code = conn.responseCode
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                        code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                        code == HttpURLConnection.HTTP_SEE_OTHER ||
+                        code == 307 ||
+                        code == 308
+                    ) {
+                        val loc = conn.getHeaderField("Location")?.trim().orEmpty()
+                        try { conn.disconnect() } catch (_: Throwable) {}
+                        conn = null
+                        if (loc.isEmpty()) {
+                            profileOutcome = ProfiledHttpResponse(
+                                ok = false,
+                                statusCode = code,
+                                finalUrl = currentUrl,
+                                body = "",
+                                elapsedMs = System.currentTimeMillis() - started,
+                                usedProfile = profileId,
+                                retriedProfiles = attempted.toList(),
+                                isWaf = false,
+                                challengeDetected = false,
+                                error = "重定向缺少目标地址 (HTTP $code)",
+                            )
+                            break
+                        }
+                        val nextUrl = try {
+                            URL(parsedUrl, loc).toString()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        if (!nextUrl.startsWith("http://", true) && !nextUrl.startsWith("https://", true)) {
+                            profileOutcome = ProfiledHttpResponse(
+                                ok = false,
+                                statusCode = code,
+                                finalUrl = currentUrl,
+                                body = "",
+                                elapsedMs = System.currentTimeMillis() - started,
+                                usedProfile = profileId,
+                                retriedProfiles = attempted.toList(),
+                                isWaf = false,
+                                challengeDetected = false,
+                                error = "重定向目标协议不受支持",
+                            )
+                            break
+                        }
+                        currentUrl = nextUrl
+                        redirects++
+                        continue
+                    }
+
+                    val serverHdr = conn.getHeaderField("Server").orEmpty()
+                    val cfMitHdr = conn.getHeaderField("cf-mitigated").orEmpty()
+                    val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                    val bodyBytes = if (stream != null) {
+                        stream.use { ins ->
+                            val bos = ByteArrayOutputStream()
+                            val buf = ByteArray(8192)
+                            var total = 0
+                            while (total < maxBytes) {
+                                val n = ins.read(buf, 0, min(buf.size, maxBytes - total))
+                                if (n <= 0) break
+                                bos.write(buf, 0, n)
+                                total += n
+                            }
+                            bos.toByteArray()
+                        }
+                    } else {
+                        ByteArray(0)
+                    }
+                    val body = String(bodyBytes, Charsets.UTF_8)
+                    val snippet = body.take(8192)
+                    val isWaf = isWafOrBotBlock(code, snippet, serverHdr, cfMitHdr)
+                    val challenge = isWaf || isAntiBotChallengeHtml(snippet)
+                    val finalResolved = conn.url?.toString() ?: currentUrl
+                    val ok = code in 200..299 && !challenge
+                    val errText = when {
+                        ok -> ""
+                        code == 403 || code == 406 || code == 412 || isWaf -> formatHttpBlockError(code, isWaf)
+                        challenge -> "触发反爬人机校验（已自动记录 webview-first 策略）"
+                        else -> "HTTP $code"
+                    }
+                    profileOutcome = ProfiledHttpResponse(
+                        ok = ok,
+                        statusCode = code,
+                        finalUrl = finalResolved,
+                        body = body,
+                        elapsedMs = System.currentTimeMillis() - started,
+                        usedProfile = profileId,
+                        retriedProfiles = attempted.toList(),
+                        isWaf = isWaf,
+                        challengeDetected = challenge,
+                        error = errText,
+                        serverHeader = serverHdr,
+                        cfMitigatedHeader = cfMitHdr,
+                    )
+                    break
+                }
+                if (profileOutcome == null) {
+                    profileOutcome = ProfiledHttpResponse(
+                        ok = false,
+                        statusCode = 0,
+                        finalUrl = currentUrl,
+                        body = "",
+                        elapsedMs = System.currentTimeMillis() - started,
+                        usedProfile = profileId,
+                        retriedProfiles = attempted.toList(),
+                        isWaf = false,
+                        challengeDetected = false,
+                        error = "重定向次数过多",
+                    )
+                }
+            } catch (t: Throwable) {
+                profileOutcome = ProfiledHttpResponse(
+                    ok = false,
+                    statusCode = 0,
+                    finalUrl = currentUrl,
+                    body = "",
+                    elapsedMs = System.currentTimeMillis() - started,
+                    usedProfile = profileId,
+                    retriedProfiles = attempted.toList(),
+                    isWaf = false,
+                    challengeDetected = false,
+                    error = t.message ?: t.javaClass.simpleName,
+                )
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+
+            lastResp = profileOutcome
+            if (profileOutcome.ok) {
+                return profileOutcome
+            }
+            val retryableStatus = profileOutcome.statusCode == 403 ||
+                profileOutcome.statusCode == 406 ||
+                profileOutcome.statusCode == 412
+            if (!retryableStatus) {
+                // Non-fingerprint failure (timeout, 404, 500, etc.) — no need to retry other UA profiles
+                return profileOutcome
+            }
+            // If hard Cloudflare/DDoS-Guard/Imperva JS challenge is returned, still let minimal-compat/desktop-clean try once
+            // but stop right away if we've already attempted all 4 profiles.
+        }
+
+        return lastResp ?: ProfiledHttpResponse(
+            ok = false,
+            statusCode = 0,
+            finalUrl = startUrl,
+            body = "",
+            elapsedMs = System.currentTimeMillis() - started,
+            usedProfile = "",
+            retriedProfiles = attempted.toList(),
+            isWaf = false,
+            challengeDetected = false,
+            error = "请求失败",
+        )
     }
 
     fun fetchSiteHtmlForDebug(
         site: NativeSiteItem,
         targetUrl: String,
     ): NativeHtmlFetchResult {
-        val started = System.currentTimeMillis()
-        var conn: HttpURLConnection? = null
-        return try {
-            val cleanUrl = targetUrl.trim()
-            if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
-                return NativeHtmlFetchResult(false, 0, cleanUrl, "", 0L, false, "无效的 HTTP/HTTPS 网址")
-            }
-            val cfg = getSiteCustomHttpConfig(site)
-            conn = ProxyRouter.openConnection(URL(cleanUrl), site.useProxy)
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 10_000
-            conn.readTimeout = 14_000
-            conn.setRequestProperty(
-                "User-Agent",
-                cfg.userAgent.ifBlank {
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                }
+        val cfg = getSiteCustomHttpConfig(site)
+        val effRef = cfg.referer.ifBlank { site.baseUrl }
+        val res = openGetWithProfileRetry(
+            rawUrl = targetUrl,
+            useProxy = site.useProxy,
+            preferredProfile = "mobile",
+            customCookie = cfg.cookie,
+            customReferer = effRef,
+            customUserAgent = cfg.userAgent,
+            extraHeaders = cfg.headersMap,
+            acceptJsonOrXml = false,
+            connectTimeoutMs = 10_000,
+            readTimeoutMs = 14_000,
+            maxBytes = 600_000,
+        )
+        if (res.ok) {
+            recordHostHttpSuccess(targetUrl)
+        } else {
+            recordHostHttpFailure(
+                targetUrl,
+                if (res.challengeDetected) "人机验证拦截" else res.error.ifBlank { "HTTP ${res.statusCode}" },
             )
-            conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
-            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
-            val effRef = cfg.referer.ifBlank { site.baseUrl }
-            if (effRef.isNotBlank()) conn.setRequestProperty("Referer", effRef)
-            if (cfg.cookie.isNotBlank()) conn.setRequestProperty("Cookie", cfg.cookie)
-            cfg.headersMap.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-
-            val code = conn.responseCode
-            val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            val bytes = stream.use { ins ->
-                val bos = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (total < 600_000) {
-                    val n = ins.read(buf, 0, min(buf.size, 600_000 - total))
-                    if (n <= 0) break
-                    bos.write(buf, 0, n)
-                    total += n
-                }
-                bos.toByteArray()
-            }
-            val html = String(bytes, Charsets.UTF_8)
-            val challenge = isAntiBotChallengeHtml(html)
-            val elapsed = System.currentTimeMillis() - started
-            if (code in 200..299 && !challenge) {
-                recordHostHttpSuccess(cleanUrl)
-            } else {
-                recordHostHttpFailure(cleanUrl, if (challenge) "人机验证拦截" else "HTTP $code")
-            }
-            NativeHtmlFetchResult(
-                ok = code in 200..299 && !challenge,
-                statusCode = code,
-                finalUrl = conn.url?.toString() ?: cleanUrl,
-                html = html,
-                elapsedMs = elapsed,
-                challengeDetected = challenge,
-                error = when {
-                    challenge -> "触发反爬人机校验（已自动记录 webview-first 策略）"
-                    code !in 200..299 -> "HTTP $code"
-                    else -> ""
-                },
-            )
-        } catch (t: Throwable) {
-            recordHostHttpFailure(targetUrl, t.message ?: "连接失败")
-            NativeHtmlFetchResult(false, 0, targetUrl, "", System.currentTimeMillis() - started, false, t.message ?: "请求异常")
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
         }
+        val profileTag = if (res.retriedProfiles.size > 1) {
+            " [已自动重试 ${res.retriedProfiles.joinToString("→")}]"
+        } else if (res.usedProfile.isNotBlank()) {
+            " [${res.usedProfile}]"
+        } else ""
+        return NativeHtmlFetchResult(
+            ok = res.ok,
+            statusCode = res.statusCode,
+            finalUrl = res.finalUrl,
+            html = res.body,
+            elapsedMs = res.elapsedMs,
+            challengeDetected = res.challengeDetected,
+            error = if (res.ok) "" else res.error + profileTag,
+        )
     }
 
     data class RuleTestMatchItem(

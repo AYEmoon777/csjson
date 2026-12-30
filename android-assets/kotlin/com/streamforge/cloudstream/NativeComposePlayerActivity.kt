@@ -1206,6 +1206,9 @@ private fun NativeComposePlayerScreen(
     var activeSubtitle by remember {
         mutableStateOf<LiveSubtitleEngine.ActiveSubtitleFrame?>(null)
     }
+    var liveLeadMs by remember { mutableIntStateOf(3600) }
+    var liveMeasuredAsrMs by remember { mutableIntStateOf(0) }
+    var liveMeasuredRtf by remember { mutableFloatStateOf(0f) }
 
     val currentHasNext by rememberUpdatedState(hasNextEpisode)
     val currentOnNext by rememberUpdatedState(onNextEpisode)
@@ -1354,6 +1357,12 @@ private fun NativeComposePlayerScreen(
                     positionMs = loopStartMs
                 }
                 subtitleEngine.audioProcessor.updateMediaClockAnchor(pos, playing)
+                val nextLead = subtitleEngine.targetLeadMs
+                if (liveLeadMs != nextLead) liveLeadMs = nextLead
+                val nextAsrMs = subtitleEngine.measuredAsrMs
+                if (liveMeasuredAsrMs != nextAsrMs) liveMeasuredAsrMs = nextAsrMs
+                val nextRtf = subtitleEngine.measuredRtf
+                if (kotlin.math.abs(liveMeasuredRtf - nextRtf) >= 0.005f) liveMeasuredRtf = nextRtf
             } catch (_: Throwable) {
                 // Ignore transient player teardown races
             }
@@ -1873,6 +1882,12 @@ private fun NativeComposePlayerScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (subtitleEnabled) {
+                            val telemetryLine = formatSyncTelemetryText(
+                                leadMs = liveLeadMs,
+                                syncOffsetMs = syncOffsetMs,
+                                measuredAsrMs = liveMeasuredAsrMs,
+                                measuredRtf = liveMeasuredRtf,
+                            )
                             val subMeta = buildString {
                                 append(engineLabel.ifBlank { "实时字幕" })
                                 if (engineStatus.isNotBlank()) {
@@ -1884,6 +1899,14 @@ private fun NativeComposePlayerScreen(
                                 text = subMeta,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = telemetryLine,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFFCBD5E1),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -2317,6 +2340,40 @@ private fun NativeComposePlayerScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                    }
+
+                    // Live ASR sync telemetry strip (parity with Web telemetryStripIsland.ts)
+                    val sheetTelemetryLine = formatSyncTelemetryText(
+                        leadMs = liveLeadMs,
+                        syncOffsetMs = syncOffsetMs,
+                        measuredAsrMs = liveMeasuredAsrMs,
+                        measuredRtf = liveMeasuredRtf,
+                    )
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "同步遥测",
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(end = 8.dp),
+                            )
+                            Text(
+                                text = sheetTelemetryLine,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -4058,4 +4115,23 @@ private fun buildSrtTranscript(entries: List<NativeSubtitleHistoryEntry>): Strin
     }.trimEnd()
 }
 
-
+private fun formatSyncTelemetryText(
+    leadMs: Int,
+    syncOffsetMs: Int,
+    measuredAsrMs: Int,
+    measuredRtf: Float,
+): String {
+    val leadSec = String.format(java.util.Locale.US, "%.1f", max(0, leadMs) / 1000f)
+    val parts = ArrayList<String>(4)
+    parts.add("预读 ${leadSec}s")
+    if (syncOffsetMs != 0) {
+        parts.add("微调 ${formatPlayerOffsetLabel(syncOffsetMs)}")
+    }
+    if (measuredAsrMs > 0) {
+        parts.add("ASR ${measuredAsrMs}ms")
+    }
+    if (measuredRtf > 0f && measuredRtf.isFinite()) {
+        parts.add("RTF ${String.format(java.util.Locale.US, "%.2f", measuredRtf)}")
+    }
+    return parts.joinToString(" · ")
+}
