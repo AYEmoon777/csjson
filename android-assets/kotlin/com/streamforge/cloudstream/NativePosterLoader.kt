@@ -187,7 +187,7 @@ object NativePosterLoader {
         }
     }
 
-    /** Decodes a data:image/* or octet-stream Base64 data URL into a downsampled ImageBitmap using magic-byte sniffing. */
+    /** Decodes a data:image Base64 or octet-stream data URL into a downsampled ImageBitmap using magic-byte sniffing. */
     private fun decodeDataImageUrl(dataUrl: String, maxDimPx: Int): ImageBitmap? {
         val trimmed = dataUrl.trim()
         if (!trimmed.startsWith("data:", ignoreCase = true)) return null
@@ -201,7 +201,7 @@ object NativePosterLoader {
         if (!detectedMime.startsWith("image/")) return null
         return try {
             val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-            if (bytes.size < 32 || bytes.size > MAX_DOWNLOAD_BYTES) null else decodeDownsampled(bytes, maxDimPx)
+            if (bytes.size < 32 || bytes.size > MAX_DOWNLOAD_BYTES) null else decodeDownsampled(bytes, maxDimPx)?.asImageBitmap()
         } catch (_: Throwable) {
             null
         }
@@ -329,23 +329,23 @@ object NativePosterLoader {
             val candidates = withContext(Dispatchers.IO) {
                 var conn: HttpURLConnection? = null
                 try {
-                    val active = ProxyRouter.openConnection(URL(cleanDetail), useProxy)
-                    conn = active.connection
-                    conn.connectTimeout = 5000
-                    conn.readTimeout = 6000
-                    conn.instanceFollowRedirects = true
-                    conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
-                    conn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
-                    val code = conn.responseCode
+                    val activeConn = ProxyRouter.openConnection(URL(cleanDetail), useProxy)
+                    conn = activeConn
+                    activeConn.connectTimeout = 5000
+                    activeConn.readTimeout = 6000
+                    activeConn.instanceFollowRedirects = true
+                    activeConn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                    activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    val code = activeConn.responseCode
                     if (code !in 200..299) {
                         emptyList()
                     } else {
                         val html = NativeStore.readBoundedDecoded(
-                            stream = conn.inputStream,
+                            stream = activeConn.inputStream,
                             maxBytes = 320 * 1024,
-                            contentTypeHeader = conn.contentType,
+                            contentTypeHeader = activeConn.contentType,
                         )
-                        extractPosterCandidatesFromHtml(html, conn.url?.toString() ?: cleanDetail)
+                        extractPosterCandidatesFromHtml(html, activeConn.url?.toString() ?: cleanDetail)
                     }
                 } catch (_: Throwable) {
                     emptyList()

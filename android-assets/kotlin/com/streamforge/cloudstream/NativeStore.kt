@@ -1066,7 +1066,7 @@ object NativeStore {
         return dst
     }
 
-    private fun normalizeHttpUrlInput(raw: String): String {
+    fun normalizeHttpUrlInput(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
