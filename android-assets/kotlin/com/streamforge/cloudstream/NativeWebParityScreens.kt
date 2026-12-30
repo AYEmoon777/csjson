@@ -320,6 +320,95 @@ internal fun NativeGitHubDeviceAuthCard(
                     color = StreamForgeLightColors.Slate600,
                 )
 
+                val quickDevice = deviceSession
+                val hasClientIdNow = clientId.trim().isNotEmpty()
+                val quickWay1Href = when {
+                    quickDevice != null -> quickDevice.prefillUri
+                    hasClientIdNow -> NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL
+                    else -> NativeGitHubDirectPublisherEngine.OAUTH_APPS_URL
+                }
+                val quickWay1Label = when {
+                    quickDevice != null -> "方式 1：一键打开 GitHub 填码授权"
+                    hasClientIdNow -> "方式 1：一键打开 GitHub 授权页"
+                    else -> "方式 1：一键去 GitHub 获取 Client ID"
+                }
+                Surface(
+                    color = StreamForgeLightColors.Slate50,
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "一键跳转（授权完成后自动隐藏）",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate700,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (quickDevice != null) {
+                                        copyPlainText(context, "8位授权码", quickDevice.cleanCode)
+                                        copiedCleanCode = true
+                                    }
+                                    openExternalUrl(quickWay1Href)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = StreamForgeLightColors.Blue50),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                            ) {
+                                Text(
+                                    text = quickWay1Label,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Blue700,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(StreamForgeIcons.ExternalLink, contentDescription = null, tint = StreamForgeLightColors.Blue700, modifier = Modifier.size(12.dp))
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    showPatFallback = true
+                                    openExternalUrl(NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = StreamForgeLightColors.White),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                            ) {
+                                Text(
+                                    text = "方式 2：一键去 GitHub 生成 PAT 令牌",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Slate800,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(StreamForgeIcons.ExternalLink, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.dp))
+                            }
+                        }
+                    }
+                }
+
                 val activeDevice = deviceSession
                 if (activeDevice != null) {
                     val clean8 = activeDevice.cleanCode
@@ -848,12 +937,27 @@ internal fun NativeWebParityExtractorScreen(
                         maxItems = 12,
                     )
                 }
-                if (res.ok && res.endpointUrl.isNotBlank()) {
+                val discoveredPlayable = res.items.any { item ->
+                    item.playLines.any { line -> line.hasDirectStream }
+                }
+                if (res.ok && (res.endpointUrl.isNotBlank() || res.searchTemplateUrl.isNotBlank() || res.items.isNotEmpty())) {
                     val updated = withContext(Dispatchers.IO) {
-                        NativeStore.saveSiteCmsApi(context, wsId, site.id, res.endpointUrl)
+                        NativeStore.saveSiteSniffResult(
+                            context = context,
+                            workspaceId = wsId,
+                            siteId = site.id,
+                            cmsApiUrl = res.endpointUrl,
+                            searchUrlTemplate = res.searchTemplateUrl,
+                            playableVerified = discoveredPlayable,
+                        )
                     }
                     onSnapshotMutated(updated)
-                    sniffStatusMsg = "目录嗅探成功：${res.message}（接口已保存）"
+                    val savedWhat = when {
+                        res.endpointUrl.isNotBlank() -> "CMS 接口已保存"
+                        res.searchTemplateUrl.isNotBlank() -> "搜索目录模板已保存"
+                        else -> "目录状态已保存"
+                    }
+                    sniffStatusMsg = "目录嗅探成功：${res.message}（$savedWhat）"
                     if (res.items.isNotEmpty()) {
                         inlineSearchResults = res.items
                         inlineSearchStatus = "${site.name} · ${res.message}"
@@ -863,7 +967,7 @@ internal fun NativeWebParityExtractorScreen(
                         NativeStore.probeSiteUrl(site.homePageUrl.ifBlank { site.baseUrl }, useProxy)
                     }
                     sniffStatusMsg = if (probe.ok) {
-                        "站点可达（HTTP ${probe.httpCode}），${res.message}，可尝试内置浏览器直接访问"
+                        "站点可达（HTTP ${probe.httpCode}），${res.message}，建议点击「打开网页」保存 Cookie 后再嗅探"
                     } else {
                         "嗅探未命中：${res.message}"
                     }
@@ -932,9 +1036,19 @@ internal fun NativeWebParityExtractorScreen(
                             maxItems = 24,
                         )
                     }
-                    if (res.ok && res.endpointUrl.isNotBlank() && target.cmsApiUrl != res.endpointUrl) {
+                    val discoveredPlayable = res.items.any { item ->
+                        item.playLines.any { line -> line.hasDirectStream }
+                    }
+                    if (res.ok && (res.endpointUrl.isNotBlank() || res.searchTemplateUrl.isNotBlank() || res.items.isNotEmpty())) {
                         val updated = withContext(Dispatchers.IO) {
-                            NativeStore.saveSiteCmsApi(context, ws.id, target.id, res.endpointUrl)
+                            NativeStore.saveSiteSniffResult(
+                                context = context,
+                                workspaceId = ws.id,
+                                siteId = target.id,
+                                cmsApiUrl = res.endpointUrl,
+                                searchUrlTemplate = res.searchTemplateUrl,
+                                playableVerified = discoveredPlayable,
+                            )
                         }
                         onSnapshotMutated(updated)
                     }

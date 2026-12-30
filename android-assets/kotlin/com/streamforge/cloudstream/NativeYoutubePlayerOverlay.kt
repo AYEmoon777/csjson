@@ -129,6 +129,12 @@ data class NativeYoutubePlayerSession(
     val episodeLabel: String = "",
     val playlistJson: String = "",
     val episodeIndex: Int = -1,
+    val playLinesJson: String = "",
+    val activeLineIndex: Int = 0,
+    val lineName: String = "",
+    val plot: String = "",
+    val releaseDate: String = "",
+    val score: String = "",
     val originTabName: String = "EXTRACTOR",
     val minimized: Boolean = false,
     val enterNonce: Long = System.currentTimeMillis(),
@@ -209,6 +215,20 @@ fun NativeYoutubePlayerOverlay(
     var edgeScrubbing by remember { mutableStateOf(false) }
     var edgeScrubRatio by remember { mutableFloatStateOf(0f) }
     var retriedNoReferer by remember { mutableStateOf(false) }
+
+    // Lossless video slices, highlight preview reel, and multi-line episode resolving state
+    var showSlicesSheet by remember { mutableStateOf(false) }
+    var videoSlices by remember(session.streamUrl) {
+        mutableStateOf<List<NativeVideoMediaTools.NativeVideoSliceItem>>(emptyList())
+    }
+    var previewReel by remember(session.streamUrl) {
+        mutableStateOf<NativeVideoMediaTools.NativeGeneratedPreviewReel?>(null)
+    }
+    var reelPlaying by remember { mutableStateOf(false) }
+    var reelMuted by remember { mutableStateOf(false) }
+    var reelSegmentIndex by remember { mutableIntStateOf(0) }
+    var reelSavedVolume by remember { mutableFloatStateOf(1f) }
+    var resolvingEpUrl by remember { mutableStateOf("") }
 
     // Live bilingual subtitles state
     var subtitleEnabled by remember { mutableStateOf(playerPrefs.subtitleEnabled) }
@@ -510,6 +530,40 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
+    // Multi-segment audio-enabled Highlight Preview Reel loop
+    LaunchedEffect(reelPlaying, previewReel, reelSegmentIndex, reelMuted) {
+        val reel = previewReel
+        if (!reelPlaying || reel == null || reel.segments.isEmpty()) return@LaunchedEffect
+        val seg = reel.segments.getOrNull(reelSegmentIndex)
+        if (seg == null) {
+            reelPlaying = false
+            exoPlayer.volume = if (isMuted) 0f else reelSavedVolume
+            return@LaunchedEffect
+        }
+        exoPlayer.volume = if (reelMuted) 0f else reelSavedVolume
+        val startMs = (seg.startSeconds * 1000.0).toLong().coerceAtLeast(0L)
+        val endMs = (seg.endSeconds * 1000.0).toLong().coerceAtLeast(startMs + 1500L)
+        if (exoPlayer.currentPosition < startMs - 400L || exoPlayer.currentPosition > endMs) {
+            exoPlayer.seekTo(startMs)
+            subtitleEngine.onSeek()
+        }
+        if (!exoPlayer.isPlaying) exoPlayer.play()
+        while (reelPlaying) {
+            delay(180L)
+            val curPos = exoPlayer.currentPosition
+            if (curPos >= endMs - 120L) {
+                if (reelSegmentIndex + 1 < reel.segments.size) {
+                    reelSegmentIndex += 1
+                } else {
+                    reelPlaying = false
+                    exoPlayer.volume = if (isMuted) 0f else reelSavedVolume
+                    Toast.makeText(context, "精华预览连播完成", Toast.LENGTH_SHORT).show()
+                }
+                break
+            }
+        }
+    }
+
     fun animateYoutubeTo(target: Float) {
         val clamped = target.coerceIn(0f, 1f)
         val willMinimize = clamped >= 0.5f
@@ -718,18 +772,10 @@ fun NativeYoutubePlayerOverlay(
                     },
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    val titleMetaLine = remember(session.siteName, videoWidth, videoHeight, session.isHls) {
-                        buildList {
-                            if (session.siteName.isNotBlank()) add(session.siteName)
-                            if (videoWidth > 16 && videoHeight > 16) add("${videoWidth}×${videoHeight}")
-                            add(if (session.isHls) "HLS" else "MP4")
-                            add("点击详情 · 下拉全屏")
-                        }.joinToString(" · ")
-                    }
                     NativeVideoTitleInfoCard(
                         title = session.title.ifBlank { session.baseTitle },
                         episodeBadge = session.episodeLabel,
-                        subtitleMeta = titleMetaLine,
+                        subtitleMeta = "",
                         drawerOpen = detailDrawerOpen,
                         onToggleDrawer = {
                             if (sheetInteractive) detailDrawerOpen = !detailDrawerOpen
@@ -770,6 +816,8 @@ fun NativeYoutubePlayerOverlay(
                         videoWidth = videoWidth,
                         videoHeight = videoHeight,
                         regionHeightDp = companionRegionH,
+                        sliceCount = videoSlices.size,
+                        resolvingEpUrl = resolvingEpUrl,
                         onClose = { detailDrawerOpen = false },
                         onReplayFromStart = {
                             exoPlayer.seekTo(0L)
@@ -784,13 +832,17 @@ fun NativeYoutubePlayerOverlay(
                             detailDrawerOpen = false
                             onOpenLandscapeFullscreen(session, pos)
                         },
+                        onOpenSlicesSheet = {
+                            detailDrawerOpen = false
+                            showSlicesSheet = true
+                        },
                         onMinimize = { animateYoutubeTo(1f) },
                         onOpenExternalPlayer = { showExternalPicker = true },
-                        onOpenInBrowser = {
-                            val target = session.pageUrl.ifBlank { session.detailUrl }
-                            if (target.isNotBlank()) {
+                        onOpenInBrowser = { targetUrl ->
+                            val cleanTarget = targetUrl.trim().ifBlank { session.pageUrl.ifBlank { session.detailUrl } }
+                            if (cleanTarget.isNotBlank()) {
                                 animateYoutubeTo(1f)
-                                onOpenInBrowser(target)
+                                onOpenInBrowser(cleanTarget)
                             }
                         },
                         onRecaptureStream = {
@@ -801,19 +853,74 @@ fun NativeYoutubePlayerOverlay(
                             }
                         },
                         onUpdateTags = onUpdateTags,
-                        onSelectPlaylistEpisode = { idx, epName, epUrl ->
-                            val nextIsHls = NativeStore.isHlsStreamUrl(epUrl)
-                            val updated = session.copy(
-                                streamUrl = epUrl,
-                                title = "${session.baseTitle} · $epName",
-                                episodeLabel = epName,
-                                episodeIndex = idx,
-                                isHls = nextIsHls,
-                                startPositionMs = 0L,
-                                enterNonce = System.currentTimeMillis(),
-                            )
-                            onUpdateSession(updated)
-                            detailDrawerOpen = false
+                        onSelectLineEpisode = { lineIdx, nextLineName, epIdx, epName, epUrl, lineEps ->
+                            val cleanUrl = epUrl.trim()
+                            if (cleanUrl.isEmpty() || resolvingEpUrl.isNotEmpty()) return@NativeDockedVideoDetailDrawer
+                            val nextPlaylistJson = NativeStore.buildPlaylistJson(lineEps)
+                            val switchWithResolvedUrl: (String, String) -> Unit = { directUrl, pageRef ->
+                                val nextIsHls = NativeStore.isHlsStreamUrl(directUrl)
+                                val base = session.baseTitle.ifBlank { session.title }
+                                if (session.historyKey.isNotBlank()) {
+                                    scope.launch(Dispatchers.IO) {
+                                        NativeStore.saveHistoryPlaylist(
+                                            context = context,
+                                            historyKey = session.historyKey,
+                                            playlistJson = nextPlaylistJson,
+                                            episodeIndex = epIdx,
+                                            baseTitle = base,
+                                            playLinesJson = session.playLinesJson,
+                                            activeLineIndex = lineIdx,
+                                        )
+                                        NativeStore.updateWatchProgress(
+                                            context = context,
+                                            itemKey = session.historyKey,
+                                            positionMs = 0L,
+                                            durationMs = 0L,
+                                            episodeLabel = epName,
+                                            streamUrl = directUrl,
+                                            isHls = nextIsHls,
+                                        )
+                                    }
+                                }
+                                val updated = session.copy(
+                                    streamUrl = directUrl,
+                                    pageUrl = pageRef.ifBlank { session.pageUrl },
+                                    title = "$base · $epName",
+                                    episodeLabel = epName,
+                                    playlistJson = nextPlaylistJson,
+                                    episodeIndex = epIdx,
+                                    activeLineIndex = lineIdx,
+                                    lineName = nextLineName,
+                                    isHls = nextIsHls,
+                                    startPositionMs = 0L,
+                                    enterNonce = System.currentTimeMillis(),
+                                )
+                                onUpdateSession(updated)
+                                detailDrawerOpen = false
+                            }
+                            if (NativeStore.isDirectMediaUrl(cleanUrl)) {
+                                switchWithResolvedUrl(cleanUrl, session.pageUrl)
+                            } else {
+                                resolvingEpUrl = cleanUrl
+                                scope.launch {
+                                    val resolved = withContext(Dispatchers.IO) {
+                                        NativeStore.resolveEpisodeStreamUrl(
+                                            epUrl = cleanUrl,
+                                            referer = session.detailUrl.ifBlank { session.pageUrl },
+                                            useProxy = session.useProxy,
+                                        )
+                                    }
+                                    resolvingEpUrl = ""
+                                    if (resolved.isNotBlank() && NativeStore.isDirectMediaUrl(resolved)) {
+                                        switchWithResolvedUrl(resolved, cleanUrl)
+                                    } else {
+                                        Toast.makeText(context, "未发现直链，已转浏览器打开该集", Toast.LENGTH_SHORT).show()
+                                        detailDrawerOpen = false
+                                        animateYoutubeTo(1f)
+                                        onOpenInBrowser(cleanUrl)
+                                    }
+                                }
+                            }
                         },
                     )
                 }
@@ -1654,6 +1761,40 @@ fun NativeYoutubePlayerOverlay(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
+                                    if (session.playLinesJson.isNotBlank() || session.playlistJson.isNotBlank()) {
+                                        Surface(
+                                            color = Color.White.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.clickable {
+                                                detailDrawerOpen = true
+                                                controlsVisible = false
+                                            },
+                                        ) {
+                                            Text(
+                                                text = session.lineName.ifBlank { "线路" }.take(6),
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color.White,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        color = if (videoSlices.isNotEmpty() || reelPlaying) Color(0x558B5CF6) else Color.White.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.clickable {
+                                            detailDrawerOpen = false
+                                            showSlicesSheet = true
+                                        },
+                                    ) {
+                                        Text(
+                                            text = if (videoSlices.isNotEmpty()) "切片(${videoSlices.size})" else "切片",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                        )
+                                    }
                                     val speedLabel = if (abs(currentPlaybackSpeed - 1.0f) < 0.01f) {
                                         "1.0x"
                                     } else {
@@ -1691,7 +1832,7 @@ fun NativeYoutubePlayerOverlay(
                                         modifier = Modifier.clickable { onOpenAsrSettings() },
                                     ) {
                                         Text(
-                                            text = "字幕设置",
+                                            text = "字幕",
                                             fontSize = 10.sp,
                                             color = Color.White,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1831,6 +1972,69 @@ fun NativeYoutubePlayerOverlay(
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             },
             onDismiss = { showExternalPicker = false },
+        )
+    }
+
+    // Lossless Video Slices & Smart Highlight Preview Reel Sheet
+    if (showSlicesSheet) {
+        val sliceHeaders = remember(session.referer, session.origin, session.userAgent, session.cookie) {
+            buildMap {
+                if (session.referer.isNotBlank()) put("Referer", session.referer)
+                if (session.origin.isNotBlank()) put("Origin", session.origin)
+                if (session.userAgent.isNotBlank()) put("User-Agent", session.userAgent)
+                if (session.cookie.isNotBlank()) put("Cookie", session.cookie)
+            }
+        }
+        NativeVideoSlicesAndReelSheet(
+            videoTitle = session.title.ifBlank { session.baseTitle },
+            streamUrl = session.streamUrl,
+            requestHeaders = sliceHeaders,
+            durationMs = durationMs,
+            positionMs = positionMs,
+            slices = videoSlices,
+            onAppendSlice = { slice ->
+                videoSlices = (videoSlices + slice).takeLast(36)
+            },
+            onClearSlices = { videoSlices = emptyList() },
+            previewReel = previewReel,
+            onPreviewReelChange = { previewReel = it },
+            reelPlaying = reelPlaying,
+            reelMuted = reelMuted,
+            reelSegmentIndex = reelSegmentIndex,
+            onStartReelPlayback = { idx ->
+                reelSavedVolume = if (exoPlayer.volume > 0f) exoPlayer.volume else 1f
+                reelSegmentIndex = idx
+                reelPlaying = true
+                showSlicesSheet = false
+            },
+            onToggleReelPause = {
+                if (reelPlaying) {
+                    exoPlayer.pause()
+                } else {
+                    exoPlayer.play()
+                }
+            },
+            onToggleReelMute = {
+                reelMuted = !reelMuted
+                exoPlayer.volume = if (reelMuted) 0f else reelSavedVolume
+            },
+            onStopReel = {
+                reelPlaying = false
+                exoPlayer.volume = if (isMuted) 0f else reelSavedVolume
+            },
+            onSeekToMs = { targetMs, _ ->
+                exoPlayer.seekTo(targetMs)
+                subtitleEngine.onSeek()
+                positionMs = targetMs
+                exoPlayer.play()
+            },
+            onToggleOrientation = {
+                val pos = max(0L, exoPlayer.currentPosition)
+                exoPlayer.pause()
+                showSlicesSheet = false
+                onOpenLandscapeFullscreen(session, pos)
+            },
+            onDismiss = { showSlicesSheet = false },
         )
     }
 }

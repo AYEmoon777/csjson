@@ -1776,7 +1776,7 @@ object NativeCloudSyncV2Engine {
                 context = context,
                 mode = mode,
                 workspacesArray = if (includeWorkspaces) parsedLegacy.optJSONArray("workspaces") else null,
-                memoryArray = if (includeMemory) parsedLegacy.optJSONArray("memoryRecords") else null,
+                memoryArray = if (includeMemory) NativeStore.extractMemoryArrayFromJsonObject(parsedLegacy) else null,
                 historyArray = if (includeHistory) parsedLegacy.optJSONArray("watchHistory") else null,
                 tagColorObj = if (includeHistory) parsedLegacy.optJSONObject("tagColorMap") else null,
             )
@@ -1817,7 +1817,7 @@ object NativeCloudSyncV2Engine {
         val memArr = if (includeMemory && !memRaw.isNullOrBlank()) {
             try {
                 val t = memRaw.trim()
-                if (t.startsWith("[")) JSONArray(t) else JSONObject(t).optJSONArray("records")
+                if (t.startsWith("[")) JSONArray(t) else NativeStore.extractMemoryArrayFromJsonObject(JSONObject(t))
             } catch (_: Throwable) {
                 null
             }
@@ -1984,12 +1984,12 @@ object NativeUnifiedBackupParserEngine {
                 if (skippedEmpty > 0) {
                     warnings.add("已跳过 $skippedEmpty 个空仓库条目")
                 }
-                val memArr = root.optJSONArray("memoryRecords") ?: root.optJSONArray("records") ?: root.optJSONArray("memory")
+                val memArr = NativeStore.extractMemoryArrayFromJsonObject(root)
                 val histArr = root.optJSONArray("watchHistory") ?: root.optJSONArray("history") ?: root.optJSONArray("items")
-                val tagObj = root.optJSONObject("tagColorMap")
-                val favArr = root.optJSONArray("favorites")
+                val tagObj = root.optJSONObject("tagColorMap") ?: root.optJSONObject("watchHistoryTagColors")
+                val favArr = root.optJSONArray("favorites") ?: root.optJSONArray("nativeFavorites")
                 val proxyObj = root.optJSONObject("proxyConfig") ?: root.optJSONObject("proxy")
-                val prefsObj = root.optJSONObject("playerPrefs")
+                val prefsObj = root.optJSONObject("playerPrefs") ?: root.optJSONObject("nativePlayerPrefs")
 
                 if (validWsArr.length() == 0 && (memArr?.length() ?: 0) == 0 && (histArr?.length() ?: 0) == 0 && (favArr?.length() ?: 0) == 0 && proxyObj == null && prefsObj == null) {
                     return Result.failure(IllegalArgumentException("备份中未包含有效仓库或数据模块"))
@@ -2047,33 +2047,34 @@ object NativeUnifiedBackupParserEngine {
                 )
             }
 
-            // Case D: Memory-only bundle ({ records: [...] })
-            if (root.has("records") && root.optJSONArray("records") != null) {
-                val arr = root.optJSONArray("records")!!
+            val memArr = NativeStore.extractMemoryArrayFromJsonObject(root)
+            val histArr = root.optJSONArray("watchHistory") ?: root.optJSONArray("history") ?: root.optJSONArray("items")
+            val favArr = root.optJSONArray("favorites") ?: root.optJSONArray("nativeFavorites")
+            val proxyObj = root.optJSONObject("proxyConfig") ?: root.optJSONObject("proxy")
+            val prefsObj = root.optJSONObject("playerPrefs") ?: root.optJSONObject("nativePlayerPrefs")
+            val tagObj = root.optJSONObject("tagColorMap") ?: root.optJSONObject("watchHistoryTagColors")
+
+            // Case D: Pure memory-only bundle (no history/favorites/proxy/prefs alongside it)
+            if (memArr != null && memArr.length() > 0 && (histArr?.length() ?: 0) == 0 && (favArr?.length() ?: 0) == 0 && proxyObj == null && prefsObj == null) {
                 warnings.add("已识别为网站记忆库备份，仅恢复记忆规则（不影响仓库）。")
-                return Result.success(NativeParsedBackupState.MemoryOnly(exportedAt, arr, warnings))
+                return Result.success(NativeParsedBackupState.MemoryOnly(exportedAt, memArr, warnings))
             }
 
-            // Case E: Watch history only bundle ({ items: [...] } or { watchHistory: [...] })
-            val histArr = root.optJSONArray("watchHistory") ?: root.optJSONArray("history") ?: root.optJSONArray("items")
-            if (histArr != null && histArr.length() > 0) {
+            // Case E: Pure watch history bundle
+            if (histArr != null && histArr.length() > 0 && (memArr?.length() ?: 0) == 0 && (favArr?.length() ?: 0) == 0 && proxyObj == null && prefsObj == null) {
                 warnings.add("已识别为观看历史独立备份。")
                 return Result.success(
                     NativeParsedBackupState.HistoryOnly(
                         exportedAt = exportedAt,
                         historyArray = histArr,
-                        tagColorObj = root.optJSONObject("tagColorMap"),
+                        tagColorObj = tagObj,
                         warnings = warnings,
                     )
                 )
             }
 
-            // Case F: Selective backup without workspaces array (only memory/history/favorites/proxy/prefs)
-            val memArr = root.optJSONArray("memoryRecords") ?: root.optJSONArray("memory")
-            val favArr = root.optJSONArray("favorites")
-            val proxyObj = root.optJSONObject("proxyConfig") ?: root.optJSONObject("proxy")
-            val prefsObj = root.optJSONObject("playerPrefs")
-            if ((memArr?.length() ?: 0) > 0 || (favArr?.length() ?: 0) > 0 || proxyObj != null || prefsObj != null) {
+            // Case F: Selective backup without workspaces array (memory + history/favorites/proxy/prefs)
+            if ((memArr?.length() ?: 0) > 0 || (histArr?.length() ?: 0) > 0 || (favArr?.length() ?: 0) > 0 || proxyObj != null || prefsObj != null) {
                 return Result.success(
                     NativeParsedBackupState.FullOrSelective(
                         formatLabel = "模块化选择备份",
@@ -2083,7 +2084,7 @@ object NativeUnifiedBackupParserEngine {
                         workspacesArray = JSONArray(),
                         memoryArray = memArr,
                         historyArray = histArr,
-                        tagColorObj = root.optJSONObject("tagColorMap"),
+                        tagColorObj = tagObj,
                         favoritesArray = favArr,
                         proxyObj = proxyObj,
                         playerPrefsObj = prefsObj,

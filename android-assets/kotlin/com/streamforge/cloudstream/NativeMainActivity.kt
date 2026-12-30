@@ -554,6 +554,12 @@ private fun NativeMainShell(
         episodeIndex: Int = -1,
         detailUrl: String = "",
         siteUrl: String = "",
+        playLinesJson: String = "",
+        activeLineIndex: Int = 0,
+        lineName: String = "",
+        plot: String = "",
+        releaseDate: String = "",
+        score: String = "",
     ) {
         val cleanStream = streamUrl.trim()
         val cleanPageUrl = pageUrl.trim()
@@ -576,14 +582,20 @@ private fun NativeMainShell(
                         useProxy = useProxy,
                         detailUrl = cleanDetailUrl,
                         siteUrl = cleanSiteUrl,
+                        plot = plot,
+                        releaseDate = releaseDate,
+                        score = score,
+                        lineName = lineName,
                     )
-                    if (playlistJson.isNotBlank()) {
+                    if (playlistJson.isNotBlank() || playLinesJson.isNotBlank()) {
                         NativeStore.saveHistoryPlaylist(
                             context = context,
                             historyKey = rec.first,
                             playlistJson = playlistJson,
                             episodeIndex = episodeIndex,
                             baseTitle = title,
+                            playLinesJson = playLinesJson,
+                            activeLineIndex = activeLineIndex,
                         )
                     }
                     Triple(rec.first, rec.second, NativeStore.getSavedPlaylistSummaryMap(context))
@@ -625,6 +637,12 @@ private fun NativeMainShell(
                     episodeLabel = episodeLabel,
                     playlistJson = playlistJson,
                     episodeIndex = episodeIndex,
+                    playLinesJson = playLinesJson,
+                    activeLineIndex = activeLineIndex,
+                    lineName = lineName.ifBlank { savedItem?.rawJson?.optString("lineName", "").orEmpty() },
+                    plot = plot.ifBlank { savedItem?.rawJson?.optString("plot", "").orEmpty() },
+                    releaseDate = releaseDate.ifBlank { savedItem?.rawJson?.optString("releaseDate", "").orEmpty() },
+                    score = score.ifBlank { savedItem?.rawJson?.optString("score", "").orEmpty() },
                     originTabName = activeTab.name,
                     minimized = false,
                     enterNonce = System.currentTimeMillis(),
@@ -641,6 +659,13 @@ private fun NativeMainShell(
         useProxy: Boolean,
     ) {
         val playlistJson = NativeStore.buildPlaylistJson(lineEpisodes)
+        val playLinesJson = NativeStore.buildPlayLinesJson(item.playLines)
+        val matchedLineIdx = item.playLines.indexOfFirst { line ->
+            line.episodes === lineEpisodes ||
+                (line.episodes.size == lineEpisodes.size &&
+                    line.episodes.getOrNull(epIndex)?.url == episode.url)
+        }.coerceAtLeast(0)
+        val matchedLineName = item.playLines.getOrNull(matchedLineIdx)?.lineName.orEmpty()
         val rawEpUrl = episode.url.trim()
         val realPlayPageUrl = rawEpUrl.takeIf { it.isNotEmpty() && !NativeStore.isDirectMediaUrl(it) }.orEmpty()
         val realDetailUrl = item.detailUrl.trim().ifBlank { realPlayPageUrl }
@@ -661,6 +686,12 @@ private fun NativeMainShell(
                 episodeIndex = epIndex,
                 detailUrl = realDetailUrl,
                 siteUrl = effectiveSiteUrl,
+                playLinesJson = playLinesJson,
+                activeLineIndex = matchedLineIdx,
+                lineName = matchedLineName,
+                plot = item.plot,
+                releaseDate = item.releaseDate,
+                score = item.score,
             )
         } else {
             Toast.makeText(context, "正在自动解析播放流...", Toast.LENGTH_SHORT).show()
@@ -686,6 +717,12 @@ private fun NativeMainShell(
                         episodeIndex = epIndex,
                         detailUrl = realDetailUrl,
                         siteUrl = effectiveSiteUrl,
+                        playLinesJson = playLinesJson,
+                        activeLineIndex = matchedLineIdx,
+                        lineName = matchedLineName,
+                        plot = item.plot,
+                        releaseDate = item.releaseDate,
+                        score = item.score,
                     )
                 } else {
                     Toast.makeText(context, "未发现直链，已转原生浏览器嗅探", Toast.LENGTH_SHORT).show()
@@ -890,6 +927,10 @@ private fun NativeMainShell(
                 } else {
                     (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L)
                 }
+                val resumedLines = NativeStore.parseVodPlayLinesJson(savedPlaylist?.playLinesJson.orEmpty())
+                val resumedLineIdx = savedPlaylist?.activeLineIndex ?: 0
+                val resumedLineName = item.rawJson.optString("lineName", "")
+                    .ifBlank { resumedLines.getOrNull(resumedLineIdx)?.lineName.orEmpty() }
                 youtubeSession = NativeYoutubePlayerSession(
                     historyKey = item.key,
                     title = displayTitle.ifBlank { "原生播放" },
@@ -909,6 +950,12 @@ private fun NativeMainShell(
                     episodeLabel = item.episodeLabel,
                     playlistJson = savedPlaylist?.playlistJson.orEmpty(),
                     episodeIndex = savedPlaylist?.episodeIndex ?: -1,
+                    playLinesJson = savedPlaylist?.playLinesJson.orEmpty(),
+                    activeLineIndex = resumedLineIdx,
+                    lineName = resumedLineName,
+                    plot = item.rawJson.optString("plot", ""),
+                    releaseDate = item.rawJson.optString("releaseDate", ""),
+                    score = item.rawJson.optString("score", ""),
                     originTabName = activeTab.name,
                     minimized = false,
                     enterNonce = System.currentTimeMillis(),
@@ -963,6 +1010,9 @@ private fun NativeMainShell(
                     userAgent = item.userAgent,
                 )
                 val baseTitle = savedPlaylist.baseTitle.ifBlank { item.title }
+                val nextLines = NativeStore.parseVodPlayLinesJson(savedPlaylist.playLinesJson)
+                val nextLineName = item.rawJson.optString("lineName", "")
+                    .ifBlank { nextLines.getOrNull(savedPlaylist.activeLineIndex)?.lineName.orEmpty() }
                 youtubeSession = NativeYoutubePlayerSession(
                     historyKey = item.key,
                     title = "$baseTitle · $nextName",
@@ -982,6 +1032,12 @@ private fun NativeMainShell(
                     episodeLabel = nextName,
                     playlistJson = savedPlaylist.playlistJson,
                     episodeIndex = nextIdx,
+                    playLinesJson = savedPlaylist.playLinesJson,
+                    activeLineIndex = savedPlaylist.activeLineIndex,
+                    lineName = nextLineName,
+                    plot = item.rawJson.optString("plot", ""),
+                    releaseDate = item.rawJson.optString("releaseDate", ""),
+                    score = item.rawJson.optString("score", ""),
                     originTabName = activeTab.name,
                     minimized = false,
                     enterNonce = System.currentTimeMillis(),
@@ -4300,7 +4356,11 @@ private fun NativeMemoryAndHistoryScreen(
         snapshot.memoryRecords.count { it.searchVerified && it.playableVerified }
     }
     val context = LocalContext.current
-    var mode by remember { mutableStateOf(0) } // 0=history, 1=favorites, 2=memory
+    var mode by remember {
+        mutableStateOf(
+            if (snapshot.watchHistory.isEmpty() && snapshot.memoryRecords.isNotEmpty()) 2 else 0
+        )
+    } // 0=history, 1=favorites, 2=memory
     var historyQuery by remember { mutableStateOf("") }
     var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed, 3=hls, 4=playlist
     var historySortMode by remember { mutableStateOf(0) } // 0=recent, 1=progress, 2=title

@@ -346,6 +346,45 @@ fun NativeGitHubPublishAndMonitorDialog(
                             }
                         }
 
+                        if (verifiedUser == null) {
+                            val quickWay1Href = when {
+                                deviceSession != null -> deviceSession!!.prefillUri
+                                clientId.trim().isNotEmpty() -> NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL
+                                else -> NativeGitHubDirectPublisherEngine.OAUTH_APPS_URL
+                            }
+                            val quickWay1Text = when {
+                                deviceSession != null -> "方式 1：打开 GitHub 填码"
+                                clientId.trim().isNotEmpty() -> "方式 1：打开 GitHub 授权页"
+                                else -> "方式 1：获取 Client ID"
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        deviceSession?.let { uiCopyText(context, "8位授权码", it.cleanCode) }
+                                        uiOpenBrowserUrl(context, quickWay1Href)
+                                    },
+                                    shape = RoundedCornerShape(7.dp),
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(32.dp),
+                                ) {
+                                    Text(quickWay1Text, fontSize = 10.sp, color = StreamForgeLightColors.Blue700, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = { uiOpenBrowserUrl(context, NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL) },
+                                    shape = RoundedCornerShape(7.dp),
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.weight(1f).height(32.dp),
+                                ) {
+                                    Text("方式 2：一键生成 PAT", fontSize = 10.sp, color = StreamForgeLightColors.Slate800, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+
                         // Device flow quick login
                         Row(
                             modifier = Modifier.fillMaxWidth(),

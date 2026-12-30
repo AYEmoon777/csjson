@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -82,8 +85,8 @@ import kotlin.math.roundToInt
 
 /**
  * Exact Compose port of Web `VideoTitleInfoCard.tsx`:
- * - Crisp white 54dp min-height strip flush beneath the top-docked player.
- * - Optional indigo episode badge + 2-line bold title + rotating chevron circle.
+ * - Crisp white 52dp min-height strip flush beneath the top-docked player.
+ * - Inline indigo episode badge + 2-line compact bold title + rotating chevron circle.
  * - Tapping opens the unified docked VideoDetailDrawer.
  * - Pulling down > 18dp vertically smoothly drives Portrait Fullscreen without stealing taps.
  */
@@ -114,6 +117,7 @@ fun NativeVideoTitleInfoCard(
         color = StreamForgeLightColors.White,
         modifier = modifier
             .fillMaxWidth()
+            .defaultMinSize(minHeight = 52.dp)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -164,42 +168,50 @@ fun NativeVideoTitleInfoCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Top,
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    if (episodeBadge.isNotBlank()) {
-                        Surface(
-                            color = Color(0xFF4F46E5),
-                            shape = RoundedCornerShape(4.dp),
-                        ) {
-                            Text(
-                                text = episodeBadge,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = FontFamily.Monospace,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (episodeBadge.isNotBlank()) {
+                            Surface(
+                                color = Color(0xFF4F46E5),
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = episodeBadge,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                )
+                            }
                         }
+                        Text(
+                            text = title.ifBlank { "正在播放" },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            lineHeight = 19.sp,
+                            color = StreamForgeLightColors.Slate900,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    Text(
-                        text = title.ifBlank { "正在播放" },
-                        fontSize = 14.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        lineHeight = 19.5.sp,
-                        color = StreamForgeLightColors.Slate900,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                     if (subtitleMeta.isNotBlank()) {
                         Text(
                             text = subtitleMeta,
-                            fontSize = 11.sp,
+                            fontSize = 10.5.sp,
                             color = StreamForgeLightColors.Slate500,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -207,12 +219,9 @@ fun NativeVideoTitleInfoCard(
                     }
                 }
                 Surface(
-                    color = StreamForgeLightColors.Slate50,
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                    color = StreamForgeLightColors.Slate100,
                     shape = CircleShape,
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .size(28.dp),
+                    modifier = Modifier.size(28.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -231,9 +240,17 @@ fun NativeVideoTitleInfoCard(
     }
 }
 
+private data class DrawerGroupedLink(
+    val key: String,
+    val label: String,
+    val value: String,
+    val canOpenBrowser: Boolean = false,
+)
+
 /**
  * Unified docked VideoDetailDrawer anchored flush to the top-docked player's bottom edge
- * (1:1 port of Web docked `VideoDetailDrawer.tsx` with drag-halfway-to-dismiss).
+ * (1:1 port of Web docked `VideoDetailDrawer.tsx` with 3-col metrics, multi-line 线路 switcher,
+ * lossless slice/reel trigger, stream diagnostics, plot/tags, and grouped 连接 links).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -246,37 +263,117 @@ fun NativeDockedVideoDetailDrawer(
     videoWidth: Int,
     videoHeight: Int,
     regionHeightDp: Float,
+    sliceCount: Int = 0,
+    resolvingEpUrl: String = "",
     onClose: () -> Unit,
     onReplayFromStart: () -> Unit,
     onOpenLandscapeFullscreen: () -> Unit,
+    onOpenSlicesSheet: () -> Unit,
     onMinimize: () -> Unit,
     onOpenExternalPlayer: () -> Unit,
-    onOpenInBrowser: () -> Unit,
+    onOpenInBrowser: (String) -> Unit,
     onRecaptureStream: () -> Unit,
     onUpdateTags: (String, List<String>) -> Unit,
-    onSelectPlaylistEpisode: (Int, String, String) -> Unit,
+    onSelectLineEpisode: (lineIdx: Int, lineName: String, epIdx: Int, epName: String, epUrl: String, lineEpisodes: List<NativeVodEpisode>) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val dragOffsetDp = remember { Animatable(0f) }
     var newTagInput by remember { mutableStateOf("") }
+    var copiedLinkKey by remember { mutableStateOf<String?>(null) }
 
-    val parsedEpisodes = remember(session.playlistJson) {
-        parseYoutubePlaylistEpisodes(session.playlistJson)
+    val playLines = remember(session.playLinesJson, session.playlistJson, session.lineName) {
+        val parsedLines = NativeStore.parseVodPlayLinesJson(session.playLinesJson)
+        if (parsedLines.isNotEmpty()) {
+            parsedLines
+        } else {
+            val fallbackEps = parseYoutubePlaylistEpisodes(session.playlistJson).map { (name, url) ->
+                NativeVodEpisode(name = name, url = url, isHls = NativeStore.isHlsStreamUrl(url))
+            }
+            if (fallbackEps.isNotEmpty()) {
+                listOf(
+                    NativeVodPlayLine(
+                        lineName = session.lineName.ifBlank { "默认播放线" },
+                        episodes = fallbackEps,
+                        hasDirectStream = fallbackEps.any { NativeStore.isDirectMediaUrl(it.url) },
+                    )
+                )
+            } else {
+                emptyList()
+            }
+        }
     }
-    val currentTags = remember(historyItem?.tags) {
-        historyItem?.tags.orEmpty()
+
+    var selectedLineIdx by remember(session.playLinesJson, session.activeLineIndex) {
+        mutableIntStateOf(
+            if (playLines.isEmpty()) 0 else session.activeLineIndex.coerceIn(0, playLines.lastIndex)
+        )
+    }
+
+    val currentTags = remember(historyItem?.tags) { historyItem?.tags.orEmpty() }
+    val linkAnalysis = remember(session.streamUrl, session.referer, session.cookie) {
+        if (session.streamUrl.isNotBlank()) {
+            NativeVideoSpecsAndProfileEngine.analyzeStreamLink(
+                streamUrl = session.streamUrl,
+                referer = session.referer,
+                cookie = session.cookie,
+            )
+        } else null
     }
     val ratioText = remember(videoWidth, videoHeight) {
         NativeYoutubeGeometry.formatAspectRatioLabel(videoWidth, videoHeight)
     }
     val resLabel = remember(videoWidth, videoHeight, historyItem?.resolutionLabel) {
         when {
-            videoWidth > 0 && videoHeight > 0 -> "${videoWidth}×${videoHeight}"
+            videoWidth > 16 && videoHeight > 16 -> "${videoWidth}×${videoHeight}"
             !historyItem?.resolutionLabel.isNullOrBlank() -> historyItem?.resolutionLabel.orEmpty()
             else -> ""
         }
+    }
+    val pageTarget = remember(session.pageUrl, session.detailUrl) {
+        session.pageUrl.trim().ifBlank { session.detailUrl.trim() }
+    }
+    val siteHost = remember(pageTarget, session.referer, session.streamUrl) {
+        NativeStore.extractHost(pageTarget.ifBlank { session.referer }.ifBlank { session.streamUrl })
+    }
+    val pct = remember(positionMs, durationMs, historyItem?.completed) {
+        when {
+            historyItem?.completed == true -> 100
+            durationMs > 0L -> ((positionMs.toFloat() / durationMs.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
+            else -> ((historyItem?.progressRatio ?: 0.0) * 100.0).roundToInt().coerceIn(0, 100)
+        }
+    }
+    val effectiveDurMs = remember(durationMs, historyItem?.durationSeconds) {
+        if (durationMs > 0L) durationMs else ((historyItem?.durationSeconds ?: 0.0) * 1000.0).toLong()
+    }
+    val remainingMs = max(0L, effectiveDurMs - positionMs)
+
+    val groupedLinks = remember(session.streamUrl, session.pageUrl, session.detailUrl, session.referer, session.origin) {
+        val list = ArrayList<DrawerGroupedLink>(5)
+        val cleanStream = session.streamUrl.trim()
+        val cleanPage = session.pageUrl.trim()
+        val cleanDetail = session.detailUrl.trim()
+        val cleanRef = session.referer.trim()
+        val originBase = session.origin.trim().ifBlank {
+            NativeStore.extractOriginUrl(cleanPage.ifBlank { cleanDetail }.ifBlank { cleanRef })
+        }
+        if (cleanStream.isNotEmpty()) {
+            list.add(DrawerGroupedLink("stream", "视频直链", cleanStream, canOpenBrowser = false))
+        }
+        if (cleanPage.isNotEmpty()) {
+            list.add(DrawerGroupedLink("page", "播放页", cleanPage, canOpenBrowser = true))
+        }
+        if (cleanDetail.isNotEmpty() && cleanDetail != cleanPage) {
+            list.add(DrawerGroupedLink("detail", "详情页", cleanDetail, canOpenBrowser = true))
+        }
+        if (cleanRef.isNotEmpty() && cleanRef != cleanPage && cleanRef != cleanDetail) {
+            list.add(DrawerGroupedLink("referer", "Referer", cleanRef, canOpenBrowser = false))
+        }
+        if (originBase.isNotEmpty() && originBase != cleanPage && originBase != cleanDetail) {
+            list.add(DrawerGroupedLink("origin", "源站主页", originBase, canOpenBrowser = true))
+        }
+        list
     }
 
     LaunchedEffect(Unit) {
@@ -330,17 +427,17 @@ fun NativeDockedVideoDetailDrawer(
                             },
                         )
                     }
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterHorizontally)
-                        .width(38.dp)
-                        .height(4.dp)
+                        .width(36.dp)
+                        .height(3.5.dp)
                         .clip(CircleShape)
                         .background(StreamForgeLightColors.Slate300),
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(5.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -348,7 +445,7 @@ fun NativeDockedVideoDetailDrawer(
                 ) {
                     Text(
                         text = "视频详情",
-                        fontSize = 14.sp,
+                        fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = StreamForgeLightColors.Slate900,
                     )
@@ -357,7 +454,7 @@ fun NativeDockedVideoDetailDrawer(
                         contentDescription = "关闭视频详情",
                         tint = StreamForgeLightColors.Slate500,
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(18.dp)
                             .clickable { onClose() },
                     )
                 }
@@ -370,49 +467,260 @@ fun NativeDockedVideoDetailDrawer(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                // Full title + metadata badges
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                // 1. Title Hero + Compact Pills (matching Web VideoDetailDrawer L920-987)
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = session.title.ifBlank { session.baseTitle },
-                        fontSize = 15.5.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.Bold,
-                        lineHeight = 21.sp,
+                        lineHeight = 20.sp,
                         color = StreamForgeLightColors.Slate900,
                     )
+                    val siteSubtitle = remember(session.siteName, siteHost, historyItem?.lastWatchedAt) {
+                        buildList {
+                            val siteTxt = when {
+                                session.siteName.isNotBlank() && siteHost.isNotBlank() && !siteHost.contains(session.siteName, true) ->
+                                    "${session.siteName} ($siteHost)"
+                                session.siteName.isNotBlank() -> session.siteName
+                                siteHost.isNotBlank() -> siteHost
+                                else -> ""
+                            }
+                            if (siteTxt.isNotEmpty()) add(siteTxt)
+                            val rel = historyItem?.lastWatchedAt?.trim().orEmpty()
+                            if (rel.isNotEmpty()) add("最近 $rel")
+                        }.joinToString(" · ")
+                    }
+                    if (siteSubtitle.isNotBlank()) {
+                        Text(
+                            text = siteSubtitle,
+                            fontSize = 11.sp,
+                            color = StreamForgeLightColors.Slate500,
+                        )
+                    }
                     FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        if (session.siteName.isNotBlank()) {
-                            DetailMetaChip(session.siteName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700)
-                        }
+                        DetailMetaChip(
+                            text = if (historyItem?.completed == true) "已看完" else if (effectiveDurMs > 0L) "进度 $pct%" else "播放中",
+                            bg = if (historyItem?.completed == true) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Blue50,
+                            fg = if (historyItem?.completed == true) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue700,
+                        )
                         if (session.episodeLabel.isNotBlank()) {
                             DetailMetaChip(session.episodeLabel, Color(0xFFEEF2FF), Color(0xFF4338CA))
                         }
-                        DetailMetaChip(
-                            if (session.isHls) "HLS" else "MP4",
-                            StreamForgeLightColors.Slate100,
-                            StreamForgeLightColors.Slate700,
-                        )
+                        val activeLineBadge = session.lineName.ifBlank {
+                            playLines.getOrNull(selectedLineIdx)?.lineName.orEmpty()
+                        }
+                        if (activeLineBadge.isNotBlank()) {
+                            DetailMetaChip(activeLineBadge, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700)
+                        }
                         if (resLabel.isNotBlank()) {
                             DetailMetaChip(
-                                if (ratioText.isNotBlank()) "$resLabel · $ratioText" else resLabel,
-                                StreamForgeLightColors.Emerald50,
-                                StreamForgeLightColors.Emerald700,
+                                text = if (ratioText.isNotBlank()) "$resLabel · $ratioText" else resLabel,
+                                bg = StreamForgeLightColors.Slate100,
+                                fg = StreamForgeLightColors.Slate700,
                             )
                         }
+                        DetailMetaChip(
+                            text = if (session.isHls) "HLS" else "MP4",
+                            bg = StreamForgeLightColors.Slate100,
+                            fg = StreamForgeLightColors.Slate700,
+                        )
+                        if (linkAnalysis != null) {
+                            val linkBg = when (linkAnalysis.type) {
+                                "static_direct" -> StreamForgeLightColors.Emerald50
+                                "header_or_cookie" -> Color(0xFFF0F9FF)
+                                else -> StreamForgeLightColors.Amber50
+                            }
+                            val linkFg = when (linkAnalysis.type) {
+                                "static_direct" -> StreamForgeLightColors.Emerald700
+                                "header_or_cookie" -> Color(0xFF0369A1)
+                                else -> StreamForgeLightColors.Amber700
+                            }
+                            DetailMetaChip(linkAnalysis.label, linkBg, linkFg)
+                        }
                         if (session.useProxy) {
-                            DetailMetaChip("SOCKS5 代理", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700)
+                            DetailMetaChip("SOCKS5 代理", Color(0xFFF5F3FF), Color(0xFF6D28D9))
+                        }
+                        if (session.score.isNotBlank()) {
+                            DetailMetaChip("★ ${session.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700)
                         }
                     }
                 }
 
-                // Live progress summary bar
-                if (durationMs > 0L) {
-                    val pct = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+                // 2. Key 3-Column Metrics Strip (matching Web L990-1012)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    DetailMetricCard(
+                        value = if (effectiveDurMs > 0L) "$pct%" else "--",
+                        label = "观看进度",
+                        modifier = Modifier.weight(1f),
+                    )
+                    DetailMetricCard(
+                        value = "${max(1, historyItem?.watchCount ?: 1)}",
+                        label = "累计观看",
+                        modifier = Modifier.weight(1f),
+                    )
+                    DetailMetricCard(
+                        value = resLabel.ifBlank { if (session.isHls) "HLS" else "MP4" },
+                        label = "视频规格",
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                // 3. Slim Progress Bar + Time Markers (matching Web L1016-1042)
+                if (effectiveDurMs > 0L) {
+                    val barRatio = (positionMs.toFloat() / effectiveDurMs.toFloat()).coerceIn(0f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(CircleShape)
+                                .background(StreamForgeLightColors.Slate100),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(max(if (positionMs > 0L) 0.03f else 0f, barRatio))
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (historyItem?.completed == true) StreamForgeLightColors.Emerald600
+                                        else StreamForgeLightColors.Blue600
+                                    ),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = formatYtTime(positionMs),
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Slate800,
+                            )
+                            if (remainingMs > 1000L && historyItem?.completed != true) {
+                                Text(
+                                    text = "剩余 ${formatYtTime(remainingMs)}",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Slate400,
+                                )
+                            }
+                            Text(
+                                text = formatYtTime(effectiveDurMs),
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = StreamForgeLightColors.Slate500,
+                            )
+                        }
+                    }
+                }
+
+                // 4. Compact Quick Actions Row (incl. 无损切片 / 精华短片 preview!)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Button(
+                        onClick = onOpenLandscapeFullscreen,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(StreamForgeIcons.Maximize2, contentDescription = null, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("横屏全屏", fontSize = 11.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenSlicesSheet,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFFC7D2FE)),
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = Color(0xFFEEF2FF)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(StreamForgeIcons.Layers, contentDescription = null, tint = Color(0xFF4338CA), modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (sliceCount > 0) "切片/高光 ($sliceCount)" else "无损切片/高光",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color(0xFF4338CA),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onReplayFromStart,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(StreamForgeIcons.RefreshCw, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.5.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("从头播", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenExternalPlayer,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(StreamForgeIcons.ExternalLink, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.5.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("外部播", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                    if (pageTarget.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onOpenInBrowser(pageTarget) },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Icon(StreamForgeIcons.Globe, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.5.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("原网页", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                        }
+                        OutlinedButton(
+                            onClick = onRecaptureStream,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Amber200),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text("重抓直链", fontSize = 11.sp, color = StreamForgeLightColors.Amber700)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onClose()
+                            onMinimize()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Icon(StreamForgeIcons.ChevronDown, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.5.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("收起小窗", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                    }
+                }
+
+                // 5. Multi-Line 线路 & Episode Switcher (exact parity with Web SeriesEpisodePanel inside Drawer)
+                if (playLines.isNotEmpty()) {
+                    val safeLineIdx = selectedLineIdx.coerceIn(0, playLines.lastIndex)
+                    val activeLine = playLines[safeLineIdx]
                     Surface(
                         color = StreamForgeLightColors.Slate50,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -421,262 +729,415 @@ fun NativeDockedVideoDetailDrawer(
                     ) {
                         Column(
                             modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(
-                                    text = "播放进度 ${(pct * 100f).roundToInt()}%",
+                                    text = "播放线路与选集 (${playLines.size} 条线路 · ${activeLine.episodes.size} 集)",
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = StreamForgeLightColors.Slate700,
+                                    color = StreamForgeLightColors.Slate800,
                                 )
-                                Text(
-                                    text = "${formatYtTime(positionMs)} / ${formatYtTime(durationMs)}",
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = StreamForgeLightColors.Slate500,
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(StreamForgeLightColors.Slate200),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(pct)
-                                        .fillMaxHeight()
-                                        .background(StreamForgeLightColors.Blue600),
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Quick Action Row (1:1 parity with Web VideoDetailDrawer)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onOpenLandscapeFullscreen,
-                        shape = RoundedCornerShape(9.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(StreamForgeIcons.Maximize2, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("横屏全屏", fontSize = 12.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onReplayFromStart,
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                    ) {
-                        Icon(StreamForgeIcons.RefreshCw, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("从头播放", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
-                    }
-                    OutlinedButton(
-                        onClick = onOpenExternalPlayer,
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                    ) {
-                        Icon(StreamForgeIcons.ExternalLink, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("外部播放器", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
-                    }
-                    if (session.pageUrl.isNotBlank() || session.detailUrl.isNotBlank()) {
-                        OutlinedButton(
-                            onClick = onOpenInBrowser,
-                            shape = RoundedCornerShape(9.dp),
-                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                        ) {
-                            Icon(StreamForgeIcons.Globe, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(5.dp))
-                            Text("内置浏览器", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
-                        }
-                        OutlinedButton(
-                            onClick = onRecaptureStream,
-                            shape = RoundedCornerShape(9.dp),
-                            border = BorderStroke(1.dp, StreamForgeLightColors.Amber200),
-                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                        ) {
-                            Text("重抓直链", fontSize = 12.sp, color = StreamForgeLightColors.Amber700)
-                        }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("stream_url", session.streamUrl))
-                            Toast.makeText(context, "已复制视频直链", Toast.LENGTH_SHORT).show()
-                        },
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                    ) {
-                        Icon(StreamForgeIcons.Copy, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("复制直链", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onClose()
-                            onMinimize()
-                        },
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
-                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 8.dp),
-                    ) {
-                        Icon(StreamForgeIcons.ChevronDown, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("收起小窗", fontSize = 12.sp, color = StreamForgeLightColors.Slate700)
-                    }
-                }
-
-                // Multi-Episode Switcher (when playlist is available)
-                if (parsedEpisodes.size > 1) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "选集切换 (${parsedEpisodes.size} 集)",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = StreamForgeLightColors.Slate800,
-                        )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            parsedEpisodes.forEachIndexed { idx, ep ->
-                                val active = idx == session.episodeIndex ||
-                                    (session.episodeIndex < 0 && ep.second == session.streamUrl)
-                                Surface(
-                                    color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate100,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
-                                    ),
-                                    shape = RoundedCornerShape(8.dp),
-                                    modifier = Modifier.clickable {
-                                        onSelectPlaylistEpisode(idx, ep.first, ep.second)
-                                    },
-                                ) {
+                                if (resolvingEpUrl.isNotBlank()) {
                                     Text(
-                                        text = ep.first,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = if (active) Color.White else StreamForgeLightColors.Slate700,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        text = "解析直链中...",
+                                        fontSize = 10.5.sp,
+                                        color = StreamForgeLightColors.Blue600,
+                                        fontWeight = FontWeight.Medium,
                                     )
                                 }
                             }
-                        }
-                    }
-                }
 
-                // Tag Management (when linked to a watch history item)
-                if (historyItem != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "影片标签",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = StreamForgeLightColors.Slate800,
-                        )
-                        if (currentTags.isNotEmpty()) {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                currentTags.forEach { tag ->
-                                    val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
-                                    Surface(
-                                        color = palette.pillBg,
-                                        border = BorderStroke(1.dp, palette.pillBorder),
-                                        shape = RoundedCornerShape(7.dp),
-                                        modifier = Modifier.clickable {
-                                            val next = currentTags.filterNot { it.equals(tag, ignoreCase = true) }
-                                            onUpdateTags(historyItem.key, next)
-                                        },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            if (playLines.size > 1 || activeLine.lineName.isNotBlank()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    playLines.forEachIndexed { lIdx, line ->
+                                        val isLineSelected = lIdx == safeLineIdx
+                                        Surface(
+                                            color = if (isLineSelected) StreamForgeLightColors.Slate900 else StreamForgeLightColors.White,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isLineSelected) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate200,
+                                            ),
+                                            shape = RoundedCornerShape(7.dp),
+                                            modifier = Modifier.clickable { selectedLineIdx = lIdx },
                                         ) {
-                                            Text(tag, fontSize = 11.sp, color = palette.pillFg, fontWeight = FontWeight.Medium)
-                                            Icon(
-                                                imageVector = StreamForgeIcons.Close,
-                                                contentDescription = "移除标签",
-                                                tint = palette.pillFg,
-                                                modifier = Modifier.size(11.dp),
+                                            Text(
+                                                text = buildString {
+                                                    append(line.lineName.ifBlank { "线路 ${lIdx + 1}" })
+                                                    append(" (${line.episodes.size})")
+                                                    if (line.hasDirectStream) append(" · 直链")
+                                                },
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isLineSelected) Color.White else StreamForgeLightColors.Slate700,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeLine.episodes.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    activeLine.episodes.forEachIndexed { epIdx, ep ->
+                                        val isEpActive = (ep.url.isNotBlank() && ep.url == session.streamUrl) ||
+                                            (ep.url.isNotBlank() && ep.url == session.pageUrl) ||
+                                            (safeLineIdx == session.activeLineIndex && epIdx == session.episodeIndex)
+                                        val isBusy = resolvingEpUrl.isNotBlank() && resolvingEpUrl == ep.url
+                                        Surface(
+                                            color = when {
+                                                isEpActive -> StreamForgeLightColors.Blue600
+                                                isBusy -> StreamForgeLightColors.Blue50
+                                                else -> StreamForgeLightColors.White
+                                            },
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isEpActive || isBusy) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                                            ),
+                                            shape = RoundedCornerShape(7.dp),
+                                            modifier = Modifier.clickable(enabled = resolvingEpUrl.isBlank()) {
+                                                onSelectLineEpisode(
+                                                    safeLineIdx,
+                                                    activeLine.lineName.ifBlank { "线路 ${safeLineIdx + 1}" },
+                                                    epIdx,
+                                                    ep.name,
+                                                    ep.url,
+                                                    activeLine.episodes,
+                                                )
+                                            },
+                                        ) {
+                                            Text(
+                                                text = if (isBusy) "${ep.name}..." else ep.name,
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isEpActive) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (isEpActive) Color.White else StreamForgeLightColors.Slate700,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                             )
                                         }
                                     }
                                 }
                             }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    }
+                }
+
+                // 6. Colored Category Tags
+                if (historyItem != null) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
                         ) {
-                            OutlinedTextField(
-                                value = newTagInput,
-                                onValueChange = { newTagInput = it },
-                                placeholder = { Text("添加自定义标签...", fontSize = 12.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = {
-                                    val clean = newTagInput.trim()
-                                    if (clean.isNotEmpty() && currentTags.none { it.equals(clean, ignoreCase = true) }) {
-                                        onUpdateTags(historyItem.key, currentTags + clean)
-                                        newTagInput = ""
-                                    }
-                                },
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text("添加", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text("分类标签", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate800)
+                                Text("同名称自动同色", fontSize = 10.sp, color = StreamForgeLightColors.Slate400)
+                            }
+                            if (currentTags.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    currentTags.forEach { tag ->
+                                        val palette = NativeStore.resolveTagColorPalette(tag, tagColorMap)
+                                        Surface(
+                                            color = palette.pillBg,
+                                            border = BorderStroke(1.dp, palette.pillBorder),
+                                            shape = RoundedCornerShape(999.dp),
+                                            modifier = Modifier.clickable {
+                                                val next = currentTags.filterNot { it.equals(tag, ignoreCase = true) }
+                                                onUpdateTags(historyItem.key, next)
+                                            },
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Text(tag, fontSize = 10.5.sp, color = palette.pillFg, fontWeight = FontWeight.Medium)
+                                                Icon(
+                                                    imageVector = StreamForgeIcons.Close,
+                                                    contentDescription = "移除标签",
+                                                    tint = palette.pillFg,
+                                                    modifier = Modifier.size(10.dp),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = newTagInput,
+                                    onValueChange = { newTagInput = it },
+                                    placeholder = { Text("输入自定义标签名...", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = {
+                                        val clean = newTagInput.trim()
+                                        if (clean.isNotEmpty() && currentTags.none { it.equals(clean, ignoreCase = true) }) {
+                                            onUpdateTags(historyItem.key, currentTags + clean)
+                                            newTagInput = ""
+                                        }
+                                    },
+                                    enabled = newTagInput.trim().isNotEmpty(),
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(34.dp),
+                                ) {
+                                    Text("添加", fontSize = 11.sp)
+                                }
                             }
                         }
                     }
                 }
 
-                // Stream URL inspect block
+                // 7. Structured Metadata & Synopsis Panel (matching Web L1138-1210)
                 Surface(
                     color = StreamForgeLightColors.Slate50,
                     border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
-                    shape = RoundedCornerShape(9.dp),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("当前播放直链", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate500)
-                        Text(
-                            text = session.streamUrl,
-                            fontSize = 10.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = StreamForgeLightColors.Slate700,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        val lineText = listOfNotNull(
+                            session.episodeLabel.takeIf { it.isNotBlank() },
+                            session.lineName.takeIf { it.isNotBlank() } ?: playLines.getOrNull(selectedLineIdx)?.lineName?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        if (lineText.isNotBlank()) {
+                            DetailMetaRow("剧集 / 线路", lineText)
+                        }
+                        val specText = listOfNotNull(
+                            resLabel.takeIf { it.isNotBlank() },
+                            if (session.isHls) "HLS" else "MP4",
+                            if (session.useProxy) "代理通道" else "直连通道",
+                        ).joinToString(" · ")
+                        DetailMetaRow("画质与传输", specText)
+                        if (linkAnalysis != null) {
+                            val diagDetail = listOfNotNull(
+                                linkAnalysis.streamHost.takeIf { it.isNotBlank() },
+                                linkAnalysis.reason.takeIf { it.isNotBlank() },
+                                linkAnalysis.strategyLabel.takeIf { it.isNotBlank() },
+                            ).joinToString(" · ")
+                            DetailMetaRow("直链类型", "${linkAnalysis.label} ($diagDetail)")
+                        }
+                        if (session.releaseDate.isNotBlank()) {
+                            DetailMetaRow("发行日期", session.releaseDate)
+                        }
+                        if (!historyItem?.lastWatchedAt.isNullOrBlank()) {
+                            DetailMetaRow("观看记录", historyItem!!.lastWatchedAt)
+                        }
+                        if (session.plot.isNotBlank()) {
+                            HorizontalDivider(color = StreamForgeLightColors.Slate200)
+                            Text("影片简介", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate500)
+                            Text(
+                                text = session.plot,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.5.sp,
+                                color = StreamForgeLightColors.Slate700,
+                            )
+                        }
+                    }
+                }
+
+                // 8. Grouped Links 连接 Card (matching Web L1212-1260)
+                if (groupedLinks.isNotEmpty()) {
+                    Surface(
+                        color = StreamForgeLightColors.White,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(StreamForgeLightColors.Slate50)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "连接信息 (${groupedLinks.size})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StreamForgeLightColors.Slate700,
+                                )
+                                Text(
+                                    text = "横向滑动查看完整地址",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Slate400,
+                                )
+                            }
+                            groupedLinks.forEachIndexed { idx, lk ->
+                                if (idx > 0 || true) {
+                                    HorizontalDivider(color = StreamForgeLightColors.Slate100)
+                                }
+                                val isCopied = copiedLinkKey == lk.key
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = lk.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = StreamForgeLightColors.Slate500,
+                                        modifier = Modifier.width(50.dp),
+                                    )
+                                    Text(
+                                        text = lk.value,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = StreamForgeLightColors.Slate700,
+                                        maxLines = 1,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .horizontalScroll(rememberScrollState()),
+                                    )
+                                    Surface(
+                                        color = if (isCopied) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Blue50,
+                                        shape = RoundedCornerShape(5.dp),
+                                        modifier = Modifier.clickable {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText(lk.label, lk.value))
+                                            copiedLinkKey = lk.key
+                                            Toast.makeText(context, "已复制${lk.label}", Toast.LENGTH_SHORT).show()
+                                        },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCopied) StreamForgeIcons.Check else StreamForgeIcons.Copy,
+                                                contentDescription = "复制${lk.label}",
+                                                tint = if (isCopied) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue600,
+                                                modifier = Modifier.size(11.dp),
+                                            )
+                                            Text(
+                                                text = if (isCopied) "已复制" else "复制",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (isCopied) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue600,
+                                            )
+                                        }
+                                    }
+                                    if (lk.canOpenBrowser) {
+                                        Icon(
+                                            imageVector = StreamForgeIcons.ExternalLink,
+                                            contentDescription = "在内置浏览器打开",
+                                            tint = StreamForgeLightColors.Slate600,
+                                            modifier = Modifier
+                                                .size(15.dp)
+                                                .clickable {
+                                                    onClose()
+                                                    onOpenInBrowser(lk.value)
+                                                },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DetailMetricCard(
+    value: String,
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = StreamForgeLightColors.Slate50,
+        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = value,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                color = StreamForgeLightColors.Slate900,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                color = StreamForgeLightColors.Slate500,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DetailMetaRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = StreamForgeLightColors.Slate500,
+            modifier = Modifier.width(68.dp),
+        )
+        Text(
+            text = value,
+            fontSize = 11.sp,
+            color = StreamForgeLightColors.Slate800,
+            textAlign = TextAlign.End,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 

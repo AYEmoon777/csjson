@@ -108,13 +108,13 @@ public class NativeBrowserPlugin extends Plugin {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/ima/|/adunit|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
             Pattern.CASE_INSENSITIVE
     );
     static final long REAL_FEATURE_MP4_MIN_BYTES = 25L * 1024L * 1024L;
     static final long TINY_AD_MP4_MAX_BYTES = 5L * 1024L * 1024L;
     static final double REAL_FEATURE_HLS_MIN_SEC = 180.0;
-    static final double TINY_AD_HLS_MAX_SEC = 60.0;
+    static final double TINY_AD_HLS_MAX_SEC = 75.0;
     private static final Pattern EXTINF_DURATION_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
     private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("/(\\d+)\\s*$");
     private static final int MAX_CAPTURED_STREAMS = 60;
@@ -847,16 +847,28 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  });"
                 + "  return os.apply(this,arguments);"
                 + "};}catch(e){}"
+                + "var mseHintRe=/(?:m3u8|hls|\\.mpd|\\.mp4|\\.webm|videoplayback|manifest|playlist|chunklist|get_video|urlset|[?&](?:mime|type|format)=?(?:m3u8|mp4|video|hls|dash|webm))/i;"
+                + "var scanPerf=function(hasBlob){"
+                + "  try{if(!(window.performance&&window.performance.getEntriesByType))return;"
+                + "  var rs=window.performance.getEntriesByType('resource')||[];"
+                + "  for(var ri=0;ri<rs.length&&ri<240;ri++){var en=rs[ri];if(!en||!en.name)continue;"
+                + "    var nm=en.name;if(pat.test(nm)){emit(nm,'','',false,0);continue;}"
+                + "    if(hasBlob&&(en.initiatorType==='fetch'||en.initiatorType==='xmlhttprequest'||en.initiatorType==='video')&&mseHintRe.test(nm)){"
+                + "      var isH=/m3u8|hls|chunklist|playlist/i.test(nm);emit(nm,isH?'hls':'','',false,0);"
+                + "    }"
+                + "  }}catch(e){}"
+                + "};"
                 + "try{var sd=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,'src');"
                 + "if(sd&&sd.set){Object.defineProperty(HTMLMediaElement.prototype,'src',{configurable:true,get:sd.get,set:function(v){"
-                + "  if(typeof v==='string'&&!/^blob:/i.test(v)){try{emit(new URL(v,location.href).href,'','',false,0);}catch(e){}}"
+                + "  if(typeof v==='string'){if(!/^blob:/i.test(v)){try{emit(new URL(v,location.href).href,'','',false,0);}catch(e){}}else{setTimeout(function(){scanPerf(true);},350);}}"
                 + "  return sd.set.call(this,v);"
                 + "}});}}catch(e){}"
-                + "try{var oPlay=HTMLMediaElement.prototype.play;if(typeof oPlay==='function'){HTMLMediaElement.prototype.play=function(){try{var cs=this.currentSrc||this.src||'';if(cs&&!/^blob:/i.test(cs)){var dur=(isFinite(Number(this.duration))&&Number(this.duration)>0)?Number(this.duration):0;emit(new URL(cs,location.href).href,'','',dur>0&&dur<60,dur);}}catch(e){}return oPlay.apply(this,arguments);};}}catch(e){}"
+                + "try{var oPlay=HTMLMediaElement.prototype.play;if(typeof oPlay==='function'){HTMLMediaElement.prototype.play=function(){try{var cs=this.currentSrc||this.src||'';var dur=(isFinite(Number(this.duration))&&Number(this.duration)>0)?Number(this.duration):0;if(cs&&!/^blob:/i.test(cs)){emit(new URL(cs,location.href).href,'','',dur>0&&dur<75,dur);}else{setTimeout(function(){scanPerf(true);},350);}}catch(e){}return oPlay.apply(this,arguments);};}}catch(e){}"
                 + "var scanCount=0;"
                 + "var scan=function(){"
                 + "  scanCount++;"
-                + "  if(scanCount>50)return;"
+                + "  if(scanCount>55)return;"
+                + "  var hasBlobPlaying=false;"
                 + "  try{if(!window.__sfHlsDocHook&&window.Hls&&window.Hls.prototype&&typeof window.Hls.prototype.loadSource==='function'){"
                 + "    window.__sfHlsDocHook=true;var oh=window.Hls.prototype.loadSource;"
                 + "    window.Hls.prototype.loadSource=function(u){try{if(typeof u==='string')emit(new URL(u,location.href).href,'hls','extm3u',false,0);}catch(e){}return oh.apply(this,arguments);};"
@@ -865,15 +877,20 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    var el=vs[i],vEl=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
                 + "    var dur=(vEl&&isFinite(Number(vEl.duration))&&Number(vEl.duration)>0)?Number(vEl.duration):0;"
                 + "    var inReal=Boolean(vEl&&(vEl.hasAttribute('controls')||(vEl.closest&&vEl.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
-                + "    var adF=Boolean(dur>0&&dur<60)||Boolean(!inReal&&el.closest&&el.closest('a[target=\"_blank\"]'));"
-                + "    var cs=vEl&&vEl.currentSrc||'';if(cs&&!/^blob:/i.test(cs))emit(cs,'','',adF,dur);"
+                + "    var adF=Boolean(dur>0&&dur<75)||Boolean(!inReal&&el.closest&&el.closest('a[target=\"_blank\"]'));"
+                + "    var cs=vEl&&vEl.currentSrc||'';"
+                + "    if(vEl&&(/^blob:/i.test(cs)||(!vEl.paused&&vEl.readyState>=2)))hasBlobPlaying=true;"
+                + "    if(cs&&!/^blob:/i.test(cs))emit(cs,'','',adF,dur);"
                 + "    ['src','data-src','data-file','data-video','data-hls'].forEach(function(a){var av=el.getAttribute&&el.getAttribute(a);if(av&&!/^blob:/i.test(av)){try{emit(new URL(av,location.href).href,'','',adF,dur);}catch(e){}}});"
                 + "  }}catch(e){}"
                 + "  try{if(typeof window.jwplayer==='function'){var jp=window.jwplayer();if(jp&&typeof jp.getPlaylist==='function')scanObj(jp.getPlaylist(),0);}}catch(e){}"
                 + "  try{if(window.videojs&&typeof window.videojs.getPlayers==='function'){var vps=window.videojs.getPlayers();Object.keys(vps||{}).forEach(function(k){var p=vps[k];if(p&&typeof p.currentSrc==='function'){var u=p.currentSrc();if(u&&!/^blob:/i.test(u))emit(u,'','',false,0);}});}}catch(e){}"
                 + "  try{if(window.dp&&window.dp.video&&window.dp.video.src&&!/^blob:/i.test(window.dp.video.src))emit(window.dp.video.src,'','',false,0);}catch(e){}"
+                + "  try{if(window.dp&&window.dp.options&&window.dp.options.video&&window.dp.options.video.url&&!/^blob:/i.test(window.dp.options.video.url))emit(window.dp.options.video.url,'','',false,0);}catch(e){}"
                 + "  try{if(window.art&&window.art.url&&!/^blob:/i.test(window.art.url))emit(window.art.url,'','',false,0);}catch(e){}"
-                + "  try{if(window.performance&&window.performance.getEntriesByType){var rs=window.performance.getEntriesByType('resource')||[];for(var ri=0;ri<rs.length&&ri<200;ri++){if(rs[ri]&&rs[ri].name&&pat.test(rs[ri].name))emit(rs[ri].name,'','',false,0);}}}catch(e){}"
+                + "  try{if(window.art&&window.art.option&&window.art.option.url&&!/^blob:/i.test(window.art.option.url))emit(window.art.option.url,'','',false,0);}catch(e){}"
+                + "  try{if(window.MacPlayer&&typeof window.MacPlayer.PlayUrl==='string'&&/^https?:\\/\\//i.test(window.MacPlayer.PlayUrl))emit(window.MacPlayer.PlayUrl,'','',false,0);}catch(e){}"
+                + "  scanPerf(hasBlobPlaying);"
                 + "  setTimeout(scan,1100);"
                 + "};"
                 + "setTimeout(scan,400);"

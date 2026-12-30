@@ -812,6 +812,7 @@ fun NativeCloudSyncV2Card(
     cloudSyncTick: Int,
     onSnapshotReloaded: () -> Unit,
     onConfigSaved: () -> Unit,
+    onJumpToGithubAuth: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -918,6 +919,56 @@ fun NativeCloudSyncV2Card(
                 fontSize = 11.sp,
                 color = StreamForgeLightColors.Slate500,
             )
+
+            if (token.isBlank()) {
+                Surface(
+                    color = StreamForgeLightColors.Slate50,
+                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(9.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = "尚未检测到 GitHub 凭证 · 一键跳转授权",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate700,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (onJumpToGithubAuth != null) {
+                                        onJumpToGithubAuth()
+                                    } else {
+                                        uiOpenUrl(context, NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL)
+                                    }
+                                },
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(32.dp),
+                            ) {
+                                Text("方式 1：打开 8 位授权页", fontSize = 10.sp, color = StreamForgeLightColors.Blue700, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = { uiOpenUrl(context, NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL) },
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(32.dp),
+                            ) {
+                                Text("方式 2：一键生成 PAT", fontSize = 10.sp, color = StreamForgeLightColors.Slate800, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
 
             OutlinedTextField(
                 value = repoInput,

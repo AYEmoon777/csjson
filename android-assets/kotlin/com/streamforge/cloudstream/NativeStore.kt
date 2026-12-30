@@ -250,6 +250,7 @@ data class NativeVodSearchResult(
     val page: Int = 1,
     val pageCount: Int = 1,
     val total: Int = 0,
+    val searchTemplateUrl: String = "",
 )
 
 data class NativePlayerPrefs(
@@ -303,6 +304,8 @@ data class NativeSavedPlaylist(
     val baseTitle: String = "",
     val episodeCount: Int = 0,
     val updatedAtMs: Long = 0L,
+    val playLinesJson: String = "",
+    val activeLineIndex: Int = 0,
 )
 
 data class NativeImportSitesResult(
@@ -541,6 +544,8 @@ object NativeStore {
         "/api.php/provide/vod/at/json/",
         "/inc/apijson.php",
     )
+    const val MOBILE_CHROME_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     val PRESET_TAGS: List<String> = listOf("电影", "剧集", "动漫", "综艺", "纪录", "收藏", "精彩", "待看")
 
@@ -994,9 +999,12 @@ object NativeStore {
                 }
             }
             if (!siteMemoryJson.isNullOrBlank()) {
-                val valid = validateJsonArray(siteMemoryJson)
-                if (valid != null && (valid.length() > 0 || prevSnap.memoryRecords.isEmpty())) {
-                    writeText(File(storeDir, FILE_MEMORY), valid.toString())
+                val extractedMem = extractMemoryArrayFromRaw(siteMemoryJson)
+                if (extractedMem != null) {
+                    val normalizedMem = normalizeMemoryJsonArray(extractedMem)
+                    if (normalizedMem.length() > 0 || prevSnap.memoryRecords.isEmpty()) {
+                        writeText(File(storeDir, FILE_MEMORY), normalizedMem.toString())
+                    }
                 }
             }
             if (!activeWorkspaceId.isNullOrBlank()) {
@@ -1070,7 +1078,9 @@ object NativeStore {
             val histArr = JSONArray()
             for (h in snap.watchHistory) histArr.put(h.rawJson)
             val memArr = JSONArray()
-            for (m in snap.memoryRecords) memArr.put(m.rawJson)
+            for (m in snap.memoryRecords) {
+                memArr.put(ensureMemoryDualKeys(copyJsonObject(m.rawJson), m.host))
+            }
             val tagObj = JSONObject()
             for ((k, v) in snap.tagColorMap) tagObj.put(k, v)
             val ghSess = NativeGitHubDirectPublisherEngine.loadSavedSession(appCtx)
@@ -2239,7 +2249,117 @@ object NativeStore {
         return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
             if (site.optString("cmsApiUrl", "") == cleanApi) return@mutateWorkspaceSite site
             site.put("cmsApiUrl", cleanApi)
+            site.put("searchVerified", true)
             site
+        }
+    }
+
+    /** Persists discovered directory sniff capabilities (CMS API, HTML/SSR search template, searchVerified, playableVerified). */
+    fun saveSiteSniffResult(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        cmsApiUrl: String = "",
+        searchUrlTemplate: String = "",
+        playableVerified: Boolean = false,
+    ): NativeAppSnapshot {
+        val cleanApi = stripCmsQueryParam(cmsApiUrl)
+        val cleanTpl = searchUrlTemplate.trim()
+        if (cleanApi.isEmpty() && cleanTpl.isEmpty() && !playableVerified) return loadSnapshot(context)
+        return mutateWorkspaceSite(context, workspaceId, siteId) { site ->
+            var changed = false
+            if (cleanApi.isNotEmpty() && site.optString("cmsApiUrl", "") != cleanApi) {
+                site.put("cmsApiUrl", cleanApi)
+                changed = true
+            }
+            val isLocked = site.optBoolean("searchTemplateLocked", false)
+            if (cleanTpl.isNotEmpty() && (!isLocked || site.optString("searchUrlTemplate", "").isBlank())) {
+                if (site.optString("searchUrlTemplate", "") != cleanTpl) {
+                    site.put("searchUrlTemplate", cleanTpl)
+                    val rules = site.optJSONObject("rules") ?: JSONObject()
+                    rules.put("searchUrlTemplate", cleanTpl)
+                    site.put("rules", rules)
+                    changed = true
+                }
+            }
+            if (!site.optBoolean("searchVerified", false)) {
+                site.put("searchVerified", true)
+                changed = true
+            }
+            if (playableVerified && !site.optBoolean("playableVerified", false)) {
+                site.put("playableVerified", true)
+                site.put("playbackVerified", true)
+                changed = true
+            }
+            if (changed) {
+                site.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+            }
+            site
+        }
+    }
+
+    fun buildPlayLinesJson(playLines: List<NativeVodPlayLine>): String {
+        if (playLines.isEmpty()) return ""
+        return try {
+            val arr = JSONArray()
+            for (line in playLines.take(16)) {
+                val epArr = JSONArray()
+                for (ep in line.episodes.take(200)) {
+                    epArr.put(
+                        JSONObject().apply {
+                            put("name", ep.name)
+                            put("url", ep.url)
+                            put("isHls", ep.isHls)
+                        }
+                    )
+                }
+                if (epArr.length() == 0) continue
+                arr.put(
+                    JSONObject().apply {
+                        put("lineName", line.lineName)
+                        put("hasDirectStream", line.hasDirectStream)
+                        put("episodes", epArr)
+                    }
+                )
+            }
+            val out = if (arr.length() > 0) arr.toString() else ""
+            if (out.length <= 160 * 1024) out else ""
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun parseVodPlayLinesJson(json: String?): List<NativeVodPlayLine> {
+        val raw = json?.trim().orEmpty()
+        if (!raw.startsWith("[")) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val lines = ArrayList<NativeVodPlayLine>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val lineName = obj.optString("lineName", "").trim().ifBlank { "线路 ${i + 1}" }
+                val hasDirect = obj.optBoolean("hasDirectStream", false)
+                val epArr = obj.optJSONArray("episodes") ?: continue
+                val eps = ArrayList<NativeVodEpisode>(epArr.length())
+                for (j in 0 until epArr.length()) {
+                    val eo = epArr.optJSONObject(j) ?: continue
+                    val u = eo.optString("url", "").trim()
+                    if (u.isEmpty()) continue
+                    eps.add(
+                        NativeVodEpisode(
+                            name = eo.optString("name", "第${j + 1}集").ifBlank { "第${j + 1}集" },
+                            url = u,
+                            isHls = eo.optBoolean("isHls", isHlsStreamUrl(u)),
+                        )
+                    )
+                }
+                if (eps.isNotEmpty()) {
+                    lines.add(NativeVodPlayLine(lineName, eps, hasDirect || eps.any { isDirectMediaUrl(it.url) }))
+                }
+            }
+            lines
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
@@ -2925,17 +3045,75 @@ object NativeStore {
         expiredHostMarkers.remove(host)
     }
 
-    /** Returns valid in-memory anti-bot cookie for host, or marks expired & returns empty if past TTL. */
+    /** Returns valid anti-bot + WebView cookies for host/rootDomain, merged cleanly. */
     fun getEphemeralHostSessionCookie(rawUrl: String): String {
         val host = extractHost(rawUrl).lowercase(Locale.US)
         if (host.isEmpty()) return ""
-        val entry = ephemeralHostSessions[host] ?: return ""
-        if (System.currentTimeMillis() > entry.expiresAtMs) {
-            ephemeralHostSessions.remove(host)
-            expiredHostMarkers[host] = entry.expiresAtMs
-            return ""
+        val rootParts = host.split('.')
+        val rootDomain = if (rootParts.size >= 3) {
+            "${rootParts[rootParts.size - 2]}.${rootParts[rootParts.size - 1]}"
+        } else {
+            ""
         }
-        return entry.cookies
+        val merged = LinkedHashMap<String, String>()
+        fun absorbCookieStr(rawCookie: String?) {
+            val clean = rawCookie?.trim().orEmpty()
+            if (clean.isEmpty()) return
+            for (part in clean.split(';')) {
+                val p = part.trim()
+                val eq = p.indexOf('=')
+                if (eq <= 0) continue
+                val k = p.substring(0, eq).trim()
+                if (k.isEmpty()) continue
+                merged[k] = p
+            }
+        }
+        try {
+            val cm = android.webkit.CookieManager.getInstance()
+            val scheme = try {
+                android.net.Uri.parse(rawUrl).scheme?.takeIf { it.isNotBlank() } ?: "https"
+            } catch (_: Throwable) {
+                "https"
+            }
+            if (rootDomain.isNotEmpty()) {
+                absorbCookieStr(cm.getCookie("$scheme://$rootDomain/"))
+            }
+            absorbCookieStr(cm.getCookie("$scheme://$host/"))
+            absorbCookieStr(cm.getCookie("$scheme://www.$host/"))
+            absorbCookieStr(cm.getCookie(rawUrl))
+        } catch (_: Throwable) {
+        }
+        val now = System.currentTimeMillis()
+        for (h in listOfNotNull(rootDomain.takeIf { it.isNotEmpty() }, host)) {
+            val entry = ephemeralHostSessions[h] ?: continue
+            if (now > entry.expiresAtMs) {
+                ephemeralHostSessions.remove(h)
+                expiredHostMarkers[h] = entry.expiresAtMs
+            } else {
+                absorbCookieStr(entry.cookies)
+            }
+        }
+        return merged.values.joinToString("; ")
+    }
+
+    /** Returns recorded WebView User-Agent for host/rootDomain, falling back to modern Mobile Chrome UA. */
+    fun getEphemeralHostSessionUserAgent(rawUrl: String): String {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return MOBILE_CHROME_UA
+        val now = System.currentTimeMillis()
+        val rootParts = host.split('.')
+        val rootDomain = if (rootParts.size >= 3) {
+            "${rootParts[rootParts.size - 2]}.${rootParts[rootParts.size - 1]}"
+        } else {
+            ""
+        }
+        for (h in listOfNotNull(host, rootDomain.takeIf { it.isNotEmpty() })) {
+            val entry = ephemeralHostSessions[h] ?: continue
+            if (now <= entry.expiresAtMs && entry.userAgent.isNotBlank()) {
+                return entry.userAgent
+            }
+        }
+        return MOBILE_CHROME_UA
     }
 
     /** Explicitly marks a host's ephemeral anti-bot session expired so callers prompt re-verification. */
@@ -3265,6 +3443,10 @@ object NativeStore {
         useProxy: Boolean = false,
         detailUrl: String = "",
         siteUrl: String = "",
+        plot: String = "",
+        releaseDate: String = "",
+        score: String = "",
+        lineName: String = "",
     ): Pair<String, NativeAppSnapshot> {
         val cleanStream = streamUrl.trim()
         val cleanPageRaw = pageUrl.trim()
@@ -3280,6 +3462,10 @@ object NativeStore {
         val cleanTitle = title.trim().ifBlank { "未命名视频" }
         val cleanSite = siteName.trim().ifBlank { extractHost(cleanDetail.ifBlank { cleanPage.ifBlank { cleanSiteUrl.ifBlank { cleanStream } } }) }
         val cleanPoster = posterUrl.trim()
+        val cleanPlot = plot.trim().take(600)
+        val cleanRelease = releaseDate.trim().take(32)
+        val cleanScore = score.trim().take(16)
+        val cleanLineName = lineName.trim().take(48)
         val nowMs = System.currentTimeMillis()
         val nowIso = formatIsoUtc(nowMs)
 
@@ -3319,6 +3505,10 @@ object NativeStore {
                 if (cleanStream.isNotEmpty()) nextObj.put("streamUrl", cleanStream)
                 if (cleanPoster.isNotEmpty()) nextObj.put("posterUrl", cleanPoster)
                 if (cleanEpisode.isNotEmpty()) nextObj.put("episodeLabel", cleanEpisode)
+                if (cleanPlot.isNotEmpty()) nextObj.put("plot", cleanPlot)
+                if (cleanRelease.isNotEmpty()) nextObj.put("releaseDate", cleanRelease)
+                if (cleanScore.isNotEmpty()) nextObj.put("score", cleanScore)
+                if (cleanLineName.isNotEmpty()) nextObj.put("lineName", cleanLineName)
                 nextObj.put("isHls", isHls)
                 nextObj.put("useProxy", useProxy || existing.useProxy)
                 nextObj.put("watchCount", existing.watchCount + 1)
@@ -3337,6 +3527,10 @@ object NativeStore {
                     put("posterUrl", cleanPoster)
                     put("streamUrl", cleanStream)
                     put("episodeLabel", cleanEpisode)
+                    if (cleanPlot.isNotEmpty()) put("plot", cleanPlot)
+                    if (cleanRelease.isNotEmpty()) put("releaseDate", cleanRelease)
+                    if (cleanScore.isNotEmpty()) put("score", cleanScore)
+                    if (cleanLineName.isNotEmpty()) put("lineName", cleanLineName)
                     put("isHls", isHls)
                     put("useProxy", useProxy)
                     put("currentTimeSeconds", 0.0)
@@ -3517,6 +3711,8 @@ object NativeStore {
                         baseTitle = obj.optString("baseTitle", ""),
                         episodeCount = obj.optInt("episodeCount", 0).coerceAtLeast(0),
                         updatedAtMs = obj.optLong("updatedAtMs", 0L).coerceAtLeast(0L),
+                        playLinesJson = obj.optString("playLinesJson", ""),
+                        activeLineIndex = obj.optInt("activeLineIndex", 0).coerceAtLeast(0),
                     )
                 }
             }
@@ -3541,6 +3737,10 @@ object NativeStore {
                     .put("baseTitle", v.baseTitle)
                     .put("episodeCount", v.episodeCount)
                     .put("updatedAtMs", v.updatedAtMs)
+                if (v.playLinesJson.isNotBlank()) {
+                    itemObj.put("playLinesJson", v.playLinesJson)
+                }
+                itemObj.put("activeLineIndex", v.activeLineIndex)
                 root.put(k, itemObj)
             }
             writeText(File(dir(context), FILE_PLAYLISTS), root.toString())
@@ -3554,39 +3754,46 @@ object NativeStore {
         playlistJson: String,
         episodeIndex: Int,
         baseTitle: String,
+        playLinesJson: String = "",
+        activeLineIndex: Int = 0,
     ) {
         val cleanKey = historyKey.trim()
         val cleanJson = playlistJson.trim()
-        if (cleanKey.isEmpty() || cleanJson.isEmpty() || cleanJson.length > MAX_PLAYLIST_JSON_CHARS) return
+        val cleanPlayLines = playLinesJson.trim().takeIf { it.length <= MAX_PLAYLIST_JSON_CHARS }.orEmpty()
+        if (cleanKey.isEmpty() || (cleanJson.isEmpty() && cleanPlayLines.isEmpty()) || cleanJson.length > MAX_PLAYLIST_JSON_CHARS) return
         val count = try {
-            JSONArray(cleanJson).length()
+            if (cleanJson.isNotEmpty()) JSONArray(cleanJson).length() else 0
         } catch (_: Exception) {
             0
         }
-        if (count <= 1) return
+        if (count <= 1 && cleanPlayLines.isEmpty()) return
         synchronized(ioLock) {
             val map = loadPlaylistsLocked(context)
             map[cleanKey] = NativeSavedPlaylist(
                 playlistJson = cleanJson,
-                episodeIndex = episodeIndex.coerceIn(-1, count - 1),
+                episodeIndex = if (count > 0) episodeIndex.coerceIn(-1, count - 1) else episodeIndex,
                 baseTitle = baseTitle.trim(),
                 episodeCount = count,
                 updatedAtMs = System.currentTimeMillis(),
+                playLinesJson = cleanPlayLines,
+                activeLineIndex = activeLineIndex.coerceAtLeast(0),
             )
             persistPlaylistsLocked(context, map)
         }
     }
 
-    fun updateHistoryPlaylistIndex(context: Context, historyKey: String, episodeIndex: Int) {
+    fun updateHistoryPlaylistIndex(context: Context, historyKey: String, episodeIndex: Int, activeLineIndex: Int = -1) {
         val cleanKey = historyKey.trim()
         if (cleanKey.isEmpty() || episodeIndex < 0) return
         synchronized(ioLock) {
             val map = loadPlaylistsLocked(context)
             val existing = map[cleanKey] ?: return
             val bounded = if (existing.episodeCount > 0) episodeIndex.coerceIn(0, existing.episodeCount - 1) else episodeIndex
-            if (existing.episodeIndex == bounded) return
+            val nextLineIdx = if (activeLineIndex >= 0) activeLineIndex else existing.activeLineIndex
+            if (existing.episodeIndex == bounded && existing.activeLineIndex == nextLineIdx) return
             map[cleanKey] = existing.copy(
                 episodeIndex = bounded,
+                activeLineIndex = nextLineIdx,
                 updatedAtMs = System.currentTimeMillis(),
             )
             persistPlaylistsLocked(context, map)
@@ -3862,7 +4069,23 @@ object NativeStore {
     fun importBackupJson(context: Context, rawText: String): Result<String> {
         synchronized(ioLock) {
             return try {
-                val root = stripDangerousJsonKeys(JSONObject(rawText)) as JSONObject
+                val trimmedRaw = rawText.trim()
+                val root: JSONObject = if (trimmedRaw.startsWith("[")) {
+                    val rawArr = stripDangerousJsonKeys(JSONArray(trimmedRaw)) as JSONArray
+                    val firstObj = rawArr.optJSONObject(0)
+                    JSONObject().apply {
+                        when {
+                            firstObj != null && (firstObj.has("sites") || firstObj.has("githubRepoName")) ->
+                                put("workspaces", rawArr)
+                            firstObj != null && (firstObj.has("streamUrl") || firstObj.has("currentTime") || firstObj.has("currentTimeSeconds")) ->
+                                put("watchHistory", rawArr)
+                            else ->
+                                put("memoryRecords", rawArr)
+                        }
+                    }
+                } else {
+                    stripDangerousJsonKeys(JSONObject(trimmedRaw)) as JSONObject
+                }
                 val storeDir = dir(context)
                 var importedRepos = 0
                 var importedSites = 0
@@ -3879,9 +4102,16 @@ object NativeStore {
                         val id = item.optString("id", "").ifBlank {
                             "ws-" + UUID.randomUUID().toString().take(8)
                         }
-                        val sites = item.optJSONArray("sites") ?: JSONArray()
+                        val sitesRaw = item.optJSONArray("sites") ?: JSONArray()
+                        val normalizedSites = JSONArray()
+                        for (j in 0 until sitesRaw.length()) {
+                            val sObj = sitesRaw.optJSONObject(j) ?: continue
+                            val sCopy = copyJsonObject(sObj)
+                            ensureSiteUrlTriplet(sCopy, readSiteUrlFromJson(sCopy))
+                            normalizedSites.put(sCopy)
+                        }
                         importedRepos++
-                        importedSites += sites.length()
+                        importedSites += normalizedSites.length()
                         outWs.put(
                             JSONObject().apply {
                                 put("id", id)
@@ -3889,7 +4119,7 @@ object NativeStore {
                                 put("category", item.optString("category", "综合影视"))
                                 put("githubRepoName", item.optString("githubRepoName", "cloudstream-custom-repo"))
                                 put("config", item.optJSONObject("config") ?: JSONObject())
-                                put("sites", sites)
+                                put("sites", normalizedSites)
                             }
                         )
                     }
@@ -3915,11 +4145,11 @@ object NativeStore {
                     }
                 }
 
-                val memInput = root.optJSONArray("memoryRecords") ?: root.optJSONArray("records")
+                val memInput = extractMemoryArrayFromJsonObject(root)
                 if (memInput != null) {
                     val existingMemFile = File(storeDir, FILE_MEMORY)
                     val existingMemArr = try {
-                        if (existingMemFile.exists()) JSONArray(existingMemFile.readText(Charsets.UTF_8)) else null
+                        if (existingMemFile.exists()) extractMemoryArrayFromRaw(existingMemFile.readText(Charsets.UTF_8)) else null
                     } catch (_: Throwable) {
                         null
                     }
@@ -5085,7 +5315,9 @@ class $className : MainAPI() {
                     cConn.connectTimeout = 3500
                     cConn.readTimeout = 4500
                     cConn.setRequestProperty("Accept", "application/json,*/*")
-                    cConn.setRequestProperty("User-Agent", "CloudStreamSourceForge-Native")
+                    cConn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(probeUrl))
+                    val cCookie = getEphemeralHostSessionCookie(probeUrl)
+                    if (cCookie.isNotBlank()) cConn.setRequestProperty("Cookie", cCookie)
                     if (cConn.responseCode in 200..299) {
                         val txt = readBoundedUtf8(cConn.inputStream, 64 * 1024).trim()
                         if (txt.startsWith("{") && (txt.contains("\"list\"") || txt.contains("\"vod_name\""))) {
@@ -5269,9 +5501,13 @@ class $className : MainAPI() {
                     if (hKey.isEmpty()) continue
                     val recObj = existingMemMap[hKey] ?: JSONObject()
                     recObj.put("host", r.host)
+                    recObj.put("domain", r.host)
                     recObj.put("siteName", r.siteName.ifBlank { r.host })
+                    recObj.put("name", r.siteName.ifBlank { r.host })
                     recObj.put("category", r.cmsType.ifBlank { "自动提取" })
-                    recObj.put("playableVerified", r.cmsApiUrl.isNotEmpty() || r.detectedStreams.isNotEmpty())
+                    val playOk = r.cmsApiUrl.isNotEmpty() || r.detectedStreams.isNotEmpty()
+                    recObj.put("playableVerified", playOk)
+                    recObj.put("playbackVerified", playOk)
                     recObj.put("searchVerified", r.cmsApiUrl.isNotEmpty() || r.searchUrlTemplate.isNotEmpty())
                     recObj.put("useProxy", useProxy)
                     recObj.put("updatedAt", nowIso)
@@ -5289,6 +5525,7 @@ class $className : MainAPI() {
                     if (homeFromSite.isNotEmpty() && recObj.optString("homePageUrl", "").isBlank()) {
                         recObj.put("homePageUrl", homeFromSite)
                     }
+                    ensureMemoryDualKeys(recObj, r.host)
                     existingMemMap[hKey] = recObj
                     memorySaved++
                 }
@@ -5744,10 +5981,12 @@ class $className : MainAPI() {
                 conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
-                conn.connectTimeout = 4500
-                conn.readTimeout = 6000
+                conn.connectTimeout = 3800
+                conn.readTimeout = 5200
                 conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
-                conn.setRequestProperty("User-Agent", "CloudStreamForge-Native/1.0")
+                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(endpoint))
+                val cCookie = getEphemeralHostSessionCookie(endpoint)
+                if (cCookie.isNotBlank()) conn.setRequestProperty("Cookie", cCookie)
                 if (conn.responseCode !in 200..299) continue
                 val stream = conn.inputStream ?: continue
                 val body = readBoundedDecoded(stream, 131_072, conn.contentType).trim()
@@ -5790,18 +6029,20 @@ class $className : MainAPI() {
             return NativeVodSearchResult(ok = false, message = "无效的站点地址")
         }
         val t0 = System.currentTimeMillis()
+        val deadlineMs = t0 + 13_500L
         var lastErr = "未检测到兼容的 CMS JSON 接口"
 
         for (endpoint in candidates) {
+            if (System.currentTimeMillis() > deadlineMs) break
             var conn: HttpURLConnection? = null
             try {
                 conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
-                conn.connectTimeout = 6000
-                conn.readTimeout = 9000
+                conn.connectTimeout = 3800
+                conn.readTimeout = 5200
                 conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
-                conn.setRequestProperty("User-Agent", "CloudStreamForge-Native/1.0")
+                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(endpoint))
                 val ephCookie = getEphemeralHostSessionCookie(endpoint)
                 if (ephCookie.isNotBlank()) {
                     conn.setRequestProperty("Cookie", ephCookie)
@@ -5810,6 +6051,8 @@ class $className : MainAPI() {
                 if (code !in 200..299) {
                     if (code == 403 || code == 503) {
                         markEphemeralHostSessionExpired(endpoint)
+                        lastErr = "站点开启人机验证 (HTTP $code)"
+                        break
                     }
                     lastErr = "接口返回 HTTP $code"
                     continue
@@ -5912,7 +6155,7 @@ class $className : MainAPI() {
             }
         }
         // Fallback: Non-CMS SSR Hydration & HTML rule search engine (Phase 31)
-        if (safePage == 1 && typeId.isBlank()) {
+        if (safePage == 1 && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
             val htmlFallback = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
                 rawBaseUrl = rawBaseUrl,
@@ -5922,8 +6165,9 @@ class $className : MainAPI() {
                 homePageUrl = homePageUrl,
                 searchTemplateLocked = searchTemplateLocked,
                 dynamicPlayerEndpoint = dynamicPlayerEndpoint,
+                deadlineMs = deadlineMs,
             )
-            if (htmlFallback.ok && htmlFallback.items.isNotEmpty()) {
+            if (htmlFallback.ok && (htmlFallback.items.isNotEmpty() || htmlFallback.searchTemplateUrl.isNotBlank() || htmlFallback.endpointUrl.isNotBlank())) {
                 return htmlFallback
             }
         }
@@ -7241,44 +7485,165 @@ class $className : MainAPI() {
         )
     }
 
-    private fun parseMemory(raw: String?): List<NativeMemoryItem> {
-        if (raw.isNullOrBlank()) return emptyList()
+    /** Extracts the canonical lowercase host from either Web (domain/rootDomain/mainUrl) or Native (host) memory JSON. */
+    private fun readMemoryHostFromJson(obj: JSONObject): String {
+        val candidates = arrayOf(
+            obj.optString("host", ""),
+            obj.optString("domain", ""),
+            obj.optString("rootDomain", ""),
+            obj.optString("mainUrl", ""),
+            obj.optString("homePageUrl", ""),
+            obj.optString("testedDetailUrl", ""),
+            obj.optString("baseUrl", ""),
+            obj.optString("siteUrl", ""),
+            obj.optString("url", ""),
+            obj.optString("cmsApiUrl", ""),
+            obj.optString("apiEndpoint", ""),
+            obj.optString("searchUrlTemplate", ""),
+            obj.optString("detailUrl", ""),
+        )
+        for (raw in candidates) {
+            val clean = extractHost(raw)
+            if (clean.isNotEmpty()) return clean.lowercase(Locale.US)
+        }
+        return ""
+    }
+
+    /** Ensures every site memory JSON carries both Web (domain/name/playbackVerified) and Native (host/siteName/playableVerified) keys. */
+    private fun ensureMemoryDualKeys(obj: JSONObject, explicitHost: String = ""): JSONObject {
+        val host = extractHost(explicitHost).ifBlank { readMemoryHostFromJson(obj) }.lowercase(Locale.US)
+        if (host.isNotEmpty()) {
+            obj.put("host", host)
+            if (obj.optString("domain", "").isBlank()) obj.put("domain", host)
+            if (obj.optString("rootDomain", "").isBlank()) obj.put("rootDomain", host)
+            if (obj.optString("mainUrl", "").isBlank()) obj.put("mainUrl", "https://$host")
+        }
+        val resolvedName = obj.optString("siteName", "").trim()
+            .ifBlank { obj.optString("name", "").trim() }
+            .ifBlank { obj.optString("internalName", "").trim() }
+            .ifBlank { host }
+        if (resolvedName.isNotEmpty()) {
+            obj.put("siteName", resolvedName)
+            if (obj.optString("name", "").isBlank()) obj.put("name", resolvedName)
+        }
+        val isPlayable = obj.optBoolean("playableVerified", false) ||
+            obj.optBoolean("playbackVerified", false) ||
+            obj.optString("playbackStatus", "").equals("ok", ignoreCase = true) ||
+            obj.optInt("playableCount", 0) > 0
+        if (isPlayable) {
+            obj.put("playableVerified", true)
+            obj.put("playbackVerified", true)
+        }
+        val ts = obj.optString("updatedAt", "").trim()
+            .ifBlank { obj.optString("lastVerifiedAt", "").trim() }
+            .ifBlank { obj.optString("firstMemorizedAt", "").trim() }
+        if (ts.isNotEmpty()) {
+            if (obj.optString("updatedAt", "").isBlank()) obj.put("updatedAt", ts)
+            if (obj.optString("lastVerifiedAt", "").isBlank()) obj.put("lastVerifiedAt", ts)
+        }
+        val apiEp = obj.optString("cmsApiUrl", "").trim().ifBlank { obj.optString("apiEndpoint", "").trim() }
+        if (apiEp.isNotEmpty()) {
+            if (obj.optString("cmsApiUrl", "").isBlank()) obj.put("cmsApiUrl", apiEp)
+            if (obj.optString("apiEndpoint", "").isBlank()) obj.put("apiEndpoint", apiEp)
+        }
+        return obj
+    }
+
+    fun extractMemoryArrayFromJsonObject(root: JSONObject): JSONArray? {
+        return root.optJSONArray("memoryRecords")
+            ?: root.optJSONArray("records")
+            ?: root.optJSONArray("memory")
+            ?: root.optJSONArray("siteMemory")
+            ?: root.optJSONArray("siteMemories")
+            ?: root.optJSONArray("siteMemoryRecords")
+            ?: root.optJSONObject("siteMemory")?.optJSONArray("records")
+            ?: root.optJSONObject("siteMemory")?.optJSONArray("memoryRecords")
+            ?: root.optJSONObject("memory")?.optJSONArray("records")
+    }
+
+    private fun extractMemoryArrayFromRaw(raw: String?): JSONArray? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
         return try {
-            val arr = JSONArray(raw)
+            if (trimmed.startsWith("[")) {
+                JSONArray(trimmed)
+            } else if (trimmed.startsWith("{")) {
+                extractMemoryArrayFromJsonObject(JSONObject(trimmed))
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun normalizeMemoryJsonArray(arr: JSONArray): JSONArray {
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val host = readMemoryHostFromJson(obj)
+            if (host.isEmpty()) continue
+            out.put(ensureMemoryDualKeys(copyJsonObject(obj), host))
+        }
+        return out
+    }
+
+    private fun parseMemory(raw: String?): List<NativeMemoryItem> {
+        val arr = extractMemoryArrayFromRaw(raw) ?: return emptyList()
+        return try {
             val list = ArrayList<NativeMemoryItem>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val host = obj.optString("host", "").trim()
+                val host = readMemoryHostFromJson(obj)
                 if (host.isBlank()) continue
-                val siteName = obj.optString("siteName", host).ifBlank { host }
-                val category = obj.optString("category", "").trim()
-                val dynObj = obj.optJSONObject("dynamicPlayer")
-                val searchCfg = obj.optJSONObject("searchConfig")
-                val memSearchTpl = obj.optString("searchUrlTemplate", "").trim()
-                    .ifBlank { obj.optJSONObject("rules")?.optString("searchUrlTemplate", "").orEmpty().trim() }
+                val normalizedObj = ensureMemoryDualKeys(copyJsonObject(obj), host)
+                val siteName = normalizedObj.optString("siteName", "").trim()
+                    .ifBlank { normalizedObj.optString("name", "").trim() }
+                    .ifBlank { host }
+                val tvTypesArr = normalizedObj.optJSONArray("tvTypes")
+                val firstTvType = if (tvTypesArr != null && tvTypesArr.length() > 0) {
+                    tvTypesArr.optString(0, "").trim()
+                } else {
+                    ""
+                }
+                val category = normalizedObj.optString("category", "").trim()
+                    .ifBlank { normalizedObj.optString("cmsType", "").trim() }
+                    .ifBlank { firstTvType }
+                val dynObj = normalizedObj.optJSONObject("dynamicPlayer")
+                val searchCfg = normalizedObj.optJSONObject("searchConfig")
+                val memSearchTpl = normalizedObj.optString("searchUrlTemplate", "").trim()
+                    .ifBlank { normalizedObj.optJSONObject("rules")?.optString("searchUrlTemplate", "").orEmpty().trim() }
                 val memMethod = searchCfg?.optString("method", "GET").orEmpty().ifBlank { "GET" }.uppercase(Locale.US)
+                val updatedAt = normalizedObj.optString("updatedAt", "").trim()
+                    .ifBlank { normalizedObj.optString("lastVerifiedAt", "").trim() }
+                    .ifBlank { normalizedObj.optString("firstMemorizedAt", "").trim() }
+                val lastVerifiedAt = normalizedObj.optString("lastVerifiedAt", "").trim().ifBlank { updatedAt }
+                val summaryHint = normalizedObj.optString("solutionSummary", "").trim()
+                    .ifBlank { normalizedObj.optString("summaryText", "").trim() }
                 list.add(
                     NativeMemoryItem(
                         host = host,
                         siteName = siteName,
                         category = category,
-                        useProxy = obj.optBoolean("useProxy", false),
-                        playableVerified = obj.optBoolean("playableVerified", false) ||
-                            obj.optString("playbackStatus", "").equals("ok", ignoreCase = true),
-                        searchVerified = obj.optBoolean("searchVerified", false) ||
-                            obj.optString("searchStatus", "").equals("ok", ignoreCase = true),
-                        updatedAt = obj.optString("updatedAt", "").trim(),
-                        searchBlob = "$siteName $host $category $memSearchTpl".lowercase(Locale.US),
-                        rawJson = obj,
-                        successCount = obj.optInt("successCount", 0).coerceAtLeast(0),
-                        lastVerifiedAt = obj.optString("lastVerifiedAt", "").trim().ifBlank { obj.optString("updatedAt", "").trim() },
+                        useProxy = normalizedObj.optBoolean("useProxy", false),
+                        playableVerified = normalizedObj.optBoolean("playableVerified", false) ||
+                            normalizedObj.optBoolean("playbackVerified", false) ||
+                            normalizedObj.optString("playbackStatus", "").equals("ok", ignoreCase = true) ||
+                            normalizedObj.optInt("playableCount", 0) > 0,
+                        searchVerified = normalizedObj.optBoolean("searchVerified", false) ||
+                            normalizedObj.optString("searchStatus", "").equals("ok", ignoreCase = true),
+                        updatedAt = updatedAt,
+                        searchBlob = "$siteName $host $category $memSearchTpl $summaryHint".lowercase(Locale.US),
+                        rawJson = normalizedObj,
+                        successCount = normalizedObj.optInt("successCount", 0).coerceAtLeast(0),
+                        lastVerifiedAt = lastVerifiedAt,
                         searchUrlTemplate = memSearchTpl,
                         searchMethod = memMethod,
                         dynamicPlayerEndpoint = dynObj?.optString("endpoint", "").orEmpty().trim(),
                         dynamicPlayerMethod = dynObj?.optString("method", "POST").orEmpty().ifBlank { "POST" }.uppercase(Locale.US),
                         dynamicPlayerEncryption = dynObj?.optString("encryption", "").orEmpty().trim(),
-                        homePageUrl = obj.optString("homePageUrl", "").trim(),
-                        searchTemplateLocked = obj.optBoolean("searchTemplateLocked", false),
+                        homePageUrl = normalizedObj.optString("homePageUrl", "").trim(),
+                        searchTemplateLocked = normalizedObj.optBoolean("searchTemplateLocked", false),
                     )
                 )
             }
@@ -7289,9 +7654,25 @@ class $className : MainAPI() {
     }
 
     fun extractHost(url: String): String {
-        if (url.isBlank()) return ""
+        val clean = url.trim()
+        if (clean.isEmpty()) return ""
         return try {
-            android.net.Uri.parse(url).host?.removePrefix("www.") ?: ""
+            val candidate = if (clean.contains("://")) clean else "https://$clean"
+            val parsedHost = android.net.Uri.parse(candidate).host?.trim()?.lowercase(Locale.US)
+            if (!parsedHost.isNullOrEmpty() && parsedHost.contains('.')) {
+                parsedHost.removePrefix("www.")
+            } else {
+                val bare = clean
+                    .substringAfter("://", clean)
+                    .substringBefore('/')
+                    .substringBefore('?')
+                    .substringBefore('#')
+                    .substringBefore(':')
+                    .trim()
+                    .lowercase(Locale.US)
+                    .removePrefix("www.")
+                if (bare.contains('.') && !bare.contains(' ')) bare else ""
+            }
         } catch (_: Throwable) {
             ""
         }
@@ -7387,8 +7768,16 @@ class $className : MainAPI() {
     // Detail Resolver, Real Stream Playback Verifier & Concurrent Verify Queue
     // =========================================================================
 
+    private val HTML_SCRIPT_STYLE_COMMENT_RE = Regex(
+        "<(?:script|style|noscript|svg|template)\\b[^>]*>[\\s\\S]*?</(?:script|style|noscript|svg|template)>|<!--[\\s\\S]*?-->",
+        RegexOption.IGNORE_CASE,
+    )
     private val HTML_TAG_STRIP_REGEX = Regex("<[^>]+>")
     private val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
+    private val CODE_LEAK_RE = Regex(
+        "(?:function\\s*\\(|=>|\\b(?:var|let|const|document|window|jQuery)\\b|\\$\\(|</|<div|<span|\\{\\s*[a-zA-Z0-9_-]+\\s*:|@media|rgba\\(|border-radius|px;|;\\s*var\\s)",
+        RegexOption.IGNORE_CASE,
+    )
     private val UNICODE_ESCAPE_REGEX = Regex("\\\\u([0-9a-fA-F]{4})")
     private val PERCENT_U_ESCAPE_REGEX = Regex("%u([0-9a-fA-F]{4})", RegexOption.IGNORE_CASE)
     private val PLAYER_AAAA_OBJ_REGEX = Regex("player_aaaa\\s*=\\s*(\\{[\\s\\S]{10,4000}?\\})\\s*[;<\\n]", RegexOption.IGNORE_CASE)
@@ -7413,17 +7802,27 @@ class $className : MainAPI() {
     private val XML_VIDEO_BLOCK_REGEX = Regex("<video>([\\s\\S]*?)</video>", RegexOption.IGNORE_CASE)
     private val XML_TAG_CACHE = HashMap<String, Regex>()
 
+    private fun looksLikeCodeOrMarkupTitle(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.isEmpty()) return true
+        if (CODE_LEAK_RE.containsMatchIn(t)) return true
+        if (t.count { it == '{' || it == '}' || it == '<' || it == '>' } >= 2) return true
+        return false
+    }
+
     private fun stripHtmlTagsCompact(raw: String, maxLen: Int = 500): String {
         if (raw.isBlank()) return ""
-        val decoded = raw
+        val withoutBlocks = HTML_SCRIPT_STYLE_COMMENT_RE.replace(raw, " ")
+        val noTags = HTML_TAG_STRIP_REGEX.replace(withoutBlocks, " ")
+        val decoded = noTags
             .replace("&nbsp;", " ")
             .replace("&amp;", "&")
             .replace("&quot;", "\"")
             .replace("&#39;", "'")
+            .replace("&apos;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
-        val noTags = HTML_TAG_STRIP_REGEX.replace(decoded, " ")
-        return WHITESPACE_COLLAPSE_REGEX.replace(noTags, " ").trim().take(maxLen)
+        return WHITESPACE_COLLAPSE_REGEX.replace(decoded, " ").trim().take(maxLen)
     }
 
     private fun resolveRelativeHttpUrl(baseUrl: String, candidate: String): String {
@@ -9645,16 +10044,17 @@ class $className : MainAPI() {
         if (existing != null) {
             for (i in 0 until existing.length()) {
                 val obj = existing.optJSONObject(i) ?: continue
-                val h = obj.optString("host", "").trim().lowercase(Locale.US)
-                if (h.isNotEmpty()) existingByHost[h] = obj
+                val h = readMemoryHostFromJson(obj)
+                if (h.isNotEmpty()) existingByHost[h] = ensureMemoryDualKeys(copyJsonObject(obj), h)
             }
         }
-        val out = JSONArray()
+        val mergedByHost = LinkedHashMap<String, JSONObject>(existingByHost)
         for (i in 0 until incoming.length()) {
             val inc = incoming.optJSONObject(i) ?: continue
-            val copy = copyJsonObject(inc)
-            val h = copy.optString("host", "").trim().lowercase(Locale.US)
-            val old = if (h.isNotEmpty()) existingByHost[h] else null
+            val h = readMemoryHostFromJson(inc)
+            if (h.isEmpty()) continue
+            val copy = ensureMemoryDualKeys(copyJsonObject(inc), h)
+            val old = existingByHost[h]
             val mergedProfile = mergeSyncedStreamLinkProfiles(
                 old?.optJSONObject("streamLinkProfile"),
                 copy.optJSONObject("streamLinkProfile"),
@@ -9662,8 +10062,10 @@ class $className : MainAPI() {
             if (mergedProfile != null) {
                 copy.put("streamLinkProfile", mergedProfile)
             }
-            out.put(copy)
+            mergedByHost[h] = copy
         }
+        val out = JSONArray()
+        mergedByHost.values.forEach { out.put(it) }
         return out
     }
 
@@ -9757,8 +10159,9 @@ class $className : MainAPI() {
     /** Scans homepage HTML anchors to extract and pick up to 6 clean suggested search keywords. */
     fun extractSuggestedKeywordsFromHtml(html: String, baseUrl: String): List<String> {
         if (html.isBlank()) return emptyList()
+        val safeHtml = HTML_SCRIPT_STYLE_COMMENT_RE.replace(html, " ")
         val samples = ArrayList<Pair<String, String>>(40)
-        for (m in HTML_ANCHOR_REGEX.findAll(html)) {
+        for (m in HTML_ANCHOR_REGEX.findAll(safeHtml)) {
             if (samples.size >= 40) break
             val attrs = m.groupValues[1]
             val inner = m.groupValues[2]
@@ -9773,7 +10176,7 @@ class $className : MainAPI() {
                 ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
                 ?: stripHtmlTagsCompact(inner, 80)
             val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
-            if (cleanTitle.length >= 2 && !isAdOrNoiseTitle(cleanTitle)) {
+            if (cleanTitle.length >= 2 && !looksLikeCodeOrMarkupTitle(cleanTitle) && !isAdOrNoiseTitle(cleanTitle)) {
                 samples.add(cleanTitle to absUrl)
             }
         }
@@ -9787,13 +10190,14 @@ class $className : MainAPI() {
         baseUrl: String,
         keyword: String,
     ): List<NativeVodSearchItem> {
+        val safeHtml = HTML_SCRIPT_STYLE_COMMENT_RE.replace(html, " ")
         val out = ArrayList<NativeVodSearchItem>()
         val seenUrls = HashSet<String>()
         val kwLower = keyword.trim().lowercase(Locale.US)
         val detailHints = arrayOf("/voddetail/", "/detail/", "/video/", "/movie/", "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/watch/", "/film/")
         val ignoreWords = arrayOf("首页", "登录", "注册", "留言", "APP", "下载", "排行", "专题", "分类", "更多", "下一页", "上一页")
 
-        HTML_ANCHOR_REGEX.findAll(html).forEach { m ->
+        HTML_ANCHOR_REGEX.findAll(safeHtml).forEach { m ->
             if (out.size >= 30) return@forEach
             val attrs = m.groupValues[1]
             val inner = m.groupValues[2]
@@ -9809,7 +10213,7 @@ class $className : MainAPI() {
                 ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
                 ?: stripHtmlTagsCompact(inner, 80)
             val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
-            if (cleanTitle.length < 2 || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
+            if (cleanTitle.length < 2 || looksLikeCodeOrMarkupTitle(cleanTitle) || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
             if (kwLower.isNotEmpty() &&
                 !cleanTitle.lowercase(Locale.US).contains(kwLower) &&
                 !urlMatchesDetailQuery(absUrl, kwLower) &&
@@ -9856,6 +10260,7 @@ class $className : MainAPI() {
         homePageUrl: String = "",
         searchTemplateLocked: Boolean = false,
         dynamicPlayerEndpoint: String? = null,
+        deadlineMs: Long = System.currentTimeMillis() + 11_000L,
     ): NativeVodSearchResult {
         val base = normalizeHttpUrlInput(rawBaseUrl)
         if (base.isEmpty()) return NativeVodSearchResult(ok = false, message = "无效站点地址")
@@ -9900,9 +10305,19 @@ class $className : MainAPI() {
         val discoveredJsSearch = ArrayList<Pair<String, String>>(6)
         val hrefRe = Regex("href\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
 
+        fun templateForTarget(targetUrl: String): String {
+            return if (cleanKw.isNotEmpty() && encoded.isNotEmpty() && targetUrl.contains(encoded)) {
+                targetUrl.replace(encoded, "{query}")
+            } else {
+                ""
+            }
+        }
+
         for (target in candidates) {
+            if (System.currentTimeMillis() > deadlineMs) break
             var attempt = 0
             while (attempt < 2) {
+                if (System.currentTimeMillis() > deadlineMs) break
                 attempt++
                 var conn: HttpURLConnection? = null
                 try {
@@ -9910,9 +10325,9 @@ class $className : MainAPI() {
                     conn = activeConn
                     activeConn.requestMethod = "GET"
                     activeConn.instanceFollowRedirects = true
-                    activeConn.connectTimeout = 5500
-                    activeConn.readTimeout = 7500
-                    activeConn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                    activeConn.connectTimeout = 3800
+                    activeConn.readTimeout = 5200
+                    activeConn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(target))
                     activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*")
                     val effectiveCookie = gateCookie.ifBlank { getEphemeralHostSessionCookie(target) }
                     if (effectiveCookie.isNotBlank()) activeConn.setRequestProperty("Cookie", effectiveCookie)
@@ -9950,6 +10365,7 @@ class $className : MainAPI() {
                                         latencyMs = latency,
                                         items = proxyItems,
                                         total = proxyItems.size,
+                                        searchTemplateUrl = templateForTarget(target),
                                     )
                                 }
                             }
@@ -9964,6 +10380,7 @@ class $className : MainAPI() {
                                     latencyMs = latency,
                                     items = genItems,
                                     total = genItems.size,
+                                    searchTemplateUrl = templateForTarget(target),
                                 )
                             }
                         } catch (_: Throwable) {
@@ -10018,6 +10435,7 @@ class $className : MainAPI() {
                             latencyMs = latency,
                             items = ssrItems,
                             total = ssrItems.size,
+                            searchTemplateUrl = templateForTarget(target),
                         )
                     }
 
@@ -10033,6 +10451,7 @@ class $className : MainAPI() {
                             latencyMs = latency,
                             items = htmlItems,
                             total = htmlItems.size,
+                            searchTemplateUrl = templateForTarget(target),
                         )
                     }
 
@@ -10048,6 +10467,7 @@ class $className : MainAPI() {
                             latencyMs = latency,
                             items = ldItems,
                             total = ldItems.size,
+                            searchTemplateUrl = templateForTarget(target),
                         )
                     }
 
@@ -10063,6 +10483,7 @@ class $className : MainAPI() {
                             latencyMs = latency,
                             items = xmlItems,
                             total = xmlItems.size,
+                            searchTemplateUrl = templateForTarget(target),
                         )
                     }
                     break
@@ -10074,10 +10495,11 @@ class $className : MainAPI() {
             }
         }
 
-        if (cleanKw.isNotEmpty()) {
+        if (cleanKw.isNotEmpty() && System.currentTimeMillis() <= deadlineMs) {
             // 4b. Hidden JS AJAX search endpoints discovered from inline scripts
             if (discoveredJsSearch.isNotEmpty()) {
                 for ((method, tpl) in discoveredJsSearch.take(2)) {
+                    if (System.currentTimeMillis() > deadlineMs) break
                     val pathWithQuery = tpl.replace("{q}", encoded)
                     val apiUrl = resolveRelativeHttpUrl(origin, pathWithQuery)
                     if (apiUrl.isEmpty()) continue
@@ -10089,13 +10511,14 @@ class $className : MainAPI() {
                         )
                         jsConn = activeJs
                         activeJs.requestMethod = method
-                        activeJs.connectTimeout = 4500
-                        activeJs.readTimeout = 6000
-                        activeJs.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                        activeJs.connectTimeout = 3800
+                        activeJs.readTimeout = 5000
+                        activeJs.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(apiUrl))
                         activeJs.setRequestProperty("Accept", "application/json,text/html,*/*")
                         activeJs.setRequestProperty("X-Requested-With", "XMLHttpRequest")
                         activeJs.setRequestProperty("Referer", "$origin/")
-                        if (gateCookie.isNotBlank()) activeJs.setRequestProperty("Cookie", gateCookie)
+                        val effCk = gateCookie.ifBlank { getEphemeralHostSessionCookie(apiUrl) }
+                        if (effCk.isNotBlank()) activeJs.setRequestProperty("Cookie", effCk)
                         if (method == "POST") {
                             activeJs.doOutput = true
                             activeJs.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -10121,6 +10544,7 @@ class $className : MainAPI() {
                                     latencyMs = latency,
                                     items = jsItems,
                                     total = jsItems.size,
+                                    searchTemplateUrl = resolveRelativeHttpUrl(origin, tpl.replace("{q}", "{query}")),
                                 )
                             }
                         }
@@ -10131,40 +10555,44 @@ class $className : MainAPI() {
                 }
             }
 
-            // 5. Active RSS feed probe fallback (/rss.xml, MacCMS page 2, /feed/)
-            val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie)
-            if (rssItems.isNotEmpty()) {
-                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                appendLog("INFO", "RSS_PROBE", "${siteName.ifBlank { extractHost(base) }} 主动 RSS 命中 ${rssItems.size} 部 (${latency}ms)")
-                return NativeVodSearchResult(
-                    ok = true,
-                    message = "RSS 源命中 ${rssItems.size} 部 · ${latency}ms",
-                    endpointUrl = "$origin/rss.xml",
-                    latencyMs = latency,
-                    items = rssItems,
-                    total = rssItems.size,
-                )
+            if (System.currentTimeMillis() <= deadlineMs) {
+                // 5. Active RSS feed probe fallback (/rss.xml, MacCMS page 2, /feed/)
+                val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
+                if (rssItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "RSS_PROBE", "${siteName.ifBlank { extractHost(base) }} 主动 RSS 命中 ${rssItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "RSS 源命中 ${rssItems.size} 部 · ${latency}ms",
+                        endpointUrl = "$origin/rss.xml",
+                        latencyMs = latency,
+                        items = rssItems,
+                        total = rssItems.size,
+                    )
+                }
             }
 
-            // 6. Direct Slug probe fallback from inferred detail URL pattern
-            val inferredIdPattern = inferDetailUrlPatternFromSamples(discoveredDetailUrls, origin)
-            if (!inferredIdPattern.isNullOrBlank()) {
-                appendLog("INFO", "ID_PATTERN", "${extractHost(base)} 推导数字详情模板：$inferredIdPattern")
-            }
-            val slugPattern = inferSlugDetailPatternFromUrls(discoveredDetailUrls, origin)
-                ?: "/video/{slug}.html"
-            val slugItems = probeDirectSlugSearch(slugPattern, cleanKw, origin, siteName, useProxy, gateCookie)
-            if (slugItems.isNotEmpty()) {
-                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                appendLog("INFO", "SLUG_PROBE", "${siteName.ifBlank { extractHost(base) }} Slug 直达命中 ${slugItems.size} 部 (${latency}ms)")
-                return NativeVodSearchResult(
-                    ok = true,
-                    message = "Slug 直达命中 ${slugItems.size} 部 · ${latency}ms",
-                    endpointUrl = origin,
-                    latencyMs = latency,
-                    items = slugItems,
-                    total = slugItems.size,
-                )
+            if (System.currentTimeMillis() <= deadlineMs) {
+                // 6. Direct Slug probe fallback from inferred detail URL pattern
+                val inferredIdPattern = inferDetailUrlPatternFromSamples(discoveredDetailUrls, origin)
+                if (!inferredIdPattern.isNullOrBlank()) {
+                    appendLog("INFO", "ID_PATTERN", "${extractHost(base)} 推导数字详情模板：$inferredIdPattern")
+                }
+                val slugPattern = inferSlugDetailPatternFromUrls(discoveredDetailUrls, origin)
+                    ?: "/video/{slug}.html"
+                val slugItems = probeDirectSlugSearch(slugPattern, cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
+                if (slugItems.isNotEmpty()) {
+                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                    appendLog("INFO", "SLUG_PROBE", "${siteName.ifBlank { extractHost(base) }} Slug 直达命中 ${slugItems.size} 部 (${latency}ms)")
+                    return NativeVodSearchResult(
+                        ok = true,
+                        message = "Slug 直达命中 ${slugItems.size} 部 · ${latency}ms",
+                        endpointUrl = origin,
+                        latencyMs = latency,
+                        items = slugItems,
+                        total = slugItems.size,
+                    )
+                }
             }
         }
 
@@ -10175,6 +10603,7 @@ class $className : MainAPI() {
         val hint = when {
             preferSilentSniff -> "HTML/SSR 未命中（检测到 SPA 空壳，建议直接走静默嗅探或内置浏览器抓取）"
             !detectedLoginUrl.isNullOrBlank() -> "站点可能需要登录（登录页：$detectedLoginUrl）"
+            System.currentTimeMillis() > deadlineMs -> "搜索超时，建议先点击「打开」过站点验证或换用其它站点"
             else -> "HTML/SSR 未命中结果"
         }
         return NativeVodSearchResult(ok = false, message = hint)
@@ -10193,9 +10622,9 @@ class $className : MainAPI() {
             conn = ProxyRouter.openConnection(URL(target), useProxy)
             conn.requestMethod = "GET"
             conn.instanceFollowRedirects = true
-            conn.connectTimeout = 6000
-            conn.readTimeout = 8000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+            conn.connectTimeout = 4500
+            conn.readTimeout = 6000
+            conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(target))
             conn.setRequestProperty("Referer", item.sourceBaseUrl)
             val ephCookie = getEphemeralHostSessionCookie(target)
             if (ephCookie.isNotBlank()) {
@@ -10451,9 +10880,9 @@ class $className : MainAPI() {
                 conn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
-                conn.connectTimeout = 5500
-                conn.readTimeout = 7000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                conn.connectTimeout = 4500
+                conn.readTimeout = 6000
+                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(targetUrl))
                 if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
                 val ephCookie = getEphemeralHostSessionCookie(targetUrl)
                 if (ephCookie.isNotEmpty()) conn.setRequestProperty("Cookie", ephCookie)
@@ -10577,10 +11006,12 @@ class $className : MainAPI() {
                 conn = ProxyRouter.openConnection(URL(url), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
-                conn.connectTimeout = 5500
-                conn.readTimeout = 7000
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36")
+                conn.connectTimeout = 4500
+                conn.readTimeout = 6000
+                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(url))
                 if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
+                val vCookie = getEphemeralHostSessionCookie(url)
+                if (vCookie.isNotEmpty()) conn.setRequestProperty("Cookie", vCookie)
                 if (!rangeHeader.isNullOrBlank()) conn.setRequestProperty("Range", rangeHeader)
                 val code = conn.responseCode
                 val finalU = conn.url?.toString() ?: url
@@ -11314,12 +11745,16 @@ class $className : MainAPI() {
                 if (rec.host.equals(cleanHost, ignoreCase = true)) {
                     found = true
                     val copy = copyJsonObject(rec.rawJson)
-                    copy.put("siteName", siteName.trim().ifBlank { rec.siteName })
+                    val nextName = siteName.trim().ifBlank { rec.siteName }
+                    copy.put("siteName", nextName)
+                    copy.put("name", nextName)
                     copy.put("category", category.trim().ifBlank { rec.category })
                     copy.put("useProxy", useProxy)
                     copy.put("playableVerified", playableVerified)
+                    copy.put("playbackVerified", playableVerified)
                     copy.put("searchVerified", searchVerified)
                     copy.put("cmsApiUrl", cmsApiUrl.trim())
+                    copy.put("apiEndpoint", cmsApiUrl.trim())
                     copy.put("searchUrlTemplate", searchTemplate.trim())
                     copy.put("notes", notes.trim())
                     if (parsedRulesObj != null) {
@@ -11327,7 +11762,10 @@ class $className : MainAPI() {
                     } else if (rulesJson.isBlank()) {
                         copy.remove("rules")
                     }
-                    copy.put("updatedAt", formatIsoUtc(System.currentTimeMillis()))
+                    val nowTs = formatIsoUtc(System.currentTimeMillis())
+                    copy.put("updatedAt", nowTs)
+                    copy.put("lastVerifiedAt", nowTs)
+                    ensureMemoryDualKeys(copy, rec.host)
                     outArr.put(copy)
                 } else {
                     outArr.put(rec.rawJson)
@@ -11599,13 +12037,11 @@ class $className : MainAPI() {
             var snap = loadSnapshot(context)
             val nowIso = formatIsoUtc(System.currentTimeMillis())
             if (memoryJson != null) {
-                val hKey = memoryJson.optString("host", "").ifBlank {
-                    extractHost(memoryJson.optString("domain", ""))
-                }.trim().lowercase(Locale.US)
+                val hKey = readMemoryHostFromJson(memoryJson)
                 if (hKey.isNotEmpty()) {
                     val map = LinkedHashMap<String, JSONObject>(snap.memoryRecords.size + 1)
                     for (m in snap.memoryRecords) {
-                        map[m.host.lowercase(Locale.US)] = copyJsonObject(m.rawJson)
+                        map[m.host.lowercase(Locale.US)] = ensureMemoryDualKeys(copyJsonObject(m.rawJson), m.host)
                     }
                     val prev = map[hKey]
                     val merged = if (prev != null) copyJsonObject(prev) else JSONObject()
@@ -11617,8 +12053,8 @@ class $className : MainAPI() {
                             merged.put(k, v)
                         }
                     }
-                    merged.put("host", hKey)
                     if (!merged.has("updatedAt")) merged.put("updatedAt", nowIso)
+                    ensureMemoryDualKeys(merged, hKey)
                     map[hKey] = merged
                     val outMem = JSONArray()
                     map.values.forEach { outMem.put(it) }
@@ -11821,38 +12257,43 @@ class $className : MainAPI() {
                     if (isReplace) {
                         for (i in 0 until memoryArray.length()) {
                             val obj = memoryArray.optJSONObject(i) ?: continue
-                            val host = obj.optString("host", "").ifBlank { extractHost(obj.optString("domain", "")) }.trim().lowercase(Locale.US)
+                            val host = readMemoryHostFromJson(obj)
                             if (host.isEmpty()) continue
-                            val copy = copyJsonObject(obj).put("host", host)
+                            val copy = ensureMemoryDualKeys(copyJsonObject(obj), host)
                             outMem.put(copy)
                             restoredMemories++
                         }
                     } else {
                         val map = LinkedHashMap<String, JSONObject>(snap.memoryRecords.size + memoryArray.length())
                         for (m in snap.memoryRecords) {
-                            map[m.host.lowercase(Locale.US)] = copyJsonObject(m.rawJson)
+                            map[m.host.lowercase(Locale.US)] = ensureMemoryDualKeys(copyJsonObject(m.rawJson), m.host)
                         }
                         for (i in 0 until memoryArray.length()) {
                             val obj = memoryArray.optJSONObject(i) ?: continue
-                            val host = obj.optString("host", "").ifBlank { extractHost(obj.optString("domain", "")) }.trim().lowercase(Locale.US)
+                            val host = readMemoryHostFromJson(obj)
                             if (host.isEmpty()) continue
                             val existing = map[host]
                             if (existing == null) {
-                                map[host] = copyJsonObject(obj).put("host", host)
+                                map[host] = ensureMemoryDualKeys(copyJsonObject(obj), host)
                                 restoredMemories++
                             } else {
                                 val merged = copyJsonObject(existing)
                                 val incPlay = obj.optBoolean("playableVerified", obj.optBoolean("playbackVerified", false))
                                 val incSearch = obj.optBoolean("searchVerified", false)
-                                if (incPlay) merged.put("playableVerified", true)
+                                if (incPlay) {
+                                    merged.put("playableVerified", true)
+                                    merged.put("playbackVerified", true)
+                                }
                                 if (incSearch) merged.put("searchVerified", true)
-                                if (merged.optString("cmsApiUrl", "").isBlank() && obj.optString("cmsApiUrl", "").isNotBlank()) {
-                                    merged.put("cmsApiUrl", obj.optString("cmsApiUrl", ""))
+                                val incCms = obj.optString("cmsApiUrl", "").ifBlank { obj.optString("apiEndpoint", "") }
+                                if (merged.optString("cmsApiUrl", "").isBlank() && incCms.isNotBlank()) {
+                                    merged.put("cmsApiUrl", incCms)
+                                    merged.put("apiEndpoint", incCms)
                                 }
                                 if (merged.optString("searchUrlTemplate", "").isBlank() && obj.optString("searchUrlTemplate", "").isNotBlank()) {
                                     merged.put("searchUrlTemplate", obj.optString("searchUrlTemplate", ""))
                                 }
-                                map[host] = merged
+                                map[host] = ensureMemoryDualKeys(merged, host)
                                 restoredMemories++
                             }
                         }
@@ -12052,16 +12493,20 @@ class $className : MainAPI() {
                     val memObj = JSONObject().apply {
                         put("id", "mem-$host")
                         put("host", host)
+                        put("domain", host)
+                        put("rootDomain", host)
                         put("mainUrl", site.baseUrl)
                         put("siteName", site.name)
                         put("name", site.name)
                         put("category", ws.category.ifBlank { "综合影视" })
                         put("cmsType", cmsType)
                         put("cmsApiUrl", site.cmsApiUrl)
+                        put("apiEndpoint", site.cmsApiUrl)
                         put("searchUrlTemplate", rules?.optString("searchUrlTemplate", "").orEmpty())
                         put("listSelector", rules?.optString("listSelector", "").orEmpty())
                         put("detailSelector", rules?.optString("detailSelector", "").orEmpty())
                         put("playableVerified", true)
+                        put("playbackVerified", true)
                         put("searchVerified", site.searchVerified)
                         put("useProxy", site.useProxy)
                         put("requiresWebView", site.rawJson.optBoolean("requiresWebView", false))
@@ -12072,6 +12517,7 @@ class $className : MainAPI() {
                             append(" · 已验证可播")
                         })
                         put("updatedAt", nowIso)
+                        put("lastVerifiedAt", nowIso)
                         if (rules != null) put("rules", copyJsonObject(rules))
                     }
                     mergedArr.put(memObj)
