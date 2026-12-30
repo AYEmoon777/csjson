@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import java.net.URL
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -355,8 +356,16 @@ fun NativeDockedVideoDetailDrawer(
         val cleanPage = session.pageUrl.trim()
         val cleanDetail = session.detailUrl.trim()
         val cleanRef = session.referer.trim()
+        val refUrl = cleanPage.ifBlank { cleanDetail }.ifBlank { cleanRef }
         val originBase = session.origin.trim().ifBlank {
-            NativeStore.extractOriginUrl(cleanPage.ifBlank { cleanDetail }.ifBlank { cleanRef })
+            if (refUrl.startsWith("http", ignoreCase = true)) {
+                runCatching {
+                    val u = URL(refUrl)
+                    if (u.authority.isNullOrBlank()) "" else "${u.protocol}://${u.authority}"
+                }.getOrDefault("")
+            } else {
+                ""
+            }
         }
         if (cleanStream.isNotEmpty()) {
             list.add(DrawerGroupedLink("stream", "视频直链", cleanStream, canOpenBrowser = false))

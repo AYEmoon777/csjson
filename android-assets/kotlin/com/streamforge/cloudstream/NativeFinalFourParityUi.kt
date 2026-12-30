@@ -1,5 +1,7 @@
 package com.streamforge.cloudstream
 
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -946,7 +948,14 @@ fun NativeCloudSyncV2Card(
                                     if (onJumpToGithubAuth != null) {
                                         onJumpToGithubAuth()
                                     } else {
-                                        uiOpenUrl(context, NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL)
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL))
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }.onFailure {
+                                            Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
                                 },
                                 shape = RoundedCornerShape(7.dp),
@@ -957,7 +966,16 @@ fun NativeCloudSyncV2Card(
                                 Text("方式 1：打开 8 位授权页", fontSize = 10.sp, color = StreamForgeLightColors.Blue700, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             OutlinedButton(
-                                onClick = { uiOpenUrl(context, NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL) },
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, Uri.parse(NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL))
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
                                 shape = RoundedCornerShape(7.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
