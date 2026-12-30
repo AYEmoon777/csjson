@@ -821,12 +821,12 @@ fun NativeYoutubePlayerOverlay(
                         var gestureMode = "none" // "none" | "yt_pull" | "fs_pull" | "mini_drag" | "mini_pinch" | "boost2x"
                         val startYtP = ytProgress.value
                         val startFsP = portraitFsProgress.value
-                        val miniStartRect = customMiniRect ?: NativeYoutubeGeometry.getYoutubeMiniRect(
+                        val miniStartRect: NativePipRect = customMiniRect ?: NativeYoutubeGeometry.getYoutubeMiniRect(
                             viewport = viewport,
                             aspectRatio = aspectRatio,
-                            preferredMiniWidth = preferredMiniWidthDp,
-                        )
-                        var liveMiniRect = miniStartRect
+                            preferredWidth = preferredMiniWidthDp,
+                        ).let { f -> NativePipRect(x = f.x, y = f.y, width = f.width) }
+                        var liveMiniRect: NativePipRect = miniStartRect
 
                         // Arm YouTube long-press 2x speed boost in top-docked or portrait fullscreen mode
                         val boostJob = if (!isMiniSettled && playbackError.isEmpty()) {
