@@ -5709,7 +5709,7 @@ class $className : MainAPI() {
         }
     }
 
-    private fun formatIsoUtc(epochMs: Long): String {
+    fun formatIsoUtc(epochMs: Long): String {
         return (utcIsoMillisFmt.get() ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)).format(Date(epochMs))
     }
 

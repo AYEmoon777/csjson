@@ -1846,7 +1846,8 @@ object NativeRepoZipImporterEngine {
         val warnings = ArrayList<String>()
 
         // 1. Prefer lossless workspace-backup.json
-        jsonFiles["workspace-backup.json"]?.let { backupText ->
+        val backupText = jsonFiles["workspace-backup.json"]
+        if (backupText != null) {
             try {
                 val backup = JSONObject(backupText)
                 val ws = backup.optJSONObject("workspace")

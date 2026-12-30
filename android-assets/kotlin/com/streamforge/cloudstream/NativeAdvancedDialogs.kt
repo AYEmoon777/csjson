@@ -1111,7 +1111,7 @@ fun NativeFullSmartBrainDialog(
                         onClick = {
                             running = true
                             scope.launch {
-                                val (updatedSnap, msg) = withContext(Dispatchers.IO) {
+                                val (msg, updatedSnap) = withContext(Dispatchers.IO) {
                                     NativeStore.applySmartBrainAutoOptimize(context, activeWorkspaceId)
                                 }
                                 running = false

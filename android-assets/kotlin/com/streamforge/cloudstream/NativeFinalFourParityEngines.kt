@@ -465,8 +465,9 @@ object NativeAutoPipelineSingleEngine {
         }
         if (rootMem != null) {
             val matchTag = if (rootMem.host.equals(initialHost, ignoreCase = true)) "本站记忆" else "同根域名(${rootMem.host})"
+            val memCmsApi = rootMem.rawJson.optString("cmsApiUrl", "")
             val note = "命中$matchTag：${rootMem.category.ifBlank { "已验证模板" }}" +
-                if (rootMem.cmsApiUrl.isNotBlank()) " · CMS 直连" else ""
+                if (memCmsApi.isNotBlank()) " · CMS 直连" else ""
             state = state.copy(matchedMemoryNote = note)
             val memNeedsWebView = rootMem.rawJson.optBoolean("requiresWebView", false) ||
                 rootMem.rawJson.optBoolean("usedBrowserSniff", false)
@@ -627,8 +628,9 @@ object NativeAutoPipelineSingleEngine {
         if (rootMem == null && siteJson != null && snap.memoryRecords.isNotEmpty()) {
             val famKey = cmsType.lowercase(Locale.US)
             val transferHit = snap.memoryRecords.firstOrNull { rec ->
+                val recCmsApi = rec.rawJson.optString("cmsApiUrl", "")
                 (famKey.isNotEmpty() && rec.category.lowercase(Locale.US).contains(famKey.take(6))) ||
-                    (cmsApiUrl.isNotEmpty() && rec.cmsApiUrl.isNotEmpty())
+                    (cmsApiUrl.isNotEmpty() && recCmsApi.isNotEmpty())
             }
             if (transferHit != null) {
                 val transferText = "跨站迁移命中「${transferHit.siteName}」(${transferHit.host}) · 复用同类模板策略"
@@ -695,11 +697,12 @@ object NativeAutoPipelineSingleEngine {
                     cmsApiUrl = cmsSearch.endpointUrl
                     siteJson?.put("cmsApiUrl", cmsApiUrl)
                 }
-                directVodItem = cmsSearch.items.firstOrNull { it.playLines.any { l -> l.hasDirectStream } }
+                val pickedVod = cmsSearch.items.firstOrNull { it.playLines.any { l -> l.hasDirectStream } }
                     ?: cmsSearch.items.first()
-                targetTitle = directVodItem.title
-                targetDetailUrl = targetDetailUrl.ifBlank { directVodItem.detailUrl.ifBlank { effectiveUrl } }
-                val firstEpStream = directVodItem.playLines.firstOrNull { it.hasDirectStream }?.episodes?.firstOrNull()?.url
+                directVodItem = pickedVod
+                targetTitle = pickedVod.title
+                targetDetailUrl = targetDetailUrl.ifBlank { pickedVod.detailUrl.ifBlank { effectiveUrl } }
+                val firstEpStream = pickedVod.playLines.firstOrNull { it.hasDirectStream }?.episodes?.firstOrNull()?.url
                 if (!firstEpStream.isNullOrBlank()) collectedStreams.add(firstEpStream)
                 addDecision("搜片实测通过：命中 ${cmsSearch.items.size} 条结果（示例「$targetTitle」）")
                 setStep(
@@ -718,9 +721,10 @@ object NativeAutoPipelineSingleEngine {
                 )
                 if (htmlSearch.ok && htmlSearch.items.isNotEmpty()) {
                     searchVerified = true
-                    directVodItem = htmlSearch.items.first()
-                    targetTitle = directVodItem.title
-                    targetDetailUrl = targetDetailUrl.ifBlank { directVodItem.detailUrl }
+                    val pickedHtmlVod = htmlSearch.items.first()
+                    directVodItem = pickedHtmlVod
+                    targetTitle = pickedHtmlVod.title
+                    targetDetailUrl = targetDetailUrl.ifBlank { pickedHtmlVod.detailUrl }
                     addDecision("HTML/SSR 搜索命中 ${htmlSearch.items.size} 部影片")
                     setStep(
                         "search",
@@ -781,10 +785,11 @@ object NativeAutoPipelineSingleEngine {
 
         // 4B. Resolve VOD detail episodes / inline streams via pure-native AutoDecrypt
         if (verifiedPlayableStreams.isEmpty()) {
-            val detailItem = if (directVodItem != null && directVodItem.playLines.isEmpty() && targetDetailUrl.isNotEmpty()) {
-                NativeStore.fetchVodItemDetail(directVodItem, useProxy)
-            } else if (directVodItem != null) {
-                directVodItem
+            val capturedDirectVod = directVodItem
+            val detailItem = if (capturedDirectVod != null && capturedDirectVod.playLines.isEmpty() && targetDetailUrl.isNotEmpty()) {
+                NativeStore.fetchVodItemDetail(capturedDirectVod, useProxy)
+            } else if (capturedDirectVod != null) {
+                capturedDirectVod
             } else if (targetDetailUrl.isNotEmpty()) {
                 NativeStore.fetchVodItemDetail(
                     NativeVodSearchItem(
