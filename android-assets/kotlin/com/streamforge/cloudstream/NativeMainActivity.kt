@@ -680,14 +680,28 @@ private fun NativeMainShell(
     }
 
     fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false, skipAutoSniff: Boolean = false) {
-        if (!skipAutoSniff && NativeStore.shouldAutoResumeViaSniff(item)) {
-            val targetPage = NativeStore.getResumeTargetPageUrl(item)
-            if (!targetPage.isNullOrBlank()) {
-                Toast.makeText(context, "直链可能已过期或为干扰流，正在自动重抓...", Toast.LENGTH_SHORT).show()
-                launchBrowserRecapture(item) { refreshed ->
-                    resumeHistoryItem(refreshed, fromStart = fromStart, skipAutoSniff = true)
+        if (!skipAutoSniff) {
+            when (NativeStore.chooseFastRecoveryPhase(item)) {
+                "silent_sniff" -> {
+                    if (NativeStore.shouldAutoResumeViaSniff(item)) {
+                        val targetPage = NativeStore.getResumeTargetPageUrl(item)
+                        if (!targetPage.isNullOrBlank()) {
+                            Toast.makeText(context, "直链可能已过期或为干扰流，正在自动重抓...", Toast.LENGTH_SHORT).show()
+                            launchBrowserRecapture(item) { refreshed ->
+                                resumeHistoryItem(refreshed, fromStart = fromStart, skipAutoSniff = true)
+                            }
+                            return
+                        }
+                    }
                 }
-                return
+                "detail_refetch" -> {
+                    val targetPage = NativeStore.getResumeTargetPageUrl(item)
+                    if (!targetPage.isNullOrBlank()) {
+                        Toast.makeText(context, "缺少可用直链，正在打开详情页恢复播放...", Toast.LENGTH_SHORT).show()
+                        onOpenInAppBrowser(targetPage)
+                        return
+                    }
+                }
             }
         }
         if (item.streamUrl.isNotBlank()) {
@@ -1462,8 +1476,20 @@ private fun NativeMainShell(
                         editingWorkspace = ws
                     },
                     onPublishWorkspace = { ws ->
-                        gitHubPublishTargetWs = ws
-                        showGitHubPublishModal = true
+                        val issues = NativeStore.validateCloudStreamRepo(ws)
+                        val errors = issues.filter { it.first == "error" }
+                        val warnings = issues.filter { it.first == "warn" }
+                        if (errors.isNotEmpty()) {
+                            val msg = "发布前校验未通过：${errors.first().second}"
+                            statusBanner = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        } else {
+                            if (warnings.isNotEmpty()) {
+                                Toast.makeText(context, "校验提醒：${warnings.first().second}", Toast.LENGTH_SHORT).show()
+                            }
+                            gitHubPublishTargetWs = ws
+                            showGitHubPublishModal = true
+                        }
                     },
                 )
 
@@ -3964,6 +3990,7 @@ private fun NativeMemoryAndHistoryScreen(
     var historyQuery by remember { mutableStateOf("") }
     var historyStatusFilter by remember { mutableStateOf(0) } // 0=all, 1=in_progress, 2=completed, 3=hls, 4=playlist
     var historySortMode by remember { mutableStateOf(0) } // 0=recent, 1=progress, 2=title
+    var dedupeSeries by remember { mutableStateOf(false) }
     var selectedTags by remember { mutableStateOf<Set<String>>(emptySet()) }
     var tagMatchMode by remember { mutableStateOf("all") } // "all" | "any"
     var siteFilterKey by remember { mutableStateOf("all") }
@@ -4064,10 +4091,11 @@ private fun NativeMemoryAndHistoryScreen(
                     q.isEmpty() || item.searchBlob.contains(q)
                 }
             }
+            val dedupedList = if (dedupeSeries) NativeStore.dedupeSeriesHistoryItems(baseList) else baseList
             when (historySortMode) {
-                1 -> baseList.sortedByDescending { it.progressRatio }
-                2 -> baseList.sortedBy { it.title.lowercase(Locale.US) }
-                else -> baseList
+                1 -> dedupedList.sortedByDescending { it.progressRatio }
+                2 -> dedupedList.sortedBy { it.title.lowercase(Locale.US) }
+                else -> dedupedList
             }
         }
     }
@@ -4259,7 +4287,12 @@ private fun NativeMemoryAndHistoryScreen(
                             maxLines = 1,
                         )
                     }
-                    if (historyQuery.isNotBlank() || historyStatusFilter != 0 || siteFilterKey != "all" || selectedTags.isNotEmpty()) {
+                    FilterChipPill(
+                        label = "聚合剧集",
+                        active = dedupeSeries,
+                        onClick = { dedupeSeries = !dedupeSeries },
+                    )
+                    if (historyQuery.isNotBlank() || historyStatusFilter != 0 || siteFilterKey != "all" || selectedTags.isNotEmpty() || dedupeSeries) {
                         Surface(
                             color = StreamForgeLightColors.Slate100,
                             border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
@@ -4269,6 +4302,7 @@ private fun NativeMemoryAndHistoryScreen(
                                 historyStatusFilter = 0
                                 siteFilterKey = "all"
                                 selectedTags = emptySet()
+                                dedupeSeries = false
                             },
                         ) {
                             Text(
@@ -6744,6 +6778,16 @@ private fun NativeAddWorkspaceDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(8.dp),
+                )
+                val suggestedSlug = remember(label, category) {
+                    NativeStore.suggestGithubRepoName(label, category)
+                }
+                Text(
+                    text = "建议 GitHub 仓库名：$suggestedSlug",
+                    fontSize = 10.5.sp,
+                    color = StreamForgeLightColors.Slate500,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         },

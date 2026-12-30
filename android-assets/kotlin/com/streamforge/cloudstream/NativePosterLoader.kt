@@ -134,6 +134,62 @@ object NativePosterLoader {
         return deleted
     }
 
+    /** Evicts a single poster URL from RAM cache, negative cache, hash cache, and disk cache. */
+    fun evictPosterUrl(context: Context, rawUrl: String) {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return
+        val isDataUrl = url.startsWith("data:", ignoreCase = true)
+        val keySuffix = if (isDataUrl) "${url.take(128)}:${url.length}" else url
+        failedCache.remove(url)
+        val ramKeys = memoryCache.snapshot().keys.filter { it.endsWith("|$keySuffix") }
+        for (k in ramKeys) {
+            memoryCache.remove(k)
+        }
+        if (isDataUrl) return
+        try {
+            val hash = sha256Hex(url)
+            val diskFile = File(File(context.applicationContext.cacheDir, DISK_DIR_NAME), "$hash.img")
+            if (diskFile.exists()) diskFile.delete()
+        } catch (_: Throwable) {
+            // ignore delete failure
+        }
+        hashCache.remove(url)
+    }
+
+    /** Detects image MIME type from Base64 magic bytes (PNG/JPEG/GIF/WebP), overriding generic octet-stream hints. */
+    fun detectImageMimeFromBase64(base64Payload: String, contentTypeHint: String = ""): String {
+        val hint = contentTypeHint.substringBefore(';').trim().lowercase(java.util.Locale.US)
+        if (hint.startsWith("image/") && hint != "image/unknown") return hint
+        val clean = base64Payload.trimStart()
+        return when {
+            clean.startsWith("iVBOR") -> "image/png"
+            clean.startsWith("/9j/") -> "image/jpeg"
+            clean.startsWith("R0lGOD") -> "image/gif"
+            clean.startsWith("UklGR") -> "image/webp"
+            else -> if (hint.isNotEmpty() && hint != "application/octet-stream") hint else "image/jpeg"
+        }
+    }
+
+    /** Decodes a data:image/* or octet-stream Base64 data URL into a downsampled ImageBitmap using magic-byte sniffing. */
+    private fun decodeDataImageUrl(dataUrl: String, maxDimPx: Int): ImageBitmap? {
+        val trimmed = dataUrl.trim()
+        if (!trimmed.startsWith("data:", ignoreCase = true)) return null
+        val commaIdx = trimmed.indexOf(',')
+        if (commaIdx <= 5 || commaIdx >= trimmed.length - 1) return null
+        val meta = trimmed.substring(5, commaIdx)
+        if (!meta.contains(";base64", ignoreCase = true)) return null
+        val hintMime = meta.substringBefore(';').trim()
+        val b64 = trimmed.substring(commaIdx + 1)
+        val detectedMime = detectImageMimeFromBase64(b64, hintMime)
+        if (!detectedMime.startsWith("image/")) return null
+        return try {
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            if (bytes.size < 32 || bytes.size > MAX_DOWNLOAD_BYTES) null else decodeDownsampled(bytes, maxDimPx)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /**
      * Bounded low-concurrency background prefetch for upcoming poster thumbnails.
      * Skips URLs already in RAM or recently failed so scroll stays silky smooth.
@@ -198,6 +254,14 @@ object NativePosterLoader {
         maxDimPx: Int = 280,
     ): ImageBitmap? {
         val url = rawUrl.trim()
+        if (url.startsWith("data:", ignoreCase = true)) {
+            val targetDim = maxDimPx.coerceIn(64, 640)
+            val cacheKey = buildCacheKey(url.take(128) + ":" + url.length, targetDim)
+            memoryCache.get(cacheKey)?.let { return it }
+            val decoded = decodeDataImageUrl(url, targetDim)
+            if (decoded != null) memoryCache.put(cacheKey, decoded)
+            return decoded
+        }
         if (!isAllowedHttpUrl(url)) return null
         val targetDim = maxDimPx.coerceIn(64, 640)
         val cacheKey = buildCacheKey(url, targetDim)

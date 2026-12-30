@@ -212,7 +212,10 @@ fun NativeAutoPipelineFullDialog(
     var finalSummary by remember { mutableStateOf<NativeAutoPipelineSummary?>(null) }
     var batchPassQueue by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    val parsedUrls = remember(rawUrlsText) { NativeStore.extractHttpUrlsFromText(rawUrlsText) }
+    val batchPreflight = remember(rawUrlsText) { NativeStore.parseUrlBatch(rawUrlsText) }
+    val parsedUrls = batchPreflight.first
+    val batchDupCount = batchPreflight.second
+    val batchInvalidUrls = batchPreflight.third
     val anyBusy = singleRunning || batchRunning
 
     fun launchNextBatchHumanUrl(queue: List<String>) {
@@ -563,7 +566,13 @@ fun NativeAutoPipelineFullDialog(
                         value = rawUrlsText,
                         onValueChange = { rawUrlsText = it },
                         enabled = !batchRunning,
-                        label = { Text("目标网址列表（已识别 ${parsedUrls.size} 个）", fontSize = 11.sp) },
+                        label = {
+                            val extra = buildString {
+                                if (batchDupCount > 0) append(" · 去重 $batchDupCount")
+                                if (batchInvalidUrls.isNotEmpty()) append(" · 无效 ${batchInvalidUrls.size}")
+                            }
+                            Text("目标网址列表（有效 ${parsedUrls.size}$extra）", fontSize = 11.sp)
+                        },
                         placeholder = { Text("https://example1.com\nhttps://example2.com", fontSize = 11.sp) },
                         minLines = 3,
                         maxLines = 5,
@@ -657,16 +666,61 @@ fun NativeAutoPipelineFullDialog(
                         liveResults.filter { !it.ok || it.hasCloudflare }.mapNotNull { it.finalUrl.ifBlank { it.url }.takeIf { u -> u.isNotEmpty() } }
                     }
                     if (!batchRunning && cfFailedUrls.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = {
-                                batchPassQueue = cfFailedUrls
-                                launchNextBatchHumanUrl(cfFailedUrls)
-                            },
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, StreamForgeLightColors.Amber200),
-                            modifier = Modifier.fillMaxWidth().height(34.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text("一键逐个过验证 (${cfFailedUrls.size} 站受阻)", fontSize = 11.sp, color = StreamForgeLightColors.Amber700)
+                            OutlinedButton(
+                                onClick = {
+                                    batchRunning = true
+                                    progressDone = 0
+                                    progressTotal = cfFailedUrls.size
+                                    val failedSet = cfFailedUrls.toSet()
+                                    val keptSuccess = liveResults.filterNot { failedSet.contains(it.finalUrl.ifBlank { it.url }) }
+                                    liveResults = keptSuccess
+                                    finalSummary = null
+                                    scope.launch {
+                                        val summary = withContext(Dispatchers.IO) {
+                                            NativeStore.runAutoPipelineBatch(
+                                                context = context,
+                                                workspaceId = workspaceId,
+                                                urls = cfFailedUrls,
+                                                useProxy = useProxyBatch,
+                                                autoSaveToWorkspace = autoSaveBatch,
+                                                onProgress = { done, total, latest ->
+                                                    scope.launch(Dispatchers.Main.immediate) {
+                                                        progressDone = done
+                                                        progressTotal = total
+                                                        liveResults = liveResults + latest
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        batchRunning = false
+                                        finalSummary = summary
+                                        liveResults = keptSuccess + summary.items
+                                        onPipelineCompleted(summary)
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp),
+                            ) {
+                                Text("仅重试失败项 (${cfFailedUrls.size})", fontSize = 11.sp, color = StreamForgeLightColors.Blue700, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    batchPassQueue = cfFailedUrls
+                                    launchNextBatchHumanUrl(cfFailedUrls)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Amber200),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.weight(1f).height(34.dp),
+                            ) {
+                                Text("逐个过验证 (${cfFailedUrls.size})", fontSize = 11.sp, color = StreamForgeLightColors.Amber700, maxLines = 1)
+                            }
                         }
                     }
 
