@@ -34,6 +34,12 @@ data class NativeCapturedStream(
     val url: String,
     val streamType: String = "hls",
     val headers: Map<String, String> = emptyMap(),
+    val probeStatus: String = "",
+    val segmentReachable: Boolean = false,
+    val deadStream: Boolean = false,
+    val resolutionLabel: String = "",
+    val durationSec: Double = 0.0,
+    val contentLengthBytes: Long = 0L,
 )
 
 data class NativeBrowserCaptureResult(
@@ -101,7 +107,20 @@ object NativeBrowserCaptureParser {
                             if (v.isNotEmpty()) hdrMap[k] = v
                         }
                     }
-                    streams.add(NativeCapturedStream(su, st, hdrMap))
+                    streams.add(
+                        NativeCapturedStream(
+                            url = su,
+                            streamType = st,
+                            headers = hdrMap,
+                            probeStatus = obj.optString("probeStatus", ""),
+                            segmentReachable = obj.optBoolean("segmentReachable", false),
+                            deadStream = obj.optBoolean("deadStream", false) ||
+                                obj.optString("probeStatus", "") == "dead_stream",
+                            resolutionLabel = obj.optString("resolutionLabel", ""),
+                            durationSec = obj.optDouble("durationSec", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
+                            contentLengthBytes = obj.optLong("contentLengthBytes", 0L).coerceAtLeast(0L),
+                        )
+                    )
                 }
             } catch (_: Throwable) {
             }

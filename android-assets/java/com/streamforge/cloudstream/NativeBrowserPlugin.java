@@ -116,9 +116,14 @@ public class NativeBrowserPlugin extends Plugin {
     static final double REAL_FEATURE_HLS_MIN_SEC = 180.0;
     static final double TINY_AD_HLS_MAX_SEC = 75.0;
     private static final Pattern EXTINF_DURATION_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
+    private static final Pattern HLS_RESOLUTION_PATTERN = Pattern.compile("RESOLUTION=(\\d{2,5}x\\d{2,5})", Pattern.CASE_INSENSITIVE);
     private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("/(\\d+)\\s*$");
     private static final int MAX_CAPTURED_STREAMS = 60;
     private static final int MAX_PROBED_URLS = 32;
+    private static final long REAL_STREAM_SETTLE_BASE_MS = 2400L;
+    private static final long REAL_STREAM_SETTLE_MULTI_MS = 3800L;
+    private static final String SNIFF_TEMPLATE_PREFS_NAME = "sf_sniff_templates_v1";
+    private static final int MAX_SAVED_SNIFF_TEMPLATES = 120;
     private static final String UPDATE_PREFS_NAME = "sf_updater_prefs";
     private static final String KEY_COMPLETED_INSTALL_COUNT = "completed_install_count";
     private static final String KEY_INSTALL_LAUNCH_COUNT = "install_launch_count";
@@ -639,30 +644,133 @@ public class NativeBrowserPlugin extends Plugin {
                     String body = bos.toString("UTF-8").replace("\uFEFF", "").trim();
                     if (body.startsWith("#EXTM3U")) {
                         result.put("resolvedStreamType", "hls");
-                        if (body.contains("#EXT-X-STREAM-INF:")) {
-                            result.put("probeStatus", "verified_real");
-                            return result;
+                        String playlistText = body;
+                        String playlistBase = currentUrl;
+                        boolean isMaster = body.contains("#EXT-X-STREAM-INF:");
+                        int variantCount = 0;
+                        String bestResLabel = "";
+                        if (isMaster) {
+                            result.put("isMaster", true);
+                            String[] lines = body.split("\\r?\\n");
+                            String bestVariantUrl = "";
+                            int bestPixels = -1;
+                            for (int li = 0; li < lines.length; li++) {
+                                String ln = lines[li].trim();
+                                if (ln.startsWith("#EXT-X-STREAM-INF:")) {
+                                    variantCount++;
+                                    String resRaw = "";
+                                    java.util.regex.Matcher rm = HLS_RESOLUTION_PATTERN.matcher(ln);
+                                    if (rm.find()) resRaw = rm.group(1);
+                                    int ni = li + 1;
+                                    while (ni < lines.length && (lines[ni].trim().isEmpty() || lines[ni].trim().startsWith("#"))) {
+                                        ni++;
+                                    }
+                                    if (ni < lines.length) {
+                                        try {
+                                            String subUrl = new URL(new URL(currentUrl), lines[ni].trim()).toString();
+                                            int pixels = 0;
+                                            if (!resRaw.isEmpty()) {
+                                                String[] wh = resRaw.toLowerCase(Locale.ROOT).split("x");
+                                                if (wh.length == 2) {
+                                                    pixels = Integer.parseInt(wh[0]) * Integer.parseInt(wh[1]);
+                                                }
+                                            }
+                                            if (bestVariantUrl.isEmpty() || pixels > bestPixels) {
+                                                bestPixels = pixels;
+                                                bestVariantUrl = subUrl;
+                                                if (!resRaw.isEmpty()) bestResLabel = resRaw;
+                                            }
+                                        } catch (Exception ignored) {
+                                        }
+                                    }
+                                }
+                            }
+                            if (variantCount > 0) result.put("variantCount", variantCount);
+                            if (!bestResLabel.isEmpty()) result.put("resolutionLabel", bestResLabel);
+                            if (!bestVariantUrl.isEmpty()) {
+                                HlsProbeFetch subFetch = fetchHlsTextOrHead(bestVariantUrl, referer, origin, userAgent, cookie, useProxy, false);
+                                result.put("probeHttpCode", subFetch.statusCode);
+                                if (subFetch.statusCode >= 200 && subFetch.statusCode < 300 && subFetch.text.startsWith("#EXTM3U")) {
+                                    playlistText = subFetch.text;
+                                    playlistBase = subFetch.finalUrl;
+                                } else if (subFetch.statusCode == 404 || subFetch.statusCode == 410) {
+                                    result.put("segmentReachable", false);
+                                    result.put("deadStream", true);
+                                    result.put("probeStatus", "dead_stream");
+                                    return result;
+                                } else {
+                                    // Anti-hotlink/403/timeout on variant: do NOT falsely mark verified_real
+                                    result.put("segmentReachable", false);
+                                    result.put("probeStatus", "unknown");
+                                    return result;
+                                }
+                            }
                         }
+
+                        boolean encrypted = playlistText.toUpperCase(Locale.ROOT).contains("#EXT-X-KEY")
+                                && !playlistText.toUpperCase(Locale.ROOT).contains("METHOD=NONE");
+                        if (encrypted) result.put("encrypted", true);
+                        boolean hasEndList = playlistText.contains("#EXT-X-ENDLIST");
                         double sumSec = 0.0;
-                        java.util.regex.Matcher em = EXTINF_DURATION_PATTERN.matcher(body);
+                        java.util.regex.Matcher em = EXTINF_DURATION_PATTERN.matcher(playlistText);
                         while (em.find()) {
                             try { sumSec += Double.parseDouble(em.group(1)); } catch (Exception ignored) {}
                         }
+                        String[] pLines = playlistText.split("\\r?\\n");
+                        int segCount = 0;
+                        String firstSegUrl = "";
+                        for (String pl : pLines) {
+                            String tr = pl.trim();
+                            if (tr.isEmpty() || tr.startsWith("#")) continue;
+                            segCount++;
+                            if (firstSegUrl.isEmpty()) {
+                                try {
+                                    firstSegUrl = new URL(new URL(playlistBase), tr).toString();
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                        result.put("segmentCount", segCount);
                         if (sumSec > 0.0) {
                             result.put("durationSec", Math.round(sumSec * 10.0) / 10.0);
-                            if (sumSec >= REAL_FEATURE_HLS_MIN_SEC) {
-                                result.put("probeStatus", "verified_real");
-                            } else if (sumSec < TINY_AD_HLS_MAX_SEC && body.contains("#EXT-X-ENDLIST")) {
-                                result.put("probeStatus", "tiny_ad_clip");
-                                result.put("adSuspect", true);
-                            } else if (sumSec < REAL_FEATURE_HLS_MIN_SEC && body.contains("#EXT-X-ENDLIST")) {
-                                result.put("probeStatus", "short_clip");
-                            } else if (totalRead >= 60000 && sumSec >= 12.0) {
-                                // First 64KB already filled without ENDLIST => long feature playlist
-                                result.put("probeStatus", "verified_real");
-                            }
-                        } else if (totalRead >= 16384 && !body.contains("#EXT-X-ENDLIST")) {
+                        }
+                        if (sumSec > 0.0 && sumSec < TINY_AD_HLS_MAX_SEC && hasEndList) {
+                            result.put("probeStatus", "tiny_ad_clip");
+                            result.put("adSuspect", true);
+                            return result;
+                        }
+                        if (sumSec > 0.0 && sumSec < REAL_FEATURE_HLS_MIN_SEC && hasEndList) {
+                            result.put("probeStatus", "short_clip");
+                            return result;
+                        }
+
+                        boolean firstSegOk = false;
+                        int firstSegCode = 0;
+                        if (!firstSegUrl.isEmpty()) {
+                            String segRef = (referer == null || referer.isEmpty()) ? playlistBase : referer;
+                            HlsProbeFetch segFetch = fetchHlsTextOrHead(firstSegUrl, segRef, origin, userAgent, cookie, useProxy, true);
+                            firstSegCode = segFetch.statusCode;
+                            result.put("segmentHttpCode", firstSegCode);
+                            firstSegOk = segFetch.segmentOk;
+                        }
+                        result.put("segmentReachable", firstSegOk);
+
+                        boolean looksLongEnough = sumSec >= REAL_FEATURE_HLS_MIN_SEC
+                                || (totalRead >= 60000 && sumSec >= 12.0)
+                                || (totalRead >= 16384 && !hasEndList)
+                                || (!hasEndList && segCount >= 2);
+                        if (firstSegOk && (looksLongEnough || isMaster || segCount >= 3)) {
                             result.put("probeStatus", "verified_real");
+                        } else if (encrypted && segCount >= 2 && (looksLongEnough || isMaster)) {
+                            result.put("probeStatus", "verified_real");
+                        } else if (firstSegCode == 404 || firstSegCode == 410 || segCount == 0) {
+                            result.put("deadStream", true);
+                            result.put("probeStatus", "dead_stream");
+                        } else if (firstSegOk && segCount > 0) {
+                            result.put("probeStatus", "verified_real");
+                        } else {
+                            // Unconfirmed segment (e.g. 403 anti-hotlink or slow CDN): keep unknown so reachable stream wins
+                            result.put("probeStatus", "unknown");
                         }
                         return result;
                     }
@@ -696,6 +804,7 @@ public class NativeBrowserPlugin extends Plugin {
                     return result;
                 }
                 if (totalBytes >= REAL_FEATURE_MP4_MIN_BYTES) {
+                    result.put("segmentReachable", true);
                     result.put("probeStatus", "verified_real");
                 } else if (totalBytes > 0L && totalBytes < TINY_AD_MP4_MAX_BYTES) {
                     result.put("probeStatus", "tiny_ad_clip");
@@ -716,16 +825,108 @@ public class NativeBrowserPlugin extends Plugin {
         return result;
     }
 
+    private static final class HlsProbeFetch {
+        int statusCode = 0;
+        String finalUrl = "";
+        String text = "";
+        boolean segmentOk = false;
+    }
+
+    private static HlsProbeFetch fetchHlsTextOrHead(
+            String rawUrl,
+            String referer,
+            String origin,
+            String userAgent,
+            String cookie,
+            boolean useProxy,
+            boolean isSegment
+    ) {
+        HlsProbeFetch out = new HlsProbeFetch();
+        out.finalUrl = rawUrl;
+        String[][] headerAttempts = new String[][]{
+                new String[]{referer != null ? referer : "", origin != null ? origin : "", isSegment ? "bytes=0-32767" : "bytes=0-131071"},
+                new String[]{"", "", isSegment ? "bytes=0-32767" : ""}
+        };
+        for (int a = 0; a < headerAttempts.length; a++) {
+            String tryRef = headerAttempts[a][0];
+            String tryOri = headerAttempts[a][1];
+            String tryRange = headerAttempts[a][2];
+            if (a == 1 && (referer == null || referer.isEmpty()) && (origin == null || origin.isEmpty()) && !isSegment) {
+                break;
+            }
+            HttpURLConnection c = null;
+            InputStream ins = null;
+            try {
+                c = ProxyRouter.openConnection(new URL(rawUrl), useProxy);
+                c.setRequestMethod("GET");
+                c.setInstanceFollowRedirects(true);
+                c.setConnectTimeout(isSegment ? 2400 : 2800);
+                c.setReadTimeout(isSegment ? 2800 : 3200);
+                c.setRequestProperty("Accept", "*/*");
+                c.setRequestProperty("Accept-Encoding", "identity");
+                if (!tryRange.isEmpty()) c.setRequestProperty("Range", tryRange);
+                if (userAgent != null && !userAgent.isEmpty()) c.setRequestProperty("User-Agent", userAgent);
+                if (!tryRef.isEmpty()) c.setRequestProperty("Referer", tryRef);
+                if (!tryOri.isEmpty()) c.setRequestProperty("Origin", tryOri);
+                if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+                int code = c.getResponseCode();
+                out.statusCode = code;
+                if (c.getURL() != null) out.finalUrl = c.getURL().toString();
+                if (code >= 200 && code < 300) {
+                    ins = new BufferedInputStream(c.getInputStream());
+                    int maxBytes = isSegment ? 32768 : 131072;
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream(isSegment ? 8192 : 16384);
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while (total < maxBytes && (n = ins.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
+                        bos.write(buf, 0, n);
+                        total += n;
+                    }
+                    byte[] data = bos.toByteArray();
+                    if (isSegment) {
+                        if (data.length >= 188) {
+                            String head = new String(data, 0, Math.min(data.length, 64), StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+                            out.segmentOk = !(head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<?xml"));
+                        }
+                        if (out.segmentOk) return out;
+                    } else {
+                        String txt = new String(data, StandardCharsets.UTF_8).replace("\uFEFF", "").trim();
+                        if (txt.startsWith("#EXTM3U")) {
+                            out.text = txt;
+                            return out;
+                        }
+                    }
+                } else if (code != 403 && code != 405 && code != 416) {
+                    return out;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { if (ins != null) ins.close(); } catch (Exception ignored) {}
+                if (c != null) {
+                    try { c.disconnect(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return out;
+    }
+
     static boolean isStreamVerifiedReal(JSONObject item) {
         if (item == null) return false;
         if (item.optBoolean("adSuspect", false)) return false;
+        if (item.optBoolean("deadStream", false)) return false;
         String ps = item.optString("probeStatus", "");
+        if ("dead_stream".equals(ps) || "tiny_ad_clip".equals(ps)) return false;
         if ("verified_real".equals(ps)) return true;
-        if ("tiny_ad_clip".equals(ps)) return false;
         long bytes = item.optLong("contentLengthBytes", 0L);
         if (bytes >= REAL_FEATURE_MP4_MIN_BYTES) return true;
         double dur = item.optDouble("durationSec", 0.0);
-        return dur >= REAL_FEATURE_HLS_MIN_SEC;
+        return dur >= REAL_FEATURE_HLS_MIN_SEC && item.optBoolean("segmentReachable", false);
+    }
+
+    static boolean isStreamDead(JSONObject item) {
+        if (item == null) return false;
+        return item.optBoolean("deadStream", false) || "dead_stream".equals(item.optString("probeStatus", ""));
     }
 
     static boolean isStreamAdOrTinyClip(JSONObject item) {
@@ -1002,7 +1203,7 @@ public class NativeBrowserPlugin extends Plugin {
         }
     }
 
-    private static int streamCandidateRank(JSONObject item) {
+    static int streamCandidateRank(JSONObject item) {
         String u = item.optString("streamUrl", item.optString("url", "")).toLowerCase(Locale.ROOT);
         String t = item.optString("streamType", "").toLowerCase(Locale.ROOT);
         boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(u).find();
@@ -1017,16 +1218,125 @@ public class NativeBrowserPlugin extends Plugin {
             base = 3;
         }
         int tierPenalty;
-        if (isStreamVerifiedReal(item)) {
+        if (isStreamVerifiedReal(item) && item.optBoolean("segmentReachable", false)) {
+            tierPenalty = -200;
+        } else if (isStreamVerifiedReal(item)) {
             tierPenalty = -100;
         } else if (isStreamAdOrTinyClip(item)) {
             tierPenalty = 1000;
+        } else if (isStreamDead(item)) {
+            tierPenalty = 500;
         } else if ("short_clip".equals(item.optString("probeStatus", ""))) {
             tierPenalty = 50;
         } else {
             tierPenalty = 0;
         }
         return tierPenalty + base + (isTxt ? 10 : 0);
+    }
+
+    /**
+     * Reusable per-domain Sniff Template Profile:
+     * learns whether a site uses multi-server/multi-candidate lazy HLS players or needs extended
+     * buffering wait time, then automatically applies the upgraded waiting + segment-check strategy
+     * on future visits to the same site (and shares sensible defaults across all sites).
+     */
+    static JSONObject getSniffTemplateProfile(Context ctx, String pageUrl) {
+        JSONObject def = new JSONObject();
+        try {
+            def.put("settleWaitMs", REAL_STREAM_SETTLE_BASE_MS);
+            def.put("multiCandidate", false);
+            def.put("requireSegmentCheck", true);
+            def.put("preferLatestStream", true);
+        } catch (Exception ignored) {
+        }
+        if (ctx == null || pageUrl == null || pageUrl.trim().isEmpty()) return def;
+        String domain = extractRegistrableDomainForSniff(pageUrl);
+        if (domain.isEmpty()) return def;
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(SNIFF_TEMPLATE_PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = sp.getString("templates_json", "{}");
+            JSONObject map = new JSONObject(raw != null ? raw : "{}");
+            JSONObject saved = map.optJSONObject(domain);
+            if (saved != null) {
+                long wait = saved.optLong("settleWaitMs", REAL_STREAM_SETTLE_BASE_MS);
+                if (wait < REAL_STREAM_SETTLE_BASE_MS) wait = REAL_STREAM_SETTLE_BASE_MS;
+                if (wait > 8000L) wait = 8000L;
+                def.put("settleWaitMs", wait);
+                def.put("multiCandidate", saved.optBoolean("multiCandidate", false));
+                def.put("lastCandidateCount", saved.optInt("lastCandidateCount", 1));
+                def.put("requireSegmentCheck", saved.optBoolean("requireSegmentCheck", true));
+                def.put("preferLatestStream", saved.optBoolean("preferLatestStream", true));
+            }
+        } catch (Exception ignored) {
+        }
+        return def;
+    }
+
+    static long getRecommendedSettleWaitMs(Context ctx, String pageUrl, int currentNonAdCount, int filteredAdCount) {
+        JSONObject prof = getSniffTemplateProfile(ctx, pageUrl);
+        long base = prof.optLong("settleWaitMs", REAL_STREAM_SETTLE_BASE_MS);
+        boolean multi = prof.optBoolean("multiCandidate", false) || currentNonAdCount >= 2;
+        if (multi) {
+            base = Math.max(base, REAL_STREAM_SETTLE_MULTI_MS);
+        }
+        if (filteredAdCount >= 3) {
+            base = Math.max(base, 3600L);
+        }
+        return Math.min(8000L, Math.max(REAL_STREAM_SETTLE_BASE_MS, base));
+    }
+
+    static void recordSniffTemplateObservation(
+            Context ctx,
+            String pageUrl,
+            int nonAdCount,
+            int filteredAdCount,
+            boolean hadDeadStream,
+            boolean hadVerifiedReachable
+    ) {
+        if (ctx == null || pageUrl == null || pageUrl.trim().isEmpty()) return;
+        String domain = extractRegistrableDomainForSniff(pageUrl);
+        if (domain.isEmpty()) return;
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(SNIFF_TEMPLATE_PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = sp.getString("templates_json", "{}");
+            JSONObject map = new JSONObject(raw != null ? raw : "{}");
+            JSONObject cur = map.optJSONObject(domain);
+            if (cur == null) cur = new JSONObject();
+            boolean multi = cur.optBoolean("multiCandidate", false) || nonAdCount >= 2;
+            long prevWait = cur.optLong("settleWaitMs", REAL_STREAM_SETTLE_BASE_MS);
+            long nextWait = prevWait;
+            if (multi || hadDeadStream) {
+                nextWait = Math.max(prevWait, REAL_STREAM_SETTLE_MULTI_MS);
+            } else if (filteredAdCount >= 3) {
+                nextWait = Math.max(prevWait, 3600L);
+            } else if (hadVerifiedReachable) {
+                nextWait = Math.max(prevWait, REAL_STREAM_SETTLE_BASE_MS);
+            }
+            cur.put("multiCandidate", multi);
+            cur.put("lastCandidateCount", Math.max(1, nonAdCount));
+            cur.put("settleWaitMs", Math.min(8000L, nextWait));
+            cur.put("requireSegmentCheck", true);
+            cur.put("preferLatestStream", true);
+            cur.put("updatedAt", System.currentTimeMillis());
+            map.put(domain, cur);
+            if (map.length() > MAX_SAVED_SNIFF_TEMPLATES) {
+                java.util.Iterator<String> it = map.keys();
+                String oldestKey = null;
+                long oldestAt = Long.MAX_VALUE;
+                while (it.hasNext()) {
+                    String k = it.next();
+                    JSONObject o = map.optJSONObject(k);
+                    long t = o != null ? o.optLong("updatedAt", 0L) : 0L;
+                    if (t < oldestAt) {
+                        oldestAt = t;
+                        oldestKey = k;
+                    }
+                }
+                if (oldestKey != null) map.remove(oldestKey);
+            }
+            sp.edit().putString("templates_json", map.toString()).apply();
+        } catch (Exception ignored) {
+        }
     }
 
     @PluginMethod
@@ -2709,19 +3019,31 @@ public class NativeBrowserPlugin extends Plugin {
                                     if (!resolvedType.isEmpty()) item.put("streamType", resolvedType);
                                     if (meta.has("contentLengthBytes")) item.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
                                     if (meta.has("durationSec")) item.put("durationSec", meta.optDouble("durationSec"));
+                                    if (meta.has("segmentReachable")) item.put("segmentReachable", meta.optBoolean("segmentReachable"));
+                                    if (meta.has("deadStream")) item.put("deadStream", meta.optBoolean("deadStream"));
+                                    if (meta.has("resolutionLabel")) item.put("resolutionLabel", meta.optString("resolutionLabel"));
+                                    if (meta.has("variantCount")) item.put("variantCount", meta.optInt("variantCount"));
+                                    if (meta.has("segmentCount")) item.put("segmentCount", meta.optInt("segmentCount"));
+                                    if (meta.has("encrypted")) item.put("encrypted", meta.optBoolean("encrypted"));
                                     if (meta.optBoolean("adSuspect", false)) item.put("adSuspect", true);
                                 } catch (Exception ignored) {}
                                 long now = System.currentTimeMillis();
                                 boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(sUrl.toLowerCase(Locale.ROOT)).find();
                                 if ("verified_real".equals(pStatus)) {
                                     hasVerifiedRealRef[0] = true;
-                                    if (!isTxt && verifiedRealStreamAt[0] == 0L) {
-                                        verifiedRealStreamAt[0] = now;
+                                    if (!isTxt) {
+                                        // Only start/extend settle wait from a verified reachable stream
+                                        if (verifiedRealStreamAt[0] == 0L || meta.optBoolean("segmentReachable", false)) {
+                                            if (verifiedRealStreamAt[0] == 0L) verifiedRealStreamAt[0] = now;
+                                        }
                                     }
                                     long cl = meta.optLong("contentLengthBytes", 0L);
                                     double ds = meta.optDouble("durationSec", 0.0);
-                                    String info = cl > 0L ? (Math.round(cl / (1024f * 1024f)) + "MB") : (ds > 0 ? Math.round(ds) + "s" : "HLS主清单");
-                                    logs.add("已验证大文件/正片流（" + info + "）");
+                                    String resL = meta.optString("resolutionLabel", "");
+                                    String info = cl > 0L
+                                            ? (Math.round(cl / (1024f * 1024f)) + "MB")
+                                            : (!resL.isEmpty() ? resL : (ds > 0 ? Math.round(ds) + "s" : "HLS分片已通"));
+                                    logs.add("已验证正片流并连通首分片（" + info + "）");
                                     long itemCapturedAt = item.optLong("_capturedAtMs", 0L);
                                     boolean triggeredAfterSavedTap = savedGestureHint != null
                                             && usedSavedGestureTapRef[0]
@@ -2742,6 +3064,8 @@ public class NativeBrowserPlugin extends Plugin {
                                 } else if ("tiny_ad_clip".equals(pStatus)) {
                                     filteredAdClipCountRef[0] += 1;
                                     logs.add("已自动过滤动态广告/小文件短流");
+                                } else if ("dead_stream".equals(pStatus)) {
+                                    logs.add("已跳过不可达/404流（继续等待正片流）");
                                 } else if (!isTxt && !"short_clip".equals(pStatus)) {
                                     boolean isMp4 = "mp4".equalsIgnoreCase(sType) && !sUrl.toLowerCase(Locale.ROOT).contains(".m3u8");
                                     if (fallbackUnknownStreamAt[0] == 0L || (fallbackIsMp4Ref[0] && !isMp4)) {
@@ -3033,8 +3357,22 @@ public class NativeBrowserPlugin extends Plugin {
                             allCaptured.addAll(capturedStreams.values());
                         }
                         List<JSONObject> nonAdOnly = new ArrayList<>();
+                        boolean hadDeadStream = false;
+                        boolean hadVerifiedReachable = false;
                         for (JSONObject s : allCaptured) {
+                            if (isStreamDead(s)) hadDeadStream = true;
+                            if (isStreamVerifiedReal(s) && s.optBoolean("segmentReachable", false)) hadVerifiedReachable = true;
                             if (!isStreamAdOrTinyClip(s)) nonAdOnly.add(s);
+                        }
+                        if (!nonAdOnly.isEmpty() || hadDeadStream) {
+                            recordSniffTemplateObservation(
+                                    activity,
+                                    finalUrl.isEmpty() ? targetUrl : finalUrl,
+                                    nonAdOnly.size(),
+                                    filteredAdClipCountRef[0],
+                                    hadDeadStream,
+                                    hadVerifiedReachable
+                            );
                         }
                         List<JSONObject> sorted = nonAdOnly.isEmpty() ? allCaptured : nonAdOnly;
                         Collections.sort(sorted, new Comparator<JSONObject>() {
@@ -3046,7 +3384,8 @@ public class NativeBrowserPlugin extends Plugin {
                                 if (Math.abs(sb) > 524288L) return sb > 0 ? 1 : -1;
                                 double dd = b.optDouble("durationSec", 0.0) - a.optDouble("durationSec", 0.0);
                                 if (Math.abs(dd) > 20.0) return dd > 0 ? 1 : -1;
-                                return 0;
+                                long ct = b.optLong("_capturedAtMs", 0L) - a.optLong("_capturedAtMs", 0L);
+                                return Long.compare(ct, 0L);
                             }
                         });
                         JSArray streamsArr = new JSArray();
@@ -3307,7 +3646,19 @@ public class NativeBrowserPlugin extends Plugin {
                                         }
 
                                         long now = System.currentTimeMillis();
-                                        if (verifiedRealStreamAt[0] > 0L && (now - verifiedRealStreamAt[0]) >= 650L) {
+                                        int nonAdSoFar = 0;
+                                        synchronized (capturedStreams) {
+                                            for (JSONObject s : capturedStreams.values()) {
+                                                if (!isStreamAdOrTinyClip(s) && !isStreamDead(s)) nonAdSoFar++;
+                                            }
+                                        }
+                                        long verifiedWaitMs = getRecommendedSettleWaitMs(
+                                                activity,
+                                                targetUrl,
+                                                nonAdSoFar,
+                                                filteredAdClipCountRef[0]
+                                        );
+                                        if (verifiedRealStreamAt[0] > 0L && (now - verifiedRealStreamAt[0]) >= verifiedWaitMs) {
                                             finishSniff.run();
                                             return;
                                         }

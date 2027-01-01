@@ -690,12 +690,18 @@ private fun NativeMainShell(
                 )
             }
             val streams = captured?.streams.orEmpty()
-            val picked = streams.firstOrNull {
-                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) &&
-                    (it.streamType.equals("hls", true) || it.streamType.equals("dash", true) || NativeStore.isHlsStreamUrl(it.url))
-            } ?: streams.firstOrNull {
-                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
-            } ?: streams.firstOrNull()
+            val selectableStreams = streams.filter {
+                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
+            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+            // Preserve user's explicit selection order returned by InAppBrowserActivity (index 0 first)
+            val picked = if (captured?.action == "play_stream" && selectableStreams.isNotEmpty()) {
+                selectableStreams.first()
+            } else {
+                selectableStreams.firstOrNull { !it.deadStream && it.segmentReachable }
+                    ?: selectableStreams.firstOrNull { !it.deadStream && (it.streamType.equals("hls", true) || it.streamType.equals("dash", true) || NativeStore.isHlsStreamUrl(it.url)) }
+                    ?: selectableStreams.firstOrNull { !it.deadStream }
+                    ?: selectableStreams.firstOrNull()
+            }
             if (picked != null && picked.url.isNotBlank()) {
                 val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
                 val rawRef = picked.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
@@ -711,19 +717,68 @@ private fun NativeMainShell(
                         NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
                     }
                 }
+                val orderedForPlayer = listOf(picked) + selectableStreams.filter { it.url != picked.url }.take(7)
+                val capturedLinesJson = if (orderedForPlayer.size >= 2) {
+                    val eps = orderedForPlayer.mapIndexed { idx, s ->
+                        val sIsHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url)
+                        val statusTag = when {
+                            s.segmentReachable -> "分片已通"
+                            s.probeStatus == "verified_real" -> "已验正片"
+                            s.deadStream -> "疑似失效"
+                            else -> "待确认"
+                        }
+                        val fmtTag = if (sIsHls) "HLS" else s.streamType.uppercase()
+                        val resTag = s.resolutionLabel.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+                        NativeVodEpisode(
+                            name = "线路${idx + 1} · $statusTag · $fmtTag$resTag",
+                            url = s.url,
+                            isHls = sIsHls,
+                        )
+                    }
+                    NativeStore.buildPlayLinesJson(
+                        listOf(
+                            NativeVodPlayLine(
+                                lineName = "捕获线路 (${eps.size})",
+                                episodes = eps,
+                                hasDirectStream = true,
+                            )
+                        )
+                    )
+                } else ""
+                val capturedPlaylistJson = if (orderedForPlayer.size >= 2) {
+                    NativeStore.buildPlaylistJson(
+                        orderedForPlayer.mapIndexed { idx, s ->
+                            NativeVodEpisode(
+                                name = "线路${idx + 1}",
+                                url = s.url,
+                                isHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url),
+                            )
+                        }
+                    )
+                } else ""
                 val playTitle = captured?.title?.trim().orEmpty().ifBlank { siteHost.ifBlank { "内置浏览器抓流" } }
-                Toast.makeText(context, "已捕获播放流，正在拉起播放器", Toast.LENGTH_SHORT).show()
+                val tipMsg = if (orderedForPlayer.size >= 2) {
+                    "已捕获 ${orderedForPlayer.size} 条线路，可在播放器内切换"
+                } else {
+                    "已捕获播放流，正在拉起播放器"
+                }
+                Toast.makeText(context, tipMsg, Toast.LENGTH_SHORT).show()
                 launchPlayerWithHistory(
                     title = playTitle,
                     siteName = siteHost,
                     pageUrl = pageUrl,
                     streamUrl = picked.url,
                     posterUrl = "",
-                    episodeLabel = "",
+                    episodeLabel = if (orderedForPlayer.size >= 2) "线路1" else "",
                     isHls = isHls,
                     useProxy = snapshot.proxyConfig.enabled,
+                    playlistJson = capturedPlaylistJson,
+                    episodeIndex = if (orderedForPlayer.size >= 2) 0 else -1,
                     detailUrl = pageUrl,
                     siteUrl = siteHost.takeIf { it.isNotEmpty() }?.let { "https://$it" }.orEmpty(),
+                    playLinesJson = capturedLinesJson,
+                    activeLineIndex = 0,
+                    lineName = if (orderedForPlayer.size >= 2) "捕获线路 (${orderedForPlayer.size})" else "",
                     refererOverride = rawRef,
                     originOverride = rawOrigin,
                     userAgentOverride = rawUa,
@@ -826,9 +881,17 @@ private fun NativeMainShell(
                         Toast.makeText(context, "未直解到直链，已切入自动抓流播放", Toast.LENGTH_SHORT).show()
                         pendingBrowserCaptureCallback = { captured ->
                             val streams = captured?.streams.orEmpty()
-                            val picked = streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) && it.streamType.equals("hls", true) }
-                                ?: streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) }
-                                ?: streams.firstOrNull()
+                            val selectable = streams.filter {
+                                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
+                            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+                            val picked = if (captured?.action == "play_stream" && selectable.isNotEmpty()) {
+                                selectable.first()
+                            } else {
+                                selectable.firstOrNull { !it.deadStream && it.segmentReachable }
+                                    ?: selectable.firstOrNull { !it.deadStream && it.streamType.equals("hls", true) }
+                                    ?: selectable.firstOrNull { !it.deadStream }
+                                    ?: selectable.firstOrNull()
+                            }
                             if (picked != null && picked.url.isNotBlank()) {
                                 val badUrls = streams.map { it.url }.filter { it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it) }
                                 val siteHost = NativeStore.extractHost(captured?.url.orEmpty().ifBlank { effectivePageUrl })
@@ -837,6 +900,20 @@ private fun NativeMainShell(
                                         NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
                                     }
                                 }
+                                val orderedBackup = listOf(picked) + selectable.filter { it.url != picked.url }.take(7)
+                                val mergedPlayLinesJson = if (orderedBackup.size >= 2 && item.playLines.size <= 1 && lineEpisodes.size <= 1) {
+                                    val altEps = orderedBackup.mapIndexed { idx, s ->
+                                        val sIsHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url)
+                                        NativeVodEpisode(
+                                            name = "线路${idx + 1} · ${if (s.segmentReachable) "已通" else "备用"} · ${if (sIsHls) "HLS" else s.streamType.uppercase()}",
+                                            url = s.url,
+                                            isHls = sIsHls,
+                                        )
+                                    }
+                                    NativeStore.buildPlayLinesJson(
+                                        listOf(NativeVodPlayLine(lineName = "捕获线路 (${altEps.size})", episodes = altEps, hasDirectStream = true))
+                                    )
+                                } else playLinesJson
                                 launchPlayerWithHistory(
                                     title = item.title,
                                     siteName = item.sourceSiteName,
@@ -850,7 +927,7 @@ private fun NativeMainShell(
                                     episodeIndex = epIndex,
                                     detailUrl = realDetailUrl,
                                     siteUrl = effectiveSiteUrl,
-                                    playLinesJson = playLinesJson,
+                                    playLinesJson = mergedPlayLinesJson,
                                     activeLineIndex = matchedLineIdx,
                                     lineName = matchedLineName,
                                     plot = item.plot,
@@ -957,9 +1034,17 @@ private fun NativeMainShell(
         }
         pendingBrowserCaptureCallback = { captured ->
             val streams = captured?.streams.orEmpty()
-            val picked = streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) && it.streamType.equals("hls", true) }
-                ?: streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) }
-                ?: streams.firstOrNull()
+            val selectable = streams.filter {
+                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
+            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+            val picked = if (captured?.action == "play_stream" && selectable.isNotEmpty()) {
+                selectable.first()
+            } else {
+                selectable.firstOrNull { !it.deadStream && it.segmentReachable }
+                    ?: selectable.firstOrNull { !it.deadStream && it.streamType.equals("hls", true) }
+                    ?: selectable.firstOrNull { !it.deadStream }
+                    ?: selectable.firstOrNull()
+            }
             if (picked != null && picked.url.isNotBlank()) {
                 val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
                 val badUrls = streams.map { it.url }.filter { it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it) }
@@ -1447,7 +1532,7 @@ private fun NativeMainShell(
                             snapshot = updated
                         }
                     },
-                    onOpenBrowser = onOpenInAppBrowser,
+                    onOpenBrowser = { url -> launchPlayableInAppBrowser(url) },
                     onPlayDirectUrl = { directUrl ->
                         val clean = directUrl.trim()
                         val isHls = NativeStore.isHlsStreamUrl(clean)
@@ -2183,7 +2268,7 @@ private fun NativeMainShell(
                     openLandscapeComposePlayer(curSession, curPosMs)
                 },
                 onOpenAsrSettings = { openNativeAsrControlPanel() },
-                onOpenInBrowser = onOpenInAppBrowser,
+                onOpenInBrowser = { url -> launchPlayableInAppBrowser(url) },
                 onRecaptureHistoryItem = { targetItem ->
                     recaptureHistoryItemViaBrowser(targetItem)
                 },
