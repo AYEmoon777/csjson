@@ -54,6 +54,7 @@ fun NativeMetaCompactChips(
     item: NativeVodSearchItem,
     maxChips: Int = 3,
     modifier: Modifier = Modifier,
+    scrollable: Boolean = true,
 ) {
     val previewValues = remember(item.extraMeta) {
         if (item.extraMeta.isEmpty()) return@remember emptyList<String>()
@@ -71,7 +72,7 @@ fun NativeMetaCompactChips(
     }
     if (previewValues.isEmpty()) return
     Row(
-        modifier = modifier.horizontalScroll(rememberScrollState()),
+        modifier = if (scrollable) modifier.horizontalScroll(rememberScrollState()) else modifier,
         horizontalArrangement = Arrangement.spacedBy(3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
