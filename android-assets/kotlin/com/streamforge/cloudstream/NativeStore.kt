@@ -6643,12 +6643,16 @@ class $className : MainAPI() {
         val source: String = "preset",
     )
 
-    private fun safeOriginOf(rawUrl: String): String = try {
-        val u = URL(rawUrl)
-        val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
-        "${u.protocol}://${u.host}$portPart"
-    } catch (_: Throwable) {
-        rawUrl.trimEnd('/')
+    fun safeOriginOf(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val u = URL(trimmed)
+            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+            "${u.protocol}://${u.host}$portPart"
+        } catch (_: Throwable) {
+            trimmed.trimEnd('/')
+        }
     }
 
     private fun looksLikeAntiBotBody(body: String, httpStatus: Int = 0): Boolean {

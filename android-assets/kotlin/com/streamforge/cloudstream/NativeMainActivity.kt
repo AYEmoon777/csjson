@@ -1159,7 +1159,7 @@ private fun NativeMainShell(
     fun openHistoryPlayPage(item: NativeWatchHistoryItem) {
         val page = item.pageUrl.trim()
         val detail = item.detailUrl.trim()
-        val site = item.siteUrl.trim()
+        val site = item.rawJson.optString("siteUrl", "").trim()
         val target = when {
             page.isNotBlank() && !NativeStore.isDirectMediaUrl(page) -> page
             detail.isNotBlank() && !NativeStore.isDirectMediaUrl(detail) -> detail
