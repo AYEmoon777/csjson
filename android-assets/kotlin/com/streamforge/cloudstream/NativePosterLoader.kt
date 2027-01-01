@@ -2,7 +2,6 @@ package com.streamforge.cloudstream
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.LruCache
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -12,7 +11,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -24,41 +25,92 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * High-performance two-tier async poster cache (12 MB RAM LruCache + disk cache)
- * with downsampled RGB_565 decoding, ProxyRouter routing, and in-flight deduplication.
- * Zero third-party dependencies (no Coil/Glide needed).
+ * High-speed two-tier streaming poster cache:
+ * - Tier 1: 24 MB RAM LruCache (instant frame-1 display + cross-resolution preview when switching layouts)
+ * - Tier 2: Persistent `filesDir/native_posters_jxl_v1/` (survives OS cache eviction; manual clear only)
+ * - Background non-blocking JPEG XL (libjxl) transcoding with customizable quality (default 50%),
+ *   Lightning/Thunder/Falcon effort presets, pre-downscaling, and graceful native WebP fallback.
  */
 object NativePosterLoader {
-    private const val DISK_DIR_NAME = "native_posters_v1"
-    private const val MAX_RAM_BYTES = 12 * 1024 * 1024
-    private const val MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
-    private const val MAX_DISK_FILES = 180
+    private const val PERSIST_DIR_NAME = "native_posters_jxl_v1"
+    private const val LEGACY_DISK_DIR_NAME = "native_posters_v1"
+    private const val PREFS_CODEC = "streamforge_poster_codec_v1"
+    private const val MAX_RAM_BYTES = 24 * 1024 * 1024
+    private const val MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024
     private const val CONNECT_TIMEOUT_MS = 5500
     private const val READ_TIMEOUT_MS = 6500
     private const val MAX_REDIRECTS = 2
     private const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+    private const val KEY_ENABLED = "enabled"
+    private const val KEY_PREFER_JXL = "prefer_jxl"
+    private const val KEY_QUALITY = "quality"
+    private const val KEY_EFFORT = "effort"
+    private const val KEY_MAX_DIM = "max_dim_px"
+    private const val KEY_KEEP_SMALLER = "keep_smaller"
+    private const val KEY_PRELOAD_COUNT = "preload_count"
+    private const val KEY_PERSIST_CATALOG = "persist_catalog"
+    private const val KEY_STAT_ORIG_BYTES = "stat_orig_bytes"
+    private const val KEY_STAT_COMP_BYTES = "stat_comp_bytes"
+    private const val KEY_STAT_ENCODE_MS = "stat_encode_ms"
+    private const val KEY_STAT_ENCODE_COUNT = "stat_encode_count"
+
+    private val PERSIST_EXTS = arrayOf(".jxl", ".webp", ".img")
+
+    data class PosterCodecPrefs(
+        val enabled: Boolean = true,
+        val preferJxl: Boolean = true,
+        val quality: Int = 50,        // Default 50%
+        val effort: Int = 1,          // Default 1 = Lightning (ultra-fast)
+        val maxDimPx: Int = 540,      // Crisp for widescreen/grid/list while tiny on disk
+        val keepSmallerOnly: Boolean = true,
+        val preloadCount: Int = 12,   // Streaming lookahead preload count
+        val persistCatalog: Boolean = true,
+    )
+
+    data class CacheStats(
+        val ramEntries: Int,
+        val diskFiles: Int,
+        val diskBytes: Long,
+        val jxlFiles: Int = 0,
+        val webpFiles: Int = 0,
+        val origFiles: Int = 0,
+        val totalOrigBytes: Long = 0L,
+        val totalCompBytes: Long = 0L,
+        val avgEncodeMs: Long = 0L,
+        val jxlEngineAvailable: Boolean = false,
+    ) {
+        val savedRatioPct: Int
+            get() = if (totalOrigBytes > 0L && totalCompBytes in 1L..totalOrigBytes) {
+                (((totalOrigBytes - totalCompBytes).toDouble() / totalOrigBytes.toDouble()) * 100.0).toInt().coerceIn(0, 99)
+            } else {
+                0
+            }
+    }
+
     private val memoryCache = object : LruCache<String, ImageBitmap>(MAX_RAM_BYTES) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
-            // Decoded with RGB_565 (~2 bytes/pixel)
             return (value.width * value.height * 2).coerceAtLeast(1024)
         }
     }
 
-    // Negative cache for broken/404 poster URLs so scrolling never re-fetches dead links
+    // Track highest cached size per URL so layout switches show an instant preview with zero flicker
+    private val urlFallbackPreview = LruCache<String, Pair<Int, ImageBitmap>>(160)
+
     private const val FAILED_TTL_MS = 60_000L
     private const val RECOVERY_SUCCESS_TTL_MS = 15 * 60_000L
     private const val RECOVERY_EMPTY_TTL_MS = 90_000L
     private val failedCache = LruCache<String, Long>(240)
     private val recoveryCache = LruCache<String, Pair<Long, List<String>>>(120)
-    private val recoverySemaphore = Semaphore(2)
-    private val hashCache = LruCache<String, String>(512)
+    private val recoverySemaphore = Semaphore(3)
+    private val hashCache = LruCache<String, String>(1024)
     private val HEX_CHARS = "0123456789abcdef".toCharArray()
     private val PLACEHOLDER_POSTER_FILE_RE = Regex(
-        """(?:blank|spacer|transparent|loading|spinner|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img)|favicon|site[-_]?logo)\.(?:gif|png|jpe?g|webp|svg|ico)(?:[?#]|$)""",
+        """(?:blank|spacer|transparent|loading|spinner|placeholder|1x1|no[-_]?(?:image|cover|poster)|default[-_]?(?:cover|poster|thumb|image|img)|favicon|site[-_]?logo)\.(?:gif|png|jpe?g|webp|svg|ico|jxl)(?:[?#]|$)""",
         RegexOption.IGNORE_CASE,
     )
     private val PLACEHOLDER_POSTER_PATH_RE = Regex(
@@ -66,7 +118,7 @@ object NativePosterLoader {
         RegexOption.IGNORE_CASE,
     )
     private val STANDALONE_LOGO_RE = Regex(
-        """/logo\.(?:png|jpe?g|webp|svg|gif)(?:[?#]|$)""",
+        """/logo\.(?:png|jpe?g|webp|svg|gif|jxl)(?:[?#]|$)""",
         RegexOption.IGNORE_CASE,
     )
     private val sha256Local = object : ThreadLocal<MessageDigest?>() {
@@ -81,28 +133,135 @@ object NativePosterLoader {
 
     private val inFlightLock = Any()
     private val inFlight = HashMap<String, CompletableDeferred<ImageBitmap?>>()
-    private val writeCounter = AtomicInteger(0)
-    private val prefetchSemaphore = Semaphore(2)
-    @Volatile
-    private var diskDirReady = false
+    private val transcodeInFlight = HashSet<String>()
+    private val transcodeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val transcodeConcurrency = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+    private val transcodeSemaphore = Semaphore(transcodeConcurrency)
+    private val prefetchSemaphore = Semaphore(6)
+    private val statOrigBytes = AtomicLong(0L)
+    private val statCompBytes = AtomicLong(0L)
+    private val statEncodeMs = AtomicLong(0L)
+    private val statEncodeCount = AtomicLong(0L)
+    private val statFlushCounter = AtomicInteger(0)
 
-    data class CacheStats(
-        val ramEntries: Int,
-        val diskFiles: Int,
-        val diskBytes: Long,
-    )
+    @Volatile
+    private var prefsCache: PosterCodecPrefs? = null
+    @Volatile
+    private var persistDirReady = false
+    @Volatile
+    private var statsLoaded = false
+
+    fun getCodecPrefs(context: Context): PosterCodecPrefs {
+        prefsCache?.let { return it }
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_CODEC, Context.MODE_PRIVATE)
+        val loaded = PosterCodecPrefs(
+            enabled = prefs.getBoolean(KEY_ENABLED, true),
+            preferJxl = prefs.getBoolean(KEY_PREFER_JXL, true),
+            quality = prefs.getInt(KEY_QUALITY, 50).coerceIn(15, 95),
+            effort = prefs.getInt(KEY_EFFORT, 1).coerceIn(1, 9),
+            maxDimPx = prefs.getInt(KEY_MAX_DIM, 540).coerceIn(240, 1280),
+            keepSmallerOnly = prefs.getBoolean(KEY_KEEP_SMALLER, true),
+            preloadCount = prefs.getInt(KEY_PRELOAD_COUNT, 12).coerceIn(2, 32),
+            persistCatalog = prefs.getBoolean(KEY_PERSIST_CATALOG, true),
+        )
+        ensureStatsLoaded(context)
+        prefsCache = loaded
+        return loaded
+    }
+
+    fun saveCodecPrefs(context: Context, next: PosterCodecPrefs): PosterCodecPrefs {
+        val clean = next.copy(
+            quality = next.quality.coerceIn(15, 95),
+            effort = next.effort.coerceIn(1, 9),
+            maxDimPx = next.maxDimPx.coerceIn(240, 1280),
+            preloadCount = next.preloadCount.coerceIn(2, 32),
+        )
+        context.applicationContext.getSharedPreferences(PREFS_CODEC, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_ENABLED, clean.enabled)
+            .putBoolean(KEY_PREFER_JXL, clean.preferJxl)
+            .putInt(KEY_QUALITY, clean.quality)
+            .putInt(KEY_EFFORT, clean.effort)
+            .putInt(KEY_MAX_DIM, clean.maxDimPx)
+            .putBoolean(KEY_KEEP_SMALLER, clean.keepSmallerOnly)
+            .putInt(KEY_PRELOAD_COUNT, clean.preloadCount)
+            .putBoolean(KEY_PERSIST_CATALOG, clean.persistCatalog)
+            .apply()
+        prefsCache = clean
+        return clean
+    }
+
+    private fun ensureStatsLoaded(context: Context) {
+        if (statsLoaded) return
+        synchronized(this) {
+            if (statsLoaded) return
+            val prefs = context.applicationContext.getSharedPreferences(PREFS_CODEC, Context.MODE_PRIVATE)
+            statOrigBytes.set(prefs.getLong(KEY_STAT_ORIG_BYTES, 0L))
+            statCompBytes.set(prefs.getLong(KEY_STAT_COMP_BYTES, 0L))
+            statEncodeMs.set(prefs.getLong(KEY_STAT_ENCODE_MS, 0L))
+            statEncodeCount.set(prefs.getLong(KEY_STAT_ENCODE_COUNT, 0L))
+            statsLoaded = true
+        }
+    }
+
+    private fun recordTranscodeStats(context: Context, origSize: Int, compSize: Int, elapsedMs: Long) {
+        if (origSize <= 0 || compSize <= 0) return
+        ensureStatsLoaded(context)
+        val o = statOrigBytes.addAndGet(origSize.toLong())
+        val c = statCompBytes.addAndGet(compSize.toLong())
+        val m = statEncodeMs.addAndGet(elapsedMs.coerceAtLeast(1L))
+        val n = statEncodeCount.incrementAndGet()
+        if (statFlushCounter.incrementAndGet() % 4 == 0) {
+            flushStats(context, o, c, m, n)
+        }
+    }
+
+    private fun flushStats(context: Context, orig: Long, comp: Long, ms: Long, count: Long) {
+        try {
+            context.applicationContext.getSharedPreferences(PREFS_CODEC, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_STAT_ORIG_BYTES, orig)
+                .putLong(KEY_STAT_COMP_BYTES, comp)
+                .putLong(KEY_STAT_ENCODE_MS, ms)
+                .putLong(KEY_STAT_ENCODE_COUNT, count)
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun getPersistDir(appCtx: Context): File {
+        val dir = File(appCtx.filesDir, PERSIST_DIR_NAME)
+        if (!persistDirReady) {
+            if (!dir.exists()) dir.mkdirs()
+            persistDirReady = true
+        }
+        return dir
+    }
 
     private fun buildCacheKey(url: String, maxDimPx: Int): String {
         return "$maxDimPx|$url"
     }
 
     fun getMemoryCached(url: String, maxDimPx: Int = 280): ImageBitmap? {
-        if (!isAllowedHttpUrl(url)) return null
-        return memoryCache.get(buildCacheKey(url.trim(), maxDimPx))
+        val clean = url.trim()
+        if (!isAllowedHttpUrl(clean)) return null
+        memoryCache.get(buildCacheKey(clean, maxDimPx))?.let { return it }
+        // Instant cross-resolution fallback so switching between list / grid / widescreen never flickers
+        urlFallbackPreview.get(clean)?.let { return it.second }
+        return null
+    }
+
+    private fun putMemoryCached(url: String, maxDimPx: Int, bitmap: ImageBitmap) {
+        memoryCache.put(buildCacheKey(url, maxDimPx), bitmap)
+        val existing = urlFallbackPreview.get(url)
+        if (existing == null || maxDimPx >= existing.first) {
+            urlFallbackPreview.put(url, maxDimPx to bitmap)
+        }
     }
 
     fun clearMemoryCache() {
         memoryCache.evictAll()
+        urlFallbackPreview.evictAll()
     }
 
     fun clearFailedCache() {
@@ -110,54 +269,87 @@ object NativePosterLoader {
     }
 
     fun getCacheStats(context: Context): CacheStats {
+        ensureStatsLoaded(context)
         val ramCount = memoryCache.snapshot().size
         var filesCount = 0
         var totalBytes = 0L
+        var jxlCount = 0
+        var webpCount = 0
+        var origCount = 0
         try {
-            val diskDir = File(context.applicationContext.cacheDir, DISK_DIR_NAME)
-            val files = diskDir.listFiles()
-            if (files != null) {
+            val dirs = listOf(
+                File(context.applicationContext.filesDir, PERSIST_DIR_NAME),
+                File(context.applicationContext.cacheDir, LEGACY_DISK_DIR_NAME),
+            )
+            for (d in dirs) {
+                val files = d.listFiles() ?: continue
                 for (f in files) {
-                    if (f.isFile) {
-                        filesCount++
-                        totalBytes += f.length()
+                    if (!f.isFile) continue
+                    if (f.name.endsWith(".tmp")) continue
+                    filesCount++
+                    totalBytes += f.length()
+                    when {
+                        f.name.endsWith(".jxl") -> jxlCount++
+                        f.name.endsWith(".webp") -> webpCount++
+                        else -> origCount++
                     }
                 }
             }
         } catch (_: Throwable) {
-            // ignore stat error
         }
-        return CacheStats(ramEntries = ramCount, diskFiles = filesCount, diskBytes = totalBytes)
+        val encCount = statEncodeCount.get()
+        val avgMs = if (encCount > 0L) (statEncodeMs.get() / encCount).coerceAtLeast(1L) else 0L
+        return CacheStats(
+            ramEntries = ramCount,
+            diskFiles = filesCount,
+            diskBytes = totalBytes,
+            jxlFiles = jxlCount,
+            webpFiles = webpCount,
+            origFiles = origCount,
+            totalOrigBytes = statOrigBytes.get(),
+            totalCompBytes = statCompBytes.get(),
+            avgEncodeMs = avgMs,
+            jxlEngineAvailable = NativeJxlCodec.isJxlEncoderAvailable(),
+        )
     }
 
     fun clearAllCaches(context: Context): Int {
         memoryCache.evictAll()
+        urlFallbackPreview.evictAll()
         failedCache.evictAll()
         recoveryCache.evictAll()
         hashCache.evictAll()
-        diskDirReady = false
+        persistDirReady = false
+        statOrigBytes.set(0L)
+        statCompBytes.set(0L)
+        statEncodeMs.set(0L)
+        statEncodeCount.set(0L)
+        flushStats(context, 0L, 0L, 0L, 0L)
         var deleted = 0
         try {
-            val diskDir = File(context.applicationContext.cacheDir, DISK_DIR_NAME)
-            val files = diskDir.listFiles()
-            if (files != null) {
+            val dirs = listOf(
+                File(context.applicationContext.filesDir, PERSIST_DIR_NAME),
+                File(context.applicationContext.cacheDir, LEGACY_DISK_DIR_NAME),
+            )
+            for (d in dirs) {
+                val files = d.listFiles() ?: continue
                 for (f in files) {
                     if (f.isFile && f.delete()) deleted++
                 }
             }
         } catch (_: Throwable) {
-            // ignore cleanup error
         }
         return deleted
     }
 
-    /** Evicts a single poster URL from RAM cache, negative cache, hash cache, and disk cache. */
+    /** Evicts a single poster URL from RAM cache, negative cache, hash cache, and persistent disk cache. */
     fun evictPosterUrl(context: Context, rawUrl: String) {
         val url = rawUrl.trim()
         if (url.isEmpty()) return
         val isDataUrl = url.startsWith("data:", ignoreCase = true)
         val keySuffix = if (isDataUrl) "${url.take(128)}:${url.length}" else url
         failedCache.remove(url)
+        urlFallbackPreview.remove(url)
         val ramKeys = memoryCache.snapshot().keys.filter { it.endsWith("|$keySuffix") }
         for (k in ramKeys) {
             memoryCache.remove(k)
@@ -165,15 +357,84 @@ object NativePosterLoader {
         if (isDataUrl) return
         try {
             val hash = sha256Hex(url)
-            val diskFile = File(File(context.applicationContext.cacheDir, DISK_DIR_NAME), "$hash.img")
-            if (diskFile.exists()) diskFile.delete()
+            val persistDir = File(context.applicationContext.filesDir, PERSIST_DIR_NAME)
+            for (ext in PERSIST_EXTS) {
+                val f = File(persistDir, "$hash$ext")
+                if (f.exists()) f.delete()
+            }
+            val legacyFile = File(File(context.applicationContext.cacheDir, LEGACY_DISK_DIR_NAME), "$hash.img")
+            if (legacyFile.exists()) legacyFile.delete()
         } catch (_: Throwable) {
-            // ignore delete failure
         }
         hashCache.remove(url)
     }
 
-    /** Detects image MIME type from Base64 magic bytes (PNG/JPEG/GIF/WebP), overriding generic octet-stream hints. */
+    /**
+     * Batch-converts existing unoptimized `.img` / legacy cached covers into JPEG XL (or WebP fallback).
+     * Returns pair of (convertedCount, savedBytes).
+     */
+    suspend fun transcodeExistingDiskCache(
+        context: Context,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+    ): Pair<Int, Long> = withContext(Dispatchers.Default) {
+        val appCtx = context.applicationContext
+        val cfg = getCodecPrefs(appCtx)
+        val persistDir = getPersistDir(appCtx)
+        val legacyDir = File(appCtx.cacheDir, LEGACY_DISK_DIR_NAME)
+        val candidates = ArrayList<File>()
+        try {
+            persistDir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name.endsWith(".img") || (!cfg.preferJxl && f.name.endsWith(".jxl")))) {
+                    candidates.add(f)
+                }
+            }
+            legacyDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.endsWith(".img")) {
+                    candidates.add(f)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        if (candidates.isEmpty()) return@withContext (0 to 0L)
+        var converted = 0
+        var saved = 0L
+        val total = candidates.size
+        candidates.forEachIndexed { idx, srcFile ->
+            try {
+                val hash = srcFile.name.substringBeforeLast('.')
+                val bytes = srcFile.readBytes()
+                if (bytes.size >= 64) {
+                    val res = NativeJxlCodec.encodeFast(
+                        sourceBytes = bytes,
+                        decodedBitmap = null,
+                        preferJxl = cfg.preferJxl,
+                        quality = cfg.quality,
+                        effort = cfg.effort,
+                        maxDimPx = cfg.maxDimPx,
+                        keepSmallerOnly = cfg.keepSmallerOnly,
+                    )
+                    if (res.format == "jxl" || res.format == "webp") {
+                        val dstFile = File(persistDir, "$hash.${res.format}")
+                        writeFileAtomic(dstFile, res.bytes)
+                        if (dstFile.absolutePath != srcFile.absolutePath) {
+                            srcFile.delete()
+                        }
+                        if (bytes.size > res.bytes.size) {
+                            saved += (bytes.size - res.bytes.size).toLong()
+                        }
+                        recordTranscodeStats(appCtx, bytes.size, res.bytes.size, res.elapsedMs)
+                        converted++
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            onProgress?.invoke(idx + 1, total)
+        }
+        flushStats(appCtx, statOrigBytes.get(), statCompBytes.get(), statEncodeMs.get(), statEncodeCount.get())
+        converted to saved
+    }
+
+    /** Detects image MIME type from Base64 magic bytes (PNG/JPEG/GIF/WebP/JXL). */
     fun detectImageMimeFromBase64(base64Payload: String, contentTypeHint: String = ""): String {
         val hint = contentTypeHint.substringBefore(';').trim().lowercase(java.util.Locale.US)
         if (hint.startsWith("image/") && hint != "image/unknown") return hint
@@ -183,11 +444,11 @@ object NativePosterLoader {
             clean.startsWith("/9j/") -> "image/jpeg"
             clean.startsWith("R0lGOD") -> "image/gif"
             clean.startsWith("UklGR") -> "image/webp"
+            clean.startsWith("/wo") || clean.startsWith("AAAA") -> "image/jxl"
             else -> if (hint.isNotEmpty() && hint != "application/octet-stream") hint else "image/jpeg"
         }
     }
 
-    /** Decodes a data:image Base64 or octet-stream data URL into a downsampled ImageBitmap using magic-byte sniffing. */
     private fun decodeDataImageUrl(dataUrl: String, maxDimPx: Int): ImageBitmap? {
         val trimmed = dataUrl.trim()
         if (!trimmed.startsWith("data:", ignoreCase = true)) return null
@@ -201,7 +462,8 @@ object NativePosterLoader {
         if (!detectedMime.startsWith("image/")) return null
         return try {
             val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-            if (bytes.size < 32 || bytes.size > MAX_DOWNLOAD_BYTES) null else decodeDownsampled(bytes, maxDimPx)?.asImageBitmap()
+            if (bytes.size < 32 || bytes.size > MAX_DOWNLOAD_BYTES) null
+            else NativeJxlCodec.decodeBytes(bytes, maxDimPx)?.asImageBitmap()
         } catch (_: Throwable) {
             null
         }
@@ -254,7 +516,6 @@ object NativePosterLoader {
             Regex("""\bsrc=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
         )
 
-        // 1) High-confidence rendered DOM covers
         val coverImgRe = Regex(
             """<img\b[^>]*\bclass=["'][^"']*\b(?:cover|poster|vod-?poster|movie-?poster|detail-?poster)\b[^"']*["'][^>]*>""",
             RegexOption.IGNORE_CASE,
@@ -276,11 +537,9 @@ object NativePosterLoader {
             }
         }
 
-        // 2) <video/div/section poster="..." or data-poster="...">
         val posterAttrRe = Regex("""<(?:video|div|section)[^>]+(?:data-poster|poster)=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         for (m in posterAttrRe.findAll(html)) push(m.groupValues[1])
 
-        // 3) Meta tags (og:image / twitter:image)
         val metaPatterns = listOf(
             Regex("""<meta[^>]+(?:property|name)=["'](?:og:image:secure_url|og:image|twitter:image|twitter:image:src)["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image:secure_url|og:image|twitter:image|twitter:image:src)["']""", RegexOption.IGNORE_CASE),
@@ -289,20 +548,17 @@ object NativePosterLoader {
             for (m in re.findAll(html)) push(m.groupValues[1])
         }
 
-        // 4) JSON-LD thumbnailUrl / poster / image
         val jsonLdRe = Regex("\"(?:thumbnailUrl|poster|image)\"\\s*:\\s*\"(https?:[^\"]+)\"", RegexOption.IGNORE_CASE)
         for (m in jsonLdRe.findAll(html)) push(m.groupValues[1].replace("\\/", "/"))
 
-        // 5) CSS background-image
         val bgRe = Regex("""background-image\s*:\s*url\(\s*["']?([^"')]+)["']?\s*\)""", RegexOption.IGNORE_CASE)
-        val imgExtRe = Regex("""\.(?:jpe?g|png|webp|avif)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+        val imgExtRe = Regex("""\.(?:jpe?g|png|webp|avif|jxl)(?:[?#]|$)""", RegexOption.IGNORE_CASE)
         for (m in bgRe.findAll(html)) {
             val url = resolve(m.groupValues[1])
             if (url != null && imgExtRe.containsMatchIn(url) && seen.add(url)) results.add(url)
             if (results.size >= 6) return results
         }
 
-        // 6) Fallback plausible poster <img> tags (check lazy attrs strictly before src)
         val anyImgRe = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
         for (m in anyImgRe.findAll(html)) {
             val tag = m.value
@@ -403,17 +659,18 @@ object NativePosterLoader {
     }
 
     /**
-     * Bounded low-concurrency background prefetch for upcoming poster thumbnails.
-     * Skips URLs already in RAM or recently failed so scroll stays silky smooth.
+     * High-concurrency streaming preload for upcoming poster covers.
+     * Displays cached covers seamlessly while warming RAM & persistent JXL disk cache ahead of scroll.
      */
     suspend fun prefetch(
         context: Context,
         items: List<Triple<String, String, Boolean>>,
-        maxDimPx: Int = 280,
+        maxDimPx: Int = 540,
     ) {
         if (items.isEmpty()) return
         val appCtx = context.applicationContext
-        val targetDim = maxDimPx.coerceIn(64, 640)
+        val cfg = getCodecPrefs(appCtx)
+        val targetDim = maxDimPx.coerceIn(64, maxOf(cfg.maxDimPx, 640))
         coroutineScope {
             for ((rawUrl, referer, useProxy) in items) {
                 val url = rawUrl.trim()
@@ -442,10 +699,12 @@ object NativePosterLoader {
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE
         ) {
             memoryCache.evictAll()
+            urlFallbackPreview.evictAll()
             hashCache.evictAll()
         } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             memoryCache.trimToSize(MAX_RAM_BYTES / 2)
-            hashCache.trimToSize(256)
+            urlFallbackPreview.trimToSize(64)
+            hashCache.trimToSize(512)
         }
     }
 
@@ -463,12 +722,12 @@ object NativePosterLoader {
         rawUrl: String,
         referer: String = "",
         useProxy: Boolean = false,
-        maxDimPx: Int = 280,
+        maxDimPx: Int = 540,
         detailUrl: String = "",
         onPosterRecovered: ((String) -> Unit)? = null,
     ): ImageBitmap? {
         val url = rawUrl.trim()
-        val targetDim = maxDimPx.coerceIn(64, 640)
+        val targetDim = maxDimPx.coerceIn(64, 960)
         if (url.startsWith("data:", ignoreCase = true)) {
             val cacheKey = buildCacheKey(url.take(128) + ":" + url.length, targetDim)
             memoryCache.get(cacheKey)?.let { return it }
@@ -523,14 +782,14 @@ object NativePosterLoader {
                 fetchOrReadPoster(appCtx, url, referer.trim(), useProxy, targetDim)
             }
             if (result != null) {
-                memoryCache.put(cacheKey, result)
+                putMemoryCached(url, targetDim, result)
                 failedCache.remove(url)
             } else {
                 failedCache.put(url, System.currentTimeMillis())
                 if (isAllowedHttpUrl(cleanDetail)) {
                     val recovered = tryRecoverPosterFromDetail(appCtx, url, cleanDetail, referer, useProxy, targetDim, onPosterRecovered)
                     if (recovered != null) {
-                        memoryCache.put(cacheKey, recovered)
+                        putMemoryCached(url, targetDim, recovered)
                         result = recovered
                     }
                 }
@@ -568,13 +827,25 @@ object NativePosterLoader {
                 fetchOrReadPoster(appCtx, cand, effectiveReferer, useProxy, targetDim)
             }
             if (bmp != null) {
-                memoryCache.put(candKey, bmp)
+                putMemoryCached(cand, targetDim, bmp)
                 failedCache.remove(cand)
                 onPosterRecovered?.invoke(cand)
+                if (getCodecPrefs(appCtx).persistCatalog) {
+                    NativeCatalogCache.updateVideoPoster(appCtx, detailUrl, cand)
+                }
                 return bmp
             } else {
                 failedCache.put(cand, System.currentTimeMillis())
             }
+        }
+        return null
+    }
+
+    private fun findPersistentPosterFile(persistDir: File, hash: String): File? {
+        for (ext in PERSIST_EXTS) {
+            val f = File(persistDir, "$hash$ext")
+            val len = f.length()
+            if (len in 32..MAX_DOWNLOAD_BYTES.toLong()) return f
         }
         return null
     }
@@ -586,64 +857,134 @@ object NativePosterLoader {
         useProxy: Boolean,
         maxDimPx: Int,
     ): ImageBitmap? {
-        val diskDir = File(appCtx.cacheDir, DISK_DIR_NAME)
-        if (!diskDirReady) {
-            if (!diskDir.exists()) {
-                diskDir.mkdirs()
-            }
-            diskDirReady = true
-        }
-        val fileName = sha256Hex(url) + ".img"
-        val diskFile = File(diskDir, fileName)
+        val persistDir = getPersistDir(appCtx)
+        val cfg = getCodecPrefs(appCtx)
+        val hash = sha256Hex(url)
 
-        // 1) Try disk cache first (single stat syscall via length())
-        val diskLen = diskFile.length()
-        if (diskLen in 64..MAX_DOWNLOAD_BYTES.toLong()) {
-            val bytes = try {
-                diskFile.readBytes()
-            } catch (_: Throwable) {
-                null
-            }
+        // 1) Check persistent JPEG XL / WebP / raw disk cache (never evicted by OS!)
+        val persistFile = findPersistentPosterFile(persistDir, hash)
+        if (persistFile != null) {
+            val bytes = try { persistFile.readBytes() } catch (_: Throwable) { null }
             if (bytes != null) {
-                val decoded = decodeDownsampled(bytes, maxDimPx)
+                val decoded = NativeJxlCodec.decodeBytes(bytes, maxDimPx)
                 if (decoded != null) {
-                    try {
-                        diskFile.setLastModified(System.currentTimeMillis())
-                    } catch (_: Throwable) {
-                        // ignore mtime update failure
+                    // Opportunistically upgrade raw .img to JXL in background without delaying display
+                    if (cfg.enabled && persistFile.name.endsWith(".img")) {
+                        enqueueBackgroundTranscode(appCtx, hash, bytes, cfg, removeLegacyFile = null)
                     }
                     return decoded.asImageBitmap()
                 }
-                // Corrupt cached bytes: delete so we can refetch cleanly
-                try {
-                    diskFile.delete()
-                } catch (_: Throwable) {
-                    // ignore delete failure
-                }
+                try { persistFile.delete() } catch (_: Throwable) {}
             }
         }
 
-        // 2) Fetch over ProxyRouter with short timeouts & redirect cap
-        val bytes = downloadBytes(url, referer, useProxy) ?: return null
-        val decoded = decodeDownsampled(bytes, maxDimPx) ?: return null
+        // 2) Check legacy cacheDir/.img and migrate seamlessly to persistent JXL in background
+        val legacyFile = File(File(appCtx.cacheDir, LEGACY_DISK_DIR_NAME), "$hash.img")
+        if (legacyFile.length() in 64..MAX_DOWNLOAD_BYTES.toLong()) {
+            val bytes = try { legacyFile.readBytes() } catch (_: Throwable) { null }
+            if (bytes != null) {
+                val decoded = NativeJxlCodec.decodeBytes(bytes, maxDimPx)
+                if (decoded != null) {
+                    if (cfg.enabled) {
+                        enqueueBackgroundTranscode(appCtx, hash, bytes, cfg, removeLegacyFile = legacyFile)
+                    }
+                    return decoded.asImageBitmap()
+                }
+                try { legacyFile.delete() } catch (_: Throwable) {}
+            }
+        }
 
-        // Write validated image bytes to disk atomically
-        try {
-            val tmp = File(diskDir, "$fileName.tmp")
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(diskFile)) {
-                diskFile.writeBytes(bytes)
-                tmp.delete()
-            }
-            if (writeCounter.incrementAndGet() % 24 == 0) {
-                trimDiskCacheIfNeeded(diskDir)
-            }
-        } catch (_: Throwable) {
-            diskDirReady = false
-            // Disk cache failure should never block rendering
+        // 3) Download from network over ProxyRouter
+        val bytes = downloadBytes(url, referer, useProxy) ?: return null
+        val decoded = NativeJxlCodec.decodeBytes(bytes, maxDimPx) ?: return null
+
+        // 4) Render immediately (0ms transcode stall!), persist & transcode to JXL asynchronously
+        if (cfg.enabled) {
+            enqueueBackgroundTranscode(appCtx, hash, bytes, cfg, removeLegacyFile = null)
+        } else {
+            val rawOut = File(persistDir, "$hash.img")
+            writeFileAtomic(rawOut, bytes)
         }
 
         return decoded.asImageBitmap()
+    }
+
+    /**
+     * Non-blocking ultra-fast background transcoding to JPEG XL (or WebP fallback).
+     * Deduplicated per image hash so concurrent requests never double-encode.
+     */
+    private fun enqueueBackgroundTranscode(
+        appCtx: Context,
+        hash: String,
+        sourceBytes: ByteArray,
+        cfg: PosterCodecPrefs,
+        removeLegacyFile: File?,
+    ) {
+        synchronized(transcodeInFlight) {
+            if (!transcodeInFlight.add(hash)) return
+        }
+        transcodeScope.launch {
+            try {
+                transcodeSemaphore.withPermit {
+                    val persistDir = getPersistDir(appCtx)
+                    val res = NativeJxlCodec.encodeFast(
+                        sourceBytes = sourceBytes,
+                        decodedBitmap = null,
+                        preferJxl = cfg.preferJxl,
+                        quality = cfg.quality,
+                        effort = cfg.effort,
+                        maxDimPx = cfg.maxDimPx,
+                        keepSmallerOnly = cfg.keepSmallerOnly,
+                    )
+                    val ext = when (res.format) {
+                        "jxl" -> ".jxl"
+                        "webp" -> ".webp"
+                        else -> ".img"
+                    }
+                    val targetFile = File(persistDir, "$hash$ext")
+                    writeFileAtomic(targetFile, res.bytes)
+                    // Clean up any other stale extension for the same hash
+                    for (otherExt in PERSIST_EXTS) {
+                        if (otherExt != ext) {
+                            val stale = File(persistDir, "$hash$otherExt")
+                            if (stale.exists()) stale.delete()
+                        }
+                    }
+                    removeLegacyFile?.let { f ->
+                        if (f.exists()) f.delete()
+                    }
+                    if (res.format == "jxl" || res.format == "webp") {
+                        recordTranscodeStats(appCtx, sourceBytes.size, res.bytes.size, res.elapsedMs)
+                    }
+                }
+            } catch (_: Throwable) {
+                // Keep raw bytes safely if transcode encounters an unexpected error
+                try {
+                    val fallbackFile = File(getPersistDir(appCtx), "$hash.img")
+                    if (!fallbackFile.exists()) writeFileAtomic(fallbackFile, sourceBytes)
+                } catch (_: Throwable) {
+                }
+            } finally {
+                synchronized(transcodeInFlight) {
+                    transcodeInFlight.remove(hash)
+                }
+            }
+        }
+    }
+
+    private fun writeFileAtomic(target: File, bytes: ByteArray) {
+        try {
+            val parent = target.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tmp = File(parent, "${target.name}.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(bytes)
+                tmp.delete()
+            }
+        } catch (_: Throwable) {
+            persistDirReady = false
+        }
     }
 
     private fun downloadBytes(startUrl: String, referer: String, useProxy: Boolean): ByteArray? {
@@ -658,7 +999,7 @@ object NativePosterLoader {
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
                 conn.readTimeout = READ_TIMEOUT_MS
-                conn.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5")
+                conn.setRequestProperty("Accept", "image/jxl,image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5")
                 val ua = NativeStore.getEphemeralHostSessionUserAgent(currentUrl).ifBlank { DEFAULT_USER_AGENT }
                 conn.setRequestProperty("User-Agent", ua)
                 conn.setRequestProperty("Sec-Fetch-Dest", "image")
@@ -721,54 +1062,10 @@ object NativePosterLoader {
             } catch (_: Throwable) {
                 return null
             } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Throwable) {
-                    // ignore
-                }
+                try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
         return null
-    }
-
-    private fun decodeDownsampled(bytes: ByteArray, maxDimPx: Int): Bitmap? {
-        return try {
-            val bounds = BitmapFactory.Options().apply {
-                inJustDecodeBounds = true
-            }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) return null
-
-            var sampleSize = 1
-            while ((srcW / sampleSize) > maxDimPx * 2 || (srcH / sampleSize) > maxDimPx * 2) {
-                sampleSize *= 2
-            }
-
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun trimDiskCacheIfNeeded(diskDir: File) {
-        try {
-            val files = diskDir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") } ?: return
-            if (files.size <= MAX_DISK_FILES) return
-            // Snapshot mtime once per file (O(N) stat syscalls instead of O(N log N))
-            val sorted = files.map { it to it.lastModified() }.sortedBy { it.second }
-            val toDelete = sorted.size - MAX_DISK_FILES
-            for (i in 0 until toDelete) {
-                sorted[i].first.delete()
-            }
-        } catch (_: Throwable) {
-            // ignore cleanup failures
-        }
     }
 
     private fun isAllowedHttpUrl(url: String): Boolean {
@@ -803,14 +1100,14 @@ object NativePosterLoader {
 
 /**
  * Remembers an asynchronously loaded, downsampled poster thumbnail.
- * Returns any RAM-cached ImageBitmap synchronously on frame 1 to avoid scroll flicker.
+ * Returns any RAM-cached ImageBitmap (or instant cross-resolution preview) on frame 1.
  */
 @Composable
 fun rememberRemotePoster(
     url: String,
     referer: String = "",
     useProxy: Boolean = false,
-    maxDimPx: Int = 280,
+    maxDimPx: Int = 540,
     detailUrl: String = "",
     onPosterRecovered: ((String) -> Unit)? = null,
 ): ImageBitmap? {
@@ -826,9 +1123,8 @@ fun rememberRemotePoster(
     ) {
         if (cleanUrl.isEmpty() && cleanDetail.isEmpty()) {
             value = null
-        } else if (cached != null) {
-            value = cached
         } else {
+            // Even if a lower-resolution preview was returned synchronously, fetch exact target dim if missing
             value = NativePosterLoader.load(
                 context = context,
                 rawUrl = cleanUrl,
@@ -837,7 +1133,7 @@ fun rememberRemotePoster(
                 maxDimPx = maxDimPx,
                 detailUrl = cleanDetail,
                 onPosterRecovered = onPosterRecovered,
-            )
+            ) ?: cached
         }
     }
     return state

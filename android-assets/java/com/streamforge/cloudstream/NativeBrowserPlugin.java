@@ -108,7 +108,7 @@ public class NativeBrowserPlugin extends Plugin {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/ima/|/adunit|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$))",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/ima/|/adunit|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)",
             Pattern.CASE_INSENSITIVE
     );
     static final long REAL_FEATURE_MP4_MIN_BYTES = 25L * 1024L * 1024L;
@@ -2213,15 +2213,15 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    var target=v||el;"
                 + "    var ancLink=target.closest&&target.closest('a[href]');"
                 + "    if(ancLink){var al=ancLink.getAttribute('href')||'';if(ancLink.target==='_blank'||(/^https?:\\/\\//i.test(al)&&al.indexOf(location.host)<0))return true;}"
+                + "    var hasCtrl=Boolean(v&&(v.hasAttribute('controls')||(v.closest&&v.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
                 + "    var p=target,depth=0;"
-                + "    var adClsRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|floating-ad|ad-widget|pop|popup|overlay-ad|side-?bar|casino|betting|app-?dl|tg-?ad|creative)(?:$|[-_\\s\\d])/i;"
-                + "    while(p&&depth<5){var idc=((p.id||'')+' '+(typeof p.className==='string'?p.className:''));if(adClsRe.test(idc))return true;p=p.parentElement;depth++;}"
+                + "    var adClsRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|floating-?ad|ad-?widget|pop|popup|popunder|overlay-?ad|side-?bar|sticky-?ad|casino|betting|app-?dl|tg-?ad|creative|livecam|cam-?ad|interstitial|preroll|vjs-ad|ima-ad)(?:$|[-_\\s\\d])/i;"
+                + "    while(p&&depth<6){var idc=((p.id||'')+' '+(typeof p.className==='string'?p.className:''));if(adClsRe.test(idc))return true;if(!hasCtrl&&win&&win.getComputedStyle){try{var pcs=win.getComputedStyle(p);if((pcs.position==='fixed'||pcs.position==='sticky')&&depth<4){var pr=p.getBoundingClientRect();if(pr.width>0&&pr.height>0&&(pr.width<win.innerWidth*0.65||pr.height<win.innerHeight*0.45))return true;}}catch(e){}}p=p.parentElement;depth++;}"
                 + "    if(v){"
                 + "      var d=Number(v.duration);"
-                + "      if(isFinite(d)&&d>0&&d<60)return true;"
-                + "      var hasCtrl=v.hasAttribute('controls')||Boolean(v.closest&&v.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'));"
+                + "      if(isFinite(d)&&d>0&&d<75)return true;"
                 + "      if(!hasCtrl&&v.hasAttribute('loop')&&(v.hasAttribute('muted')||v.muted)&&v.hasAttribute('autoplay'))return true;"
-                + "      var r=v.getBoundingClientRect();if(r.width>0&&r.height>0&&(r.width<200||r.height<100)&&!hasCtrl)return true;"
+                + "      var r=v.getBoundingClientRect();if(r.width>0&&r.height>0&&(r.width<220||r.height<130)&&!hasCtrl)return true;"
                 + "    }"
                 + "  }catch(e){}"
                 + "  return false;"

@@ -557,6 +557,7 @@ object NativeStore {
     private const val KEY_HISTORY_LAYOUT = "watch_history_layout_v1"
     private const val KEY_GH_SYNC_PRIVATE = "github_cloud_sync_private_v1"
     private const val KEY_SEARCH_PAGE_SIZE = "search_page_size_v1"
+    private const val KEY_VOD_LAYOUT_MODE = "vod_layout_mode_v1"
     private const val MAX_RECENT_SEARCHES = 10
     private const val CLOUD_BACKUP_PATH = "cloudstream-forge-backup.json"
     private const val COMPLETE_THRESHOLD_RATIO = 0.95
@@ -7715,6 +7716,29 @@ class $className : MainAPI() {
         return safe
     }
 
+    /** Valid values: "single_wide" | "double_grid" | "compact_list". Default: "double_grid". */
+    fun getVodLayoutMode(context: Context): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_VOD_LAYOUT_MODE, "double_grid") ?: "double_grid"
+        return when (raw) {
+            "single_wide", "double_grid", "compact_list" -> raw
+            else -> "double_grid"
+        }
+    }
+
+    fun saveVodLayoutMode(context: Context, mode: String): String {
+        val safe = when (mode) {
+            "single_wide", "double_grid", "compact_list" -> mode
+            else -> "double_grid"
+        }
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VOD_LAYOUT_MODE, safe)
+            .apply()
+        return safe
+    }
+
     /** Stable normalized favorite key shared between VOD catalog and watch history entries. */
     fun resolveFavoriteKey(title: String, siteName: String, vodId: String = ""): String {
         val cleanTitle = title.trim().substringBefore(" · ").trim().lowercase(Locale.US)
@@ -10276,11 +10300,11 @@ class $className : MainAPI() {
     }
 
     private val AD_OR_PREVIEW_STREAM_REGEX = Regex(
-        "(?:^|[/_.-])(?:ads?|advert|preroll|midroll|sponsor|promo|teaser|trailer|banner|doubleclick|googlesyndication|adserver|adsystem|vast)(?:[/_.-]|$)|preview\\.m3u8",
+        """(?:https?://(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp/(?:pv|litevideo|freepv)/|sample\.mgstage\.com|prestige-av\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\.|/hls/\d{6,}/master/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating)/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** Flags likely ad, preroll, teaser, or preview stream URLs for deprioritization/filtering. */
+    /** Flags likely ad, preroll, teaser, live-cam banner, or preview stream URLs (100% Web parity). */
     fun isLikelyAdOrPreviewStreamUrl(url: String, extraIgnoredHosts: List<String> = emptyList()): Boolean {
         if (url.isBlank()) return false
         if (AD_OR_PREVIEW_STREAM_REGEX.containsMatchIn(url)) return true
@@ -10296,24 +10320,27 @@ class $className : MainAPI() {
         return false
     }
 
-    /** Drops redundant .txt / same-host /stream/ proxies when external HLS exists and ranks best playable streams first. */
+    /** Drops ad/preview streams when real media exists, drops redundant .txt / same-host /stream/ proxies, and ranks best streams first. */
     fun rankAndFilterExtractedStreams(urls: List<String>, baseUrl: String): List<String> {
         val pool = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-        if (pool.size <= 1) return pool
+        if (pool.isEmpty()) return pool
+        val nonAdPool = pool.filter { !isLikelyAdOrPreviewStreamUrl(it) }
+        val effectivePool = if (nonAdPool.isNotEmpty()) nonAdPool else pool
+        if (effectivePool.size <= 1) return effectivePool
         val embedHost = extractHost(baseUrl).lowercase(Locale.US)
-        val hasStandardMedia = pool.any { Regex("\\.(?:m3u8|mp4|mpd)(?:[/?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-        val hasExternalM3u8 = pool.any { u ->
+        val hasStandardMedia = effectivePool.any { Regex("\\.(?:m3u8|mp4|mpd)(?:[/?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+        val hasExternalM3u8 = effectivePool.any { u ->
             val h = extractHost(u).lowercase(Locale.US)
             Regex("\\.m3u8(?:[/?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(u) && h.isNotEmpty() && (embedHost.isEmpty() || h != embedHost)
         }
-        val filtered = pool.filter { u ->
+        val filtered = effectivePool.filter { u ->
             val low = u.lowercase(Locale.US)
             val h = extractHost(u).lowercase(Locale.US)
             val isTxt = low.substringBefore('?').endsWith(".txt")
             val isSameHostProxy = hasExternalM3u8 && low.contains(".m3u8") && ((embedHost.isNotEmpty() && h == embedHost) || low.contains("/stream/"))
             (!hasStandardMedia || !isTxt) && !isSameHostProxy
         }
-        val target = if (filtered.isNotEmpty()) filtered else pool
+        val target = if (filtered.isNotEmpty()) filtered else effectivePool
         return target.sortedBy { u ->
             val adPenalty = if (isLikelyAdOrPreviewStreamUrl(u)) 100 else 0
             val low = u.lowercase(Locale.US)
@@ -12111,17 +12138,49 @@ class $className : MainAPI() {
         }
         val t0 = System.currentTimeMillis()
 
+        val defaultMobileUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+        fun originOf(raw: String): String {
+            return try {
+                val u = URL(raw)
+                val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+                "${u.protocol}://${u.host}$portPart"
+            } catch (_: Throwable) {
+                ""
+            }
+        }
+
         fun fetchBytes(url: String, ref: String, rangeHeader: String?, maxBytes: Int): Triple<Int, String, Pair<String, ByteArray>> {
             var conn: HttpURLConnection? = null
             return try {
                 conn = ProxyRouter.openConnection(URL(url), useProxy)
                 conn.requestMethod = "GET"
                 conn.instanceFollowRedirects = true
-                conn.connectTimeout = 4500
-                conn.readTimeout = 6000
-                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(url))
-                if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
+                conn.connectTimeout = 5000
+                conn.readTimeout = 7000
+                val urlUa = getEphemeralHostSessionUserAgent(url)
+                val ua = if (urlUa.isNotBlank() && urlUa != MOBILE_CHROME_UA) {
+                    urlUa
+                } else if (ref.isNotBlank()) {
+                    getEphemeralHostSessionUserAgent(ref).ifBlank { defaultMobileUa }
+                } else {
+                    urlUa.ifBlank { defaultMobileUa }
+                }
+                conn.setRequestProperty("User-Agent", ua)
+                conn.setRequestProperty("Accept", "*/*")
+                conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+                if (ref.isNotBlank()) {
+                    conn.setRequestProperty("Referer", ref)
+                    val refOrigin = originOf(ref)
+                    if (refOrigin.isNotBlank()) conn.setRequestProperty("Origin", refOrigin)
+                }
                 val vCookie = getEphemeralHostSessionCookie(url)
+                    .ifBlank {
+                        val refHost = if (ref.isNotBlank()) extractHost(ref).lowercase(Locale.US) else ""
+                        val uHost = extractHost(url).lowercase(Locale.US)
+                        if (refHost.isNotEmpty() && refHost == uHost) getEphemeralHostSessionCookie(ref) else ""
+                    }
                 if (vCookie.isNotEmpty()) conn.setRequestProperty("Cookie", vCookie)
                 if (!rangeHeader.isNullOrBlank()) conn.setRequestProperty("Range", rangeHeader)
                 val code = conn.responseCode
@@ -12150,14 +12209,50 @@ class $className : MainAPI() {
 
         return try {
             val looksHls = isHlsStreamUrl(cleanUrl)
-            val (code, finalU, ctAndBytes) = fetchBytes(
-                url = cleanUrl,
-                ref = referer,
-                rangeHeader = if (looksHls) null else "bytes=0-65535",
-                maxBytes = if (looksHls) 262_144 else 65_536,
-            )
-            val ct = ctAndBytes.first
-            val bytes = ctAndBytes.second
+            val initRange = if (looksHls) null else "bytes=0-65535"
+            val initMax = if (looksHls) 262_144 else 65_536
+            val refOriginSlash = originOf(referer).takeIf { it.isNotBlank() }?.let { "$it/" } ?: ""
+
+            // Retry ladder matching Web verifyStreamPlayability:
+            // 1) exact Referer+Origin  2) origin-only Referer  3) no Referer  4) no Range  5) WebView relay (HLS)
+            val attempts = ArrayList<Pair<String, String?>>(4)
+            attempts.add(referer to initRange)
+            if (refOriginSlash.isNotBlank() && refOriginSlash != referer) {
+                attempts.add(refOriginSlash to initRange)
+            }
+            if (referer.isNotBlank()) {
+                attempts.add("" to initRange)
+            }
+            if (initRange != null) {
+                attempts.add("" to null)
+            }
+
+            var code = 0
+            var finalU = cleanUrl
+            var ct = ""
+            var bytes = ByteArray(0)
+            for ((tryRef, tryRange) in attempts) {
+                val res = fetchBytes(cleanUrl, tryRef, tryRange, initMax)
+                code = res.first
+                finalU = res.second
+                ct = res.third.first
+                bytes = res.third.second
+                if (code in 200..299 && bytes.isNotEmpty()) break
+                if (code !in setOf(403, 404, 405, 416, 501, 502, 503)) break
+            }
+
+            // Last-resort headless WebView relay for HLS playlists blocked by TLS/Cloudflare (403/503)
+            if ((code == 403 || code == 503) && looksHls) {
+                val relayOrigin = originOf(referer).ifBlank { originOf(cleanUrl) }
+                val relayRes = fetchHtmlViaWebViewRelay(cleanUrl, relayOrigin, timeoutMs = 8_000)
+                if (relayRes != null && relayRes.first in 200..299 && relayRes.second.trimStart().startsWith("#EXTM3U")) {
+                    code = relayRes.first
+                    finalU = relayRes.third.ifBlank { cleanUrl }
+                    ct = "application/vnd.apple.mpegurl"
+                    bytes = relayRes.second.toByteArray(Charsets.UTF_8)
+                }
+            }
+
             if (code !in 200..299 || bytes.isEmpty()) {
                 return NativeStreamVerifyResult(
                     ok = false,
