@@ -1204,7 +1204,7 @@ fun NativeYoutubeCompanionHistoryList(
                     color = StreamForgeLightColors.Slate600,
                 )
                 Text(
-                    text = "单击切播 · 双击开播放页",
+                    text = "单击/双击立即顶格切播",
                     fontSize = 10.5.sp,
                     color = StreamForgeLightColors.Slate400,
                 )
@@ -1248,7 +1248,7 @@ fun NativeYoutubeCompanionHistoryList(
                         .fillMaxWidth()
                         .combinedClickable(
                             onClick = { onSelectItem(item) },
-                            onDoubleClick = { onOpenPlayPage(item) },
+                            onDoubleClick = { onSelectItem(item) },
                         ),
                 ) {
                     Row(
@@ -1371,13 +1371,28 @@ fun NativeYoutubeCompanionHistoryList(
                                         color = StreamForgeLightColors.Slate500,
                                     )
                                 }
+                                if (detailTarget.isNotBlank()) {
+                                    Surface(
+                                        color = StreamForgeLightColors.Slate100,
+                                        border = BorderStroke(0.8.dp, StreamForgeLightColors.Slate200),
+                                        shape = RoundedCornerShape(5.dp),
+                                        modifier = Modifier.clickable { onOpenPlayPage(item) },
+                                    ) {
+                                        Text(
+                                            text = "播放页",
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = StreamForgeLightColors.Slate600,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                }
                             }
                             if (item.streamUrl.isBlank() && detailTarget.isNotBlank()) {
                                 Text(
-                                    text = "打开网页恢复 →",
-                                    fontSize = 10.5.sp,
-                                    color = StreamForgeLightColors.Amber700,
-                                    modifier = Modifier.clickable { onOpenInBrowser(detailTarget) },
+                                    text = "点击将自动后台静默重抓直链",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Blue700,
                                 )
                             }
                         }

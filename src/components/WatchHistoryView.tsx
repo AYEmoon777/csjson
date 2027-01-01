@@ -615,6 +615,7 @@ export function WatchHistoryView({
   const [sessionRevByHost, setSessionRevByHost] = useState<Record<string, number>>({});
 
   const lastTapRef = useRef<{ id: string; time: number; x: number; y: number } | null>(null);
+  const lastTouchDoubleTapAtRef = useRef<number>(0);
   const touchMoveRef = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const singleTapHintTimerRef = useRef<number | null>(null);
   const pulseTimerRef = useRef<number | null>(null);
@@ -788,32 +789,7 @@ export function WatchHistoryView({
     }
   }
 
-  function resolveHistoryPlayPageUrl(item: WatchHistoryItem): string {
-    const directPage = getResumeTargetPageUrl(item);
-    if (directPage) return directPage;
-    const candidates = [item.pageUrl, item.detailUrl, item.siteUrl];
-    for (const raw of candidates) {
-      const clean = String(raw || '').trim();
-      if (/^https?:\/\//i.test(clean)) return clean;
-    }
-    return '';
-  }
-
-  function triggerOpenPlayPageWithFeedback(item: WatchHistoryItem) {
-    if (singleTapHintTimerRef.current !== null) {
-      window.clearTimeout(singleTapHintTimerRef.current);
-      singleTapHintTimerRef.current = null;
-    }
-    setHintId(null);
-    const targetUrl = resolveHistoryPlayPageUrl(item);
-    if (targetUrl) {
-      onOpenInBrowser(targetUrl, item.useProxy !== false);
-    } else {
-      setExpandedId(item.id);
-    }
-  }
-
-  function handleCoverTouchEnd(item: WatchHistoryItem, e: React.TouchEvent) {
+  function handleCoverTouchEnd(item: WatchHistoryItem, e: React.TouchEvent<HTMLDivElement>) {
     const start = touchMoveRef.current;
     touchMoveRef.current = null;
     if (!start || start.moved) return;
@@ -825,12 +801,13 @@ export function WatchHistoryView({
     if (
       prev &&
       prev.id === item.id &&
-      now - prev.time <= 320 &&
-      Math.hypot(x - prev.x, y - prev.y) <= 28
+      now - prev.time <= 380 &&
+      Math.hypot(x - prev.x, y - prev.y) <= 36
     ) {
       lastTapRef.current = null;
+      lastTouchDoubleTapAtRef.current = now;
       e.preventDefault();
-      triggerOpenPlayPageWithFeedback(item);
+      triggerResumeWithFeedback(item, e.currentTarget);
       return;
     }
     lastTapRef.current = { id: item.id, time: now, x, y };
@@ -903,7 +880,7 @@ export function WatchHistoryView({
               )}
             </div>
             <p className="mt-0.5 text-[11px] text-slate-500">
-              双击封面打开播放页 · 点「续播」进入顶格播放 · 删记录保留站点 Cookie
+              双击封面立即顶格续播 · 展开卡片可打开原播放页 · 删记录保留站点 Cookie
             </p>
           </div>
 
@@ -1255,15 +1232,18 @@ export function WatchHistoryView({
                 <div
                   role="button"
                   tabIndex={0}
-                  aria-label={`${item.title}，双击打开播放页`}
+                  aria-label={`${item.title}，双击封面立即顶格续播`}
                   onTouchStart={handleCoverTouchStart}
                   onTouchMove={handleCoverTouchMove}
                   onTouchEnd={(e) => handleCoverTouchEnd(item, e)}
-                  onDoubleClick={() => triggerOpenPlayPageWithFeedback(item)}
+                  onDoubleClick={(e) => {
+                    if (Date.now() - lastTouchDoubleTapAtRef.current < 450) return;
+                    triggerResumeWithFeedback(item, e.currentTarget);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      triggerOpenPlayPageWithFeedback(item);
+                      triggerResumeWithFeedback(item, e.currentTarget);
                     }
                   }}
                   className={`relative w-full overflow-hidden bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 ${
@@ -1381,7 +1361,7 @@ export function WatchHistoryView({
                   {showHint && (
                     <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 z-[3] flex justify-center">
                       <span className="px-2.5 py-1 rounded-full bg-black/82 text-[11px] font-medium text-white">
-                        双击封面打开播放页
+                        双击封面立即顶格续播
                       </span>
                     </div>
                   )}

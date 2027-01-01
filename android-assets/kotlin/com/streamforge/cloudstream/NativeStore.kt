@@ -3604,6 +3604,8 @@ object NativeStore {
         userAgent: String = "",
         pageUrl: String = "",
         cookie: String = "",
+        origin: String = "",
+        preferNoReferer: Boolean = false,
     ): NativeAppSnapshot {
         val cleanStream = streamUrl.trim()
         if (cleanStream.isEmpty()) return loadSnapshot(context)
@@ -3618,8 +3620,17 @@ object NativeStore {
             copy.put("lastStreamUrl", cleanStream)
             copy.put("isHls", isHls)
             copy.put("streamType", if (isHls) "hls" else "mp4")
-            if (referer.isNotBlank()) copy.put("referer", referer.trim())
+            if (preferNoReferer) {
+                copy.put("referer", "")
+                copy.put("origin", "")
+                copy.put("preferNoReferer", true)
+            } else {
+                copy.put("preferNoReferer", false)
+                if (referer.isNotBlank()) copy.put("referer", referer.trim())
+                if (origin.isNotBlank()) copy.put("origin", origin.trim())
+            }
             if (userAgent.isNotBlank()) copy.put("userAgent", userAgent.trim())
+            if (cookie.isNotBlank()) copy.put("cookie", cookie.trim())
             val cleanPage = pageUrl.trim()
             if (cleanPage.isNotBlank() && !isDirectMediaUrl(cleanPage)) {
                 val existingPage = copy.optString("pageUrl", "").trim()
@@ -3633,7 +3644,7 @@ object NativeStore {
                 }
             }
             copy.put("lastSource", "in_app_browser")
-            copy.put("captureMethod", "browser_sniff")
+            copy.put("captureMethod", "silent_sniff")
             copy.put("streamLinkType", linkInfo.type)
             copy.put("streamLinkReason", linkInfo.reason)
             if (linkInfo.streamHost.isNotBlank()) copy.put("streamHost", linkInfo.streamHost)
@@ -6206,7 +6217,7 @@ class $className : MainAPI() {
         return start >= 0 && url.regionMatches(start, ext, 0, ext.length, ignoreCase = true)
     }
 
-    /** Zero-alloc direct media stream extension check (.m3u8, .mp4, .mkv, .webm, .flv, .ts, .m3u). */
+    /** Zero-alloc direct media stream extension check (.m3u8, .mp4, .mkv, .webm, .flv, .ts, .m3u, plus extensionless HLS). */
     fun isDirectMediaUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
@@ -6218,7 +6229,8 @@ class $className : MainAPI() {
             hasUrlExtensionIgnoreCase(trimmed, end, ".mkv") ||
             hasUrlExtensionIgnoreCase(trimmed, end, ".webm") ||
             hasUrlExtensionIgnoreCase(trimmed, end, ".flv") ||
-            hasUrlExtensionIgnoreCase(trimmed, end, ".m3u")
+            hasUrlExtensionIgnoreCase(trimmed, end, ".m3u") ||
+            isHlsStreamUrl(trimmed)
     }
 
     /** Zero-alloc HLS playlist check (.m3u8, .m3u, disguised playlist.txt/index.txt/master.txt, and extensionless HLS hosts like f4splay/eyJ). */
@@ -6243,6 +6255,9 @@ class $className : MainAPI() {
             low.contains("format=hls") ||
             path.contains("/v/eyj") ||
             (path.contains("f4splay.") && path.contains("/u/")) ||
+            (path.contains("f4scdn.") && path.contains("/u/")) ||
+            (path.contains("f4jav.") && path.contains("/u/")) ||
+            Regex("/u/[a-z0-9_-]{6,}/\\d+(?:/|$)").containsMatchIn(path) ||
             Regex("/hls\\d*/").containsMatchIn(path)
     }
 
@@ -10859,7 +10874,7 @@ class $className : MainAPI() {
     }
 
     private val AD_OR_PREVIEW_STREAM_REGEX = Regex(
-        """(?:https?://(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp/(?:pv|litevideo|freepv)/|sample\.mgstage\.com|prestige-av\.com/sample)|(?:^|[./])(?:playhubconnect|chnsrv|exosrv|onclkds|a-ads|ad-maven|propellerads|galaksion|monetag|richads|kadam|evadav|pushub|adcash|bidvertiser|zeropark|plugrush|trafficstars|trafficfactory|adxpansion|adnium|popmyads|clickaine|syndication|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\.|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid|ssp|rtb|bid)\.php(?:[?#]|$)|/hls/\d{6,}/master/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating|ssp|rtb|openrtb|adx|bid|prebid|ima3?)/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
+        """(?:https?://(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp/(?:pv|litevideo|freepv)/|sample\.mgstage\.com|prestige-av\.com/sample)|(?:^|[./])(?:playhubconnect|chnsrv|exosrv|onclkds|a-ads|ad-maven|propellerads|galaksion|monetag|richads|kadam|evadav|pushub|adcash|bidvertiser|zeropark|plugrush|trafficstars|trafficfactory|adxpansion|adnium|popmyads|clickaine|syndication|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\.|/hls/\d{6,}/master/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating|ssp|rtb|openrtb|adx|bid|prebid|ima3?)/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -10932,9 +10947,9 @@ class $className : MainAPI() {
         )
     }
 
-    private fun parseAdHostList(raw: String): List<String> {
+    fun parseAdHostList(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
-        return raw.split(',', ';', '\n', '\r', ' ')
+        return raw.split(',', ';', '\n', '\r', ' ', '，', '；')
             .map { token ->
                 token.trim()
                     .lowercase(Locale.US)
@@ -10944,8 +10959,19 @@ class $className : MainAPI() {
                     .substringBefore(':')
                     .trimStart('.')
             }
-            .filter { it.length >= 4 && it.contains('.') }
+            .filter { it.length >= 4 && it.contains('.') && !it.endsWith('.') }
             .distinct()
+    }
+
+    fun isCustomIgnoredAdHost(url: String): Boolean {
+        val customHosts = cachedCustomAdHostList
+        if (customHosts.isEmpty() || url.isBlank()) return false
+        val h = extractHost(url).lowercase(Locale.US)
+        if (h.isEmpty()) return false
+        for (ig in customHosts) {
+            if (ig.isNotEmpty() && (h == ig || h.endsWith(".$ig"))) return true
+        }
+        return false
     }
 
     private fun normalizeAdFilterConfig(cfg: NativeAdFilterConfig): NativeAdFilterConfig {
@@ -11030,8 +11056,12 @@ class $className : MainAPI() {
         }
         val sizePart = if (cfg.tinyAdMp4Mb <= 0) "不限大小" else "<${cfg.tinyAdMp4Mb}MB"
         val durPart = if (cfg.tinyAdDurationSec <= 0) "不限时长" else "<${cfg.tinyAdDurationSec}秒"
-        val smartPart = if (cfg.smartBehaviorEnabled) " · 智能特征" else ""
-        return "$presetName · $sizePart / $durPart$smartPart"
+        val hostCount = parseAdHostList(cfg.customIgnoredHosts).size
+        val extras = ArrayList<String>(2)
+        if (cfg.smartBehaviorEnabled) extras.add("智能特征")
+        if (hostCount > 0) extras.add("${hostCount}自定义域名")
+        val extraPart = if (extras.isEmpty()) "" else " · ${extras.joinToString(" · ")}"
+        return "$presetName · $sizePart / $durPart$extraPart"
     }
 
     /** Returns true if URL matches domain-agnostic ad-tracker/click-redirect behavior signatures. */

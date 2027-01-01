@@ -97,6 +97,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -905,7 +906,64 @@ private fun NativeMainShell(
                 } else {
                     val recaptureTarget = rawEpUrl.ifBlank { effectivePageUrl }
                     if (recaptureTarget.startsWith("http://", true) || recaptureTarget.startsWith("https://", true)) {
-                        Toast.makeText(context, "未直解到直链，已切入自动抓流播放", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "正在后台静默抓流，请稍候...", Toast.LENGTH_SHORT).show()
+                        val silentReport = withContext(Dispatchers.IO) {
+                            NativeSilentSniffAndAdblockEngine.runNativeSilentSniffPipeline(
+                                context = context,
+                                targetUrl = recaptureTarget,
+                                title = item.title,
+                                useProxy = useProxy,
+                            )
+                        }
+                        val bestSilent = silentReport.bestRoute
+                        if (bestSilent != null && bestSilent.streamUrl.isNotBlank() && !bestSilent.isAdSuspect) {
+                            val silentValidRoutes = silentReport.routes.filter { !it.isAdSuspect && it.streamUrl.isNotBlank() }
+                            val silentPlayLinesJson = if (silentValidRoutes.size >= 2 && item.playLines.size <= 1 && lineEpisodes.size <= 1) {
+                                val altEps = silentValidRoutes.take(8).mapIndexed { idx, r ->
+                                    val rIsHls = r.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(r.streamUrl)
+                                    val fmt = if (rIsHls) "HLS" else r.streamType.uppercase().ifBlank { "直链" }
+                                    val st = if (r.playable) "已通" else "备用"
+                                    NativeVodEpisode(
+                                        name = "线路${idx + 1} · $st · $fmt",
+                                        url = r.streamUrl,
+                                        isHls = rIsHls,
+                                        referer = r.referer,
+                                        origin = r.origin,
+                                        preferNoReferer = r.preferNoReferer,
+                                    )
+                                }
+                                NativeStore.buildPlayLinesJson(
+                                    listOf(NativeVodPlayLine(lineName = "捕获线路", episodes = altEps, hasDirectStream = true))
+                                )
+                            } else playLinesJson
+                            launchPlayerWithHistory(
+                                title = item.title,
+                                siteName = item.sourceSiteName,
+                                pageUrl = effectivePageUrl.ifBlank { recaptureTarget },
+                                streamUrl = bestSilent.streamUrl,
+                                posterUrl = item.posterUrl,
+                                episodeLabel = episode.name,
+                                isHls = bestSilent.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(bestSilent.streamUrl),
+                                useProxy = useProxy,
+                                playlistJson = playlistJson,
+                                episodeIndex = epIndex,
+                                detailUrl = realDetailUrl,
+                                siteUrl = effectiveSiteUrl,
+                                playLinesJson = silentPlayLinesJson,
+                                activeLineIndex = matchedLineIdx,
+                                lineName = matchedLineName,
+                                plot = item.plot,
+                                releaseDate = item.releaseDate,
+                                score = item.score,
+                                refererOverride = bestSilent.referer,
+                                originOverride = bestSilent.origin,
+                                userAgentOverride = bestSilent.userAgent,
+                                cookieOverride = bestSilent.cookie,
+                                preferNoReferer = bestSilent.preferNoReferer,
+                            )
+                            return@launch
+                        }
+                        Toast.makeText(context, "后台未直解到正片，已切入内置浏览器抓流", Toast.LENGTH_SHORT).show()
                         pendingBrowserCaptureCallback = { captured ->
                             val streams = captured?.streams.orEmpty()
                             val selectable = filterFeatureCapturedStreams(streams)
@@ -1175,38 +1233,190 @@ private fun NativeMainShell(
         }
     }
 
-    fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false, skipAutoSniff: Boolean = false) {
-        if (!skipAutoSniff) {
-            when (NativeStore.chooseFastRecoveryPhase(item)) {
-                "silent_sniff" -> {
-                    if (NativeStore.shouldAutoResumeViaSniff(item)) {
-                        val targetPage = NativeStore.getResumeTargetPageUrl(item)
-                        if (!targetPage.isNullOrBlank()) {
-                            Toast.makeText(context, "直链可能已过期或为干扰流，正在自动重抓...", Toast.LENGTH_SHORT).show()
-                            launchBrowserRecapture(item) { refreshed ->
-                                resumeHistoryItem(refreshed, fromStart = fromStart, skipAutoSniff = true)
-                            }
-                            return
-                        }
+    fun silentSniffHistoryIntoYoutubeSession(
+        item: NativeWatchHistoryItem,
+        fromStart: Boolean = false,
+        fallbackToBrowserOnFail: Boolean = false,
+    ) {
+        val targetPage = (NativeStore.getResumeTargetPageUrl(item)
+            ?: item.pageUrl.ifBlank { item.detailUrl }).trim()
+        if (!targetPage.startsWith("http://", true) && !targetPage.startsWith("https://", true)) {
+            Toast.makeText(context, "当前记录缺少可静默抓流的原网页地址", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val effectiveUseProxy = item.useProxy || snapshot.proxyConfig.enabled
+        scope.launch {
+            val savedPlaylist = withContext(Dispatchers.IO) {
+                NativeStore.getHistoryPlaylist(context, item.key)
+            }
+            val baseTitle = savedPlaylist?.baseTitle?.ifBlank { item.title } ?: item.title
+            val displayTitle = if (item.episodeLabel.isNotBlank() && !item.title.contains(item.episodeLabel)) {
+                "${baseTitle} · ${item.episodeLabel}"
+            } else {
+                item.title
+            }
+            val startPosMs = if (fromStart) {
+                0L
+            } else {
+                (item.currentTimeSeconds * 1000.0).toLong().coerceAtLeast(0L)
+            }
+            val resumedLines = NativeStore.parseVodPlayLinesJson(savedPlaylist?.playLinesJson.orEmpty())
+            val resumedLineIdx = savedPlaylist?.activeLineIndex ?: 0
+            val resumedLineName = item.rawJson.optString("lineName", "")
+                .ifBlank { resumedLines.getOrNull(resumedLineIdx)?.lineName.orEmpty() }
+            val loadingNonce = System.currentTimeMillis()
+            // Immediately enter top-docked state (顶格播放) while hidden Chromium WebView resolves real feature stream
+            youtubeSession = NativeYoutubePlayerSession(
+                historyKey = item.key,
+                title = displayTitle.ifBlank { "原生播放" },
+                baseTitle = baseTitle.ifBlank { "原生播放" },
+                siteName = item.siteName,
+                streamUrl = "",
+                pageUrl = item.pageUrl.ifBlank { targetPage },
+                detailUrl = item.detailUrl.ifBlank { targetPage },
+                posterUrl = item.posterUrl,
+                referer = item.referer,
+                origin = item.origin,
+                userAgent = item.userAgent,
+                cookie = item.rawJson.optString("cookie", ""),
+                isHls = item.isHls,
+                useProxy = effectiveUseProxy,
+                startPositionMs = startPosMs,
+                episodeLabel = item.episodeLabel,
+                playlistJson = savedPlaylist?.playlistJson.orEmpty(),
+                episodeIndex = savedPlaylist?.episodeIndex ?: -1,
+                playLinesJson = savedPlaylist?.playLinesJson.orEmpty(),
+                activeLineIndex = resumedLineIdx,
+                lineName = resumedLineName,
+                plot = item.rawJson.optString("plot", ""),
+                releaseDate = item.rawJson.optString("releaseDate", ""),
+                score = item.rawJson.optString("score", ""),
+                originTabName = activeTab.name,
+                minimized = false,
+                enterNonce = loadingNonce,
+                recapturingMessage = "正在后台静默嗅探正片直链...",
+            )
+
+            val report = withContext(Dispatchers.IO) {
+                NativeSilentSniffAndAdblockEngine.runNativeSilentSniffPipeline(
+                    context = context,
+                    targetUrl = targetPage,
+                    title = baseTitle.ifBlank { "静默抓流" },
+                    useProxy = effectiveUseProxy,
+                )
+            }
+            val best = report.bestRoute
+            if (best != null && best.streamUrl.isNotBlank() && !best.isAdSuspect) {
+                val isHls = best.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(best.streamUrl)
+                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                    streamUrl = best.streamUrl,
+                    rawReferer = best.referer,
+                    rawOrigin = best.origin,
+                    pageUrl = targetPage,
+                    userAgent = best.userAgent.ifBlank { item.userAgent },
+                )
+                val effRef = if (best.preferNoReferer) "" else bestHeaders["Referer"].orEmpty().ifBlank { best.referer }
+                val effOrigin = if (best.preferNoReferer) "" else bestHeaders["Origin"].orEmpty().ifBlank { best.origin }
+                val effUa = bestHeaders["User-Agent"].orEmpty().ifBlank { best.userAgent }
+                val validRoutes = report.routes.filter { !it.isAdSuspect && it.streamUrl.isNotBlank() }
+                val mergedPlayLinesJson = if (validRoutes.size >= 2 && resumedLines.size <= 1) {
+                    val altEps = validRoutes.take(8).mapIndexed { idx, r ->
+                        val rIsHls = r.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(r.streamUrl)
+                        val fmt = if (rIsHls) "HLS" else r.streamType.uppercase().ifBlank { "直链" }
+                        val st = if (r.playable) "已通" else "备用"
+                        NativeVodEpisode(
+                            name = "线路${idx + 1} · $st · $fmt",
+                            url = r.streamUrl,
+                            isHls = rIsHls,
+                            referer = r.referer,
+                            origin = r.origin,
+                            preferNoReferer = r.preferNoReferer,
+                        )
                     }
+                    NativeStore.buildPlayLinesJson(
+                        listOf(NativeVodPlayLine(lineName = "捕获线路", episodes = altEps, hasDirectStream = true))
+                    )
+                } else {
+                    savedPlaylist?.playLinesJson.orEmpty()
                 }
-                "detail_refetch" -> {
-                    val targetPage = NativeStore.getResumeTargetPageUrl(item)
-                    if (!targetPage.isNullOrBlank()) {
-                        Toast.makeText(context, "缺少可用直链，正在打开详情页恢复播放...", Toast.LENGTH_SHORT).show()
-                        launchPlayableInAppBrowser(targetPage)
-                        return
+                val updatedSnap = withContext(Dispatchers.IO) {
+                    if (mergedPlayLinesJson.isNotBlank() && mergedPlayLinesJson != savedPlaylist?.playLinesJson.orEmpty()) {
+                        NativeStore.saveHistoryPlaylist(
+                            context = context,
+                            historyKey = item.key,
+                            playlistJson = savedPlaylist?.playlistJson.orEmpty(),
+                            episodeIndex = savedPlaylist?.episodeIndex ?: 0,
+                            baseTitle = baseTitle,
+                            playLinesJson = mergedPlayLinesJson,
+                            activeLineIndex = 0,
+                        )
                     }
+                    NativeStore.updateWatchHistoryCapturedStream(
+                        context = context,
+                        itemKey = item.key,
+                        streamUrl = best.streamUrl,
+                        isHls = isHls,
+                        referer = effRef,
+                        userAgent = effUa,
+                        pageUrl = targetPage,
+                        cookie = best.cookie,
+                        origin = effOrigin,
+                        preferNoReferer = best.preferNoReferer,
+                    )
+                }
+                snapshot = updatedSnap
+                val current = youtubeSession
+                if (current != null && current.historyKey == item.key) {
+                    youtubeSession = current.copy(
+                        streamUrl = best.streamUrl,
+                        referer = effRef,
+                        origin = effOrigin,
+                        userAgent = effUa,
+                        cookie = best.cookie.ifBlank { current.cookie },
+                        isHls = isHls,
+                        preferNoReferer = best.preferNoReferer,
+                        playLinesJson = mergedPlayLinesJson,
+                        minimized = false,
+                        recapturingMessage = "",
+                        enterNonce = System.currentTimeMillis(),
+                    )
+                }
+                Toast.makeText(context, "已静默捕获正片直链，开始顶格播放", Toast.LENGTH_SHORT).show()
+            } else {
+                val current = youtubeSession
+                if (current != null && current.historyKey == item.key) {
+                    youtubeSession = current.copy(
+                        recapturingMessage = "",
+                        enterNonce = System.currentTimeMillis(),
+                    )
+                }
+                if (report.challengeDetected && fallbackToBrowserOnFail) {
+                    Toast.makeText(context, "该站触发人机验证，可点「浏览器抓流」完成验证", Toast.LENGTH_SHORT).show()
                 }
             }
         }
-        if (item.streamUrl.isNotBlank()) {
+    }
+
+    fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false, skipAutoSniff: Boolean = false) {
+        val cleanStream = item.streamUrl.trim()
+        val hasUsableDirect = (cleanStream.startsWith("http://", true) || cleanStream.startsWith("https://", true)) &&
+            !NativeStore.isLikelyAdOrPreviewStreamUrl(cleanStream)
+        val targetPage = (NativeStore.getResumeTargetPageUrl(item)
+            ?: item.pageUrl.ifBlank { item.detailUrl }).trim()
+
+        // Always enter top-docked playback (顶格播放) immediately — NEVER jump to browser play page on double-click!
+        if (!hasUsableDirect && !skipAutoSniff && (targetPage.startsWith("http://", true) || targetPage.startsWith("https://", true))) {
+            silentSniffHistoryIntoYoutubeSession(item, fromStart = fromStart, fallbackToBrowserOnFail = false)
+            return
+        }
+        if (cleanStream.isNotBlank()) {
             scope.launch {
                 val savedPlaylist = withContext(Dispatchers.IO) {
                     NativeStore.getHistoryPlaylist(context, item.key)
                 }
+                val preferNoRef = item.rawJson.optBoolean("preferNoReferer", false)
                 val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
-                    streamUrl = item.streamUrl,
+                    streamUrl = cleanStream,
                     rawReferer = item.referer,
                     rawOrigin = item.origin,
                     pageUrl = item.pageUrl.ifBlank { item.detailUrl },
@@ -1232,15 +1442,15 @@ private fun NativeMainShell(
                     title = displayTitle.ifBlank { "原生播放" },
                     baseTitle = baseTitle.ifBlank { "原生播放" },
                     siteName = item.siteName,
-                    streamUrl = item.streamUrl,
+                    streamUrl = cleanStream,
                     pageUrl = item.pageUrl,
                     detailUrl = item.detailUrl,
                     posterUrl = item.posterUrl,
-                    referer = bestHeaders["Referer"].orEmpty(),
-                    origin = bestHeaders["Origin"].orEmpty(),
+                    referer = if (preferNoRef) "" else bestHeaders["Referer"].orEmpty(),
+                    origin = if (preferNoRef) "" else bestHeaders["Origin"].orEmpty(),
                     userAgent = bestHeaders["User-Agent"].orEmpty(),
                     cookie = item.rawJson.optString("cookie", ""),
-                    isHls = item.isHls,
+                    isHls = item.isHls || NativeStore.isHlsStreamUrl(cleanStream),
                     useProxy = item.useProxy || snapshot.proxyConfig.enabled,
                     startPositionMs = startPosMs,
                     episodeLabel = item.episodeLabel,
@@ -1255,12 +1465,12 @@ private fun NativeMainShell(
                     originTabName = activeTab.name,
                     minimized = false,
                     enterNonce = System.currentTimeMillis(),
+                    preferNoReferer = preferNoRef,
+                    recapturingMessage = "",
                 )
             }
-        } else if (item.pageUrl.isNotBlank()) {
-            launchPlayableInAppBrowser(item.pageUrl)
-        } else if (item.detailUrl.isNotBlank()) {
-            launchPlayableInAppBrowser(item.detailUrl)
+        } else if (targetPage.startsWith("http://", true) || targetPage.startsWith("https://", true)) {
+            silentSniffHistoryIntoYoutubeSession(item, fromStart = fromStart, fallbackToBrowserOnFail = false)
         } else {
             Toast.makeText(context, "当前记录暂无可播放地址", Toast.LENGTH_SHORT).show()
         }
@@ -2342,6 +2552,9 @@ private fun NativeMainShell(
                 onOpenAsrSettings = { openNativeAsrControlPanel() },
                 onOpenInBrowser = { url -> launchPlayableInAppBrowser(url) },
                 onRecaptureHistoryItem = { targetItem ->
+                    silentSniffHistoryIntoYoutubeSession(targetItem, fromStart = false, fallbackToBrowserOnFail = false)
+                },
+                onBrowserRecaptureHistoryItem = { targetItem ->
                     recaptureHistoryItemViaBrowser(targetItem)
                 },
                 onClose = { youtubeSession = null },
@@ -5083,7 +5296,7 @@ private fun NativeMemoryAndHistoryScreen(
                 }
                 if (snapshot.watchHistory.isNotEmpty()) {
                     Text(
-                        text = "提示：双击历史卡片直接打开原播放页 · 单击卡片或点「续播」进入顶格播放",
+                        text = "提示：双击任意历史卡片立即进入顶格播放 · 点「播放页」打开原网页",
                         fontSize = 10.sp,
                         color = StreamForgeLightColors.Slate400,
                         modifier = Modifier.padding(horizontal = 2.dp),
@@ -6198,6 +6411,14 @@ private fun WatchHistoryRowCard(
         },
     )
 
+    var doubleTapCueVisible by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(doubleTapCueVisible) {
+        if (doubleTapCueVisible) {
+            delay(1300L)
+            doubleTapCueVisible = false
+        }
+    }
+
     Surface(
         color = if (selectionMode && selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.White,
         border = BorderStroke(
@@ -6209,10 +6430,15 @@ private fun WatchHistoryRowCard(
             .fillMaxWidth()
             .combinedClickable(
                 onClick = {
-                    if (selectionMode) onToggleSelect() else onResume()
+                    if (selectionMode) onToggleSelect() else doubleTapCueVisible = true
                 },
                 onDoubleClick = {
-                    if (selectionMode) onToggleSelect() else onOpenPlayPage()
+                    if (selectionMode) {
+                        onToggleSelect()
+                    } else {
+                        doubleTapCueVisible = false
+                        onResume()
+                    }
                 },
             ),
     ) {
@@ -6248,6 +6474,21 @@ private fun WatchHistoryRowCard(
                             tint = StreamForgeLightColors.Slate400,
                             modifier = Modifier.size(18.dp),
                         )
+                    }
+                    if (doubleTapCueVisible && !selectionMode) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0x99020617)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "双击顶格播",
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                            )
+                        }
                     }
                     if (selectionMode) {
                         Box(
@@ -6503,13 +6744,20 @@ private fun WatchHistoryRowCard(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
-                    Text(
-                        text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StreamForgeLightColors.Blue600,
+                    Surface(
+                        color = StreamForgeLightColors.Blue50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        shape = RoundedCornerShape(6.dp),
                         modifier = Modifier.clickable { onResume() },
-                    )
+                    ) {
+                        Text(
+                            text = "顶格续播 ›",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.Blue700,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -6779,6 +7027,7 @@ private fun NativeRepoStudioScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NativeGitHubAndSystemScreen(
     snapshot: NativeAppSnapshot,
@@ -7362,12 +7611,30 @@ private fun NativeGitHubAndSystemScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "智能广告与短视频过滤",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = StreamForgeLightColors.Slate800,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "智能广告与短视频过滤",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Slate800,
+                            )
+                            Surface(
+                                color = StreamForgeLightColors.Emerald50,
+                                border = BorderStroke(0.5.dp, StreamForgeLightColors.Emerald200),
+                                shape = RoundedCornerShape(4.dp),
+                            ) {
+                                Text(
+                                    text = "实时生效",
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Emerald700,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                         Text(
                             text = NativeStore.formatAdFilterSummary(adFilterConfig),
                             fontSize = 10.sp,
@@ -7384,18 +7651,26 @@ private fun NativeGitHubAndSystemScreen(
                     )
                 }
                 if (showAdFilterPanel) {
-                    val tinyMbSteps = listOf(0, 2, 5, 8, 12, 15, 20, 30, 50)
-                    val realMbSteps = listOf(10, 15, 25, 40, 60, 80, 120)
-                    val tinySecSteps = listOf(0, 15, 30, 45, 60, 75, 90, 120, 180)
-                    val realSecSteps = listOf(60, 90, 120, 180, 240, 300, 600)
+                    val tinyMbSteps = listOf(0, 2, 3, 5, 8, 12, 15, 20, 30, 50)
+                    val realMbSteps = listOf(5, 10, 12, 15, 20, 25, 40, 60, 80, 120)
+                    val tinySecSteps = listOf(0, 15, 25, 30, 45, 60, 75, 90, 120, 180)
+                    val realSecSteps = listOf(30, 60, 90, 120, 180, 240, 300, 600)
                     fun stepValue(steps: List<Int>, current: Int, delta: Int): Int {
-                        val idx = steps.indexOfFirst { it >= current }.let { if (it < 0) steps.lastIndex else it }
-                        return steps[(idx + delta).coerceIn(0, steps.lastIndex)]
+                        return if (delta > 0) {
+                            steps.firstOrNull { it > current } ?: steps.last()
+                        } else {
+                            steps.lastOrNull { it < current } ?: steps.first()
+                        }
                     }
-                    fun commitAdCfg(next: NativeStore.NativeAdFilterConfig) {
+                    fun commitAdCfg(next: NativeStore.NativeAdFilterConfig, syncDraft: Boolean = false) {
                         val saved = NativeStore.saveAdFilterConfig(context, next)
                         adFilterConfig = saved
-                        customAdHostsDraft = saved.customIgnoredHosts
+                        if (syncDraft) {
+                            customAdHostsDraft = saved.customIgnoredHosts
+                        }
+                    }
+                    val activeCustomHosts = remember(adFilterConfig.customIgnoredHosts) {
+                        NativeStore.parseAdHostList(adFilterConfig.customIgnoredHosts)
                     }
                     Surface(
                         color = StreamForgeLightColors.Slate50,
@@ -7457,10 +7732,10 @@ private fun NativeGitHubAndSystemScreen(
                             }
                             Text(
                                 text = when (adFilterConfig.preset) {
-                                    "loose" -> "宽松防误杀：适合短片/预告站，仅过滤极小与极短广告片段。"
-                                    "strict" -> "严格去广：适合长片站，拦截 12MB 或 120 秒以内的片头广告。"
-                                    "custom" -> "自定义阈值：调节大小或时长后，内置浏览器与嗅探立即生效。"
-                                    else -> "标准推荐：兼顾正片识别与常见广告拦截，默认 <5MB / <75 秒。"
+                                    "loose" -> "宽松防误杀：适合短片/预告站，仅过滤 <3MB 或 <25 秒的极短广告。"
+                                    "strict" -> "严格去广：适合长片站，拦截 <12MB 或 <120 秒的片头广告。"
+                                    "custom" -> "自定义规则：微调大小/时长/开关后，静默嗅探与内置浏览器即时生效。"
+                                    else -> "标准推荐：兼顾正片识别与广告拦截，默认 <5MB / <75 秒，≥25MB / ≥180 秒锁定正片。"
                                 },
                                 fontSize = 9.5.sp,
                                 lineHeight = 13.sp,
@@ -7471,6 +7746,8 @@ private fun NativeGitHubAndSystemScreen(
                                 label = "拦截短片/广告 MP4",
                                 valueText = if (adFilterConfig.tinyAdMp4Mb <= 0) "不限" else "< ${adFilterConfig.tinyAdMp4Mb} MB",
                                 hint = "误杀小视频时调低或设为「不限」",
+                                canMinus = adFilterConfig.tinyAdMp4Mb > tinyMbSteps.first(),
+                                canPlus = adFilterConfig.tinyAdMp4Mb < tinyMbSteps.last(),
                                 onMinus = {
                                     commitAdCfg(
                                         adFilterConfig.copy(
@@ -7492,6 +7769,8 @@ private fun NativeGitHubAndSystemScreen(
                                 label = "认定正片 MP4 下限",
                                 valueText = "≥ ${adFilterConfig.realFeatureMp4Mb} MB",
                                 hint = "达到即优先排在最前并锁定正片",
+                                canMinus = adFilterConfig.realFeatureMp4Mb > maxOf(realMbSteps.first(), adFilterConfig.tinyAdMp4Mb),
+                                canPlus = adFilterConfig.realFeatureMp4Mb < realMbSteps.last(),
                                 onMinus = {
                                     commitAdCfg(
                                         adFilterConfig.copy(
@@ -7513,6 +7792,8 @@ private fun NativeGitHubAndSystemScreen(
                                 label = "拦截短片/广告时长",
                                 valueText = if (adFilterConfig.tinyAdDurationSec <= 0) "不限" else "< ${adFilterConfig.tinyAdDurationSec} 秒",
                                 hint = "同时作用于 HLS 时长探测与页面动态广告",
+                                canMinus = adFilterConfig.tinyAdDurationSec > tinySecSteps.first(),
+                                canPlus = adFilterConfig.tinyAdDurationSec < tinySecSteps.last(),
                                 onMinus = {
                                     commitAdCfg(
                                         adFilterConfig.copy(
@@ -7534,6 +7815,8 @@ private fun NativeGitHubAndSystemScreen(
                                 label = "认定正片时长下限",
                                 valueText = "≥ ${adFilterConfig.realFeatureDurationSec} 秒",
                                 hint = "高于此时长且分片可达即视为正片",
+                                canMinus = adFilterConfig.realFeatureDurationSec > maxOf(realSecSteps.first(), adFilterConfig.tinyAdDurationSec),
+                                canPlus = adFilterConfig.realFeatureDurationSec < realSecSteps.last(),
                                 onMinus = {
                                     commitAdCfg(
                                         adFilterConfig.copy(
@@ -7564,7 +7847,7 @@ private fun NativeGitHubAndSystemScreen(
                                 Switch(
                                     checked = adFilterConfig.smartBehaviorEnabled,
                                     onCheckedChange = { checked ->
-                                        commitAdCfg(adFilterConfig.copy(smartBehaviorEnabled = checked))
+                                        commitAdCfg(adFilterConfig.copy(preset = "custom", smartBehaviorEnabled = checked))
                                     },
                                 )
                             }
@@ -7575,22 +7858,84 @@ private fun NativeGitHubAndSystemScreen(
                             ) {
                                 Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                     Text("过滤动态遮挡/小视频广告", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
-                                    Text("忽略悬浮/固定定位、无控件静音循环播放的小视频遮挡层", fontSize = 9.sp, lineHeight = 12.sp, color = StreamForgeLightColors.Slate500)
+                                    Text("自动隐藏并忽略悬浮/固定定位、无控件静音循环播放的小视频遮挡层", fontSize = 9.sp, lineHeight = 12.sp, color = StreamForgeLightColors.Slate500)
                                 }
                                 Switch(
                                     checked = adFilterConfig.filterDynamicOverlays,
                                     onCheckedChange = { checked ->
-                                        commitAdCfg(adFilterConfig.copy(filterDynamicOverlays = checked))
+                                        commitAdCfg(adFilterConfig.copy(preset = "custom", filterDynamicOverlays = checked))
                                     },
                                 )
                             }
                             HorizontalDivider(color = StreamForgeLightColors.Slate200)
-                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Text("自定义拦截广告域名（可选）", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = if (activeCustomHosts.isEmpty()) "自定义拦截广告域名（可选）" else "自定义拦截广告域名（已生效 ${activeCustomHosts.size} 项）",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = StreamForgeLightColors.Slate800,
+                                    )
+                                    if (activeCustomHosts.isNotEmpty()) {
+                                        Text(
+                                            text = "清空域名",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = StreamForgeLightColors.Rose600,
+                                            modifier = Modifier.clickable {
+                                                commitAdCfg(adFilterConfig.copy(customIgnoredHosts = ""), syncDraft = true)
+                                                Toast.makeText(context, "已清空自定义广告域名", Toast.LENGTH_SHORT).show()
+                                            },
+                                        )
+                                    }
+                                }
+                                if (activeCustomHosts.isNotEmpty()) {
+                                    FlowRow(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    ) {
+                                        activeCustomHosts.forEach { host ->
+                                            Surface(
+                                                color = StreamForgeLightColors.White,
+                                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                                shape = RoundedCornerShape(6.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Text(
+                                                        text = host,
+                                                        fontSize = 10.sp,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = StreamForgeLightColors.Slate700,
+                                                        maxLines = 1,
+                                                    )
+                                                    Text(
+                                                        text = "×",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = StreamForgeLightColors.Slate400,
+                                                        modifier = Modifier.clickable {
+                                                            val nextHosts = activeCustomHosts.filterNot { it == host }.joinToString(", ")
+                                                            commitAdCfg(adFilterConfig.copy(customIgnoredHosts = nextHosts), syncDraft = true)
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 OutlinedTextField(
                                     value = customAdHostsDraft,
                                     onValueChange = { customAdHostsDraft = it },
-                                    placeholder = { Text("如 badad.com, tracker.xyz（逗号或换行分隔）", fontSize = 10.sp) },
+                                    placeholder = { Text("输入广告域名，如 badad.com, tracker.xyz（逗号或换行分隔）", fontSize = 10.sp) },
                                     singleLine = false,
                                     minLines = 1,
                                     maxLines = 3,
@@ -7604,19 +7949,28 @@ private fun NativeGitHubAndSystemScreen(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            commitAdCfg(NativeStore.presetAdFilterConfig("standard", keepHosts = ""))
-                                            Toast.makeText(context, "已恢复默认过滤规则", Toast.LENGTH_SHORT).show()
+                                            commitAdCfg(
+                                                NativeStore.presetAdFilterConfig("standard", keepHosts = adFilterConfig.customIgnoredHosts),
+                                            )
+                                            Toast.makeText(context, "已恢复标准阈值（已保留自定义域名）", Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier.weight(1f).height(30.dp),
                                         shape = RoundedCornerShape(7.dp),
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     ) {
-                                        Text("恢复默认", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
+                                        Text("恢复标准", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
                                     }
                                     Button(
                                         onClick = {
-                                            commitAdCfg(adFilterConfig.copy(customIgnoredHosts = customAdHostsDraft))
-                                            Toast.makeText(context, "已保存自定义广告域名并实时生效", Toast.LENGTH_SHORT).show()
+                                            val parsed = NativeStore.parseAdHostList(customAdHostsDraft)
+                                            val normalizedText = parsed.joinToString(", ")
+                                            commitAdCfg(adFilterConfig.copy(customIgnoredHosts = normalizedText), syncDraft = true)
+                                            val msg = if (parsed.isEmpty()) {
+                                                if (customAdHostsDraft.isBlank()) "已清空自定义广告域名" else "未识别到有效域名（需包含点号，如 ad.com）"
+                                            } else {
+                                                "已生效 ${parsed.size} 个自定义广告域名（网络与抓流同步拦截）"
+                                            }
+                                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                         },
                                         modifier = Modifier.weight(1f).height(30.dp),
                                         shape = RoundedCornerShape(7.dp),
@@ -7728,6 +8082,8 @@ private fun NativeAdThresholdStepperRow(
     label: String,
     valueText: String,
     hint: String,
+    canMinus: Boolean = true,
+    canPlus: Boolean = true,
     onMinus: () -> Unit,
     onPlus: () -> Unit,
 ) {
@@ -7745,20 +8101,25 @@ private fun NativeAdThresholdStepperRow(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Surface(
-                color = StreamForgeLightColors.White,
-                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                color = if (canMinus) StreamForgeLightColors.White else StreamForgeLightColors.Slate100,
+                border = BorderStroke(1.dp, if (canMinus) StreamForgeLightColors.Slate200 else StreamForgeLightColors.Slate100),
                 shape = RoundedCornerShape(6.dp),
                 modifier = Modifier
                     .size(26.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable { onMinus() },
+                    .clickable(enabled = canMinus) { onMinus() },
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text("−", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate700)
+                    Text(
+                        "−",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (canMinus) StreamForgeLightColors.Slate700 else StreamForgeLightColors.Slate300,
+                    )
                 }
             }
             Box(
-                modifier = Modifier.widthIn(min = 50.dp),
+                modifier = Modifier.widthIn(min = 52.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -7770,16 +8131,21 @@ private fun NativeAdThresholdStepperRow(
                 )
             }
             Surface(
-                color = StreamForgeLightColors.White,
-                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                color = if (canPlus) StreamForgeLightColors.White else StreamForgeLightColors.Slate100,
+                border = BorderStroke(1.dp, if (canPlus) StreamForgeLightColors.Slate200 else StreamForgeLightColors.Slate100),
                 shape = RoundedCornerShape(6.dp),
                 modifier = Modifier
                     .size(26.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .clickable { onPlus() },
+                    .clickable(enabled = canPlus) { onPlus() },
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text("+", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate700)
+                    Text(
+                        "+",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (canPlus) StreamForgeLightColors.Slate700 else StreamForgeLightColors.Slate300,
+                    )
                 }
             }
         }

@@ -1307,7 +1307,7 @@ internal fun NativeWebParityExtractorScreen(
                         .fillMaxWidth()
                         .combinedClickable(
                             onClick = { onResumeHistory(quickResumeItem) },
-                            onDoubleClick = { onOpenHistoryPlayPage(quickResumeItem) },
+                            onDoubleClick = { onResumeHistory(quickResumeItem) },
                         ),
                 ) {
                     Row(

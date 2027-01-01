@@ -142,6 +142,7 @@ data class NativeYoutubePlayerSession(
     val minimized: Boolean = false,
     val enterNonce: Long = System.currentTimeMillis(),
     val preferNoReferer: Boolean = false,
+    val recapturingMessage: String = "",
 )
 
 /**
@@ -169,6 +170,7 @@ fun NativeYoutubePlayerOverlay(
     onOpenAsrSettings: () -> Unit,
     onOpenInBrowser: (String) -> Unit,
     onRecaptureHistoryItem: (NativeWatchHistoryItem) -> Unit,
+    onBrowserRecaptureHistoryItem: ((NativeWatchHistoryItem) -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -177,9 +179,11 @@ fun NativeYoutubePlayerOverlay(
 
     val gestureMemory = remember { NativeStore.getGestureMemory(context) }
     val latestSession by rememberUpdatedState(session)
+    val latestSnapshot by rememberUpdatedState(snapshot)
     val latestPrefs by rememberUpdatedState(playerPrefs)
     val latestOnMinimizedChange by rememberUpdatedState(onMinimizedChange)
     val latestOnPersistProgress by rememberUpdatedState(onPersistProgress)
+    val latestOnRecaptureHistoryItem by rememberUpdatedState(onRecaptureHistoryItem)
 
     // Core transition animatables:
     // ytProgress: 0f = Top-Docked Expanded, 1f = Bottom-Right Floating Mini
@@ -225,6 +229,7 @@ fun NativeYoutubePlayerOverlay(
     var activeForceLocalProxy by remember { mutableStateOf(false) }
     var loadGeneration by remember { mutableIntStateOf(0) }
     var overlayDisposed by remember { mutableStateOf(false) }
+    var autoSilentRecaptureForKeyNonce by remember { mutableStateOf("") }
 
     // Lossless video slices, highlight preview reel, and multi-line episode resolving state
     var showSlicesSheet by remember { mutableStateOf(false) }
@@ -411,8 +416,13 @@ fun NativeYoutubePlayerOverlay(
         }
         val cleanUrl = s.streamUrl.trim()
         if (cleanUrl.isEmpty()) {
-            playbackError = "播放失败：无效的视频地址"
-            isBuffering = false
+            if (s.recapturingMessage.isNotBlank()) {
+                playbackError = ""
+                isBuffering = true
+            } else {
+                playbackError = "播放失败：暂未获取到有效直链，可点「静默重抓」或「浏览器抓流」"
+                isBuffering = false
+            }
             return
         }
         val effectiveStripRef = stripReferer || s.preferNoReferer
@@ -493,8 +503,8 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
-    // Load or switch stream when URL/nonce changes (always open info card when playing/switching in expanded view)
-    LaunchedEffect(session.streamUrl, session.enterNonce) {
+    // Load or switch stream when URL/nonce/recapture state changes (always open info card when playing/switching in expanded view)
+    LaunchedEffect(session.streamUrl, session.enterNonce, session.recapturingMessage) {
         if (!session.minimized) {
             detailDrawerOpen = true
         }
@@ -615,6 +625,18 @@ fun NativeYoutubePlayerOverlay(
                         )
                         return
                     }
+                }
+                val liveItem = latestSnapshot.watchHistory.firstOrNull { it.key == latestSession.historyKey }
+                val canAutoRecapture = liveItem != null &&
+                    latestSession.recapturingMessage.isBlank() &&
+                    (latestSession.pageUrl.startsWith("http", true) || latestSession.detailUrl.startsWith("http", true))
+                val keyToken = "${latestSession.historyKey}#${latestSession.streamUrl}"
+                if (canAutoRecapture && autoSilentRecaptureForKeyNonce != keyToken) {
+                    autoSilentRecaptureForKeyNonce = keyToken
+                    playbackError = ""
+                    isBuffering = true
+                    latestOnRecaptureHistoryItem(liveItem!!)
+                    return
                 }
                 isBuffering = false
                 playbackError = "播放失败：${describePlaybackError(error)}"
@@ -1094,8 +1116,8 @@ fun NativeYoutubePlayerOverlay(
                                             useProxy = session.useProxy,
                                         )
                                     }
-                                    resolvingEpUrl = ""
                                     if (resolved.url.isNotBlank() && (NativeStore.isDirectMediaUrl(resolved.url) || NativeStore.isHlsStreamUrl(resolved.url))) {
+                                        resolvingEpUrl = ""
                                         switchWithResolvedUrl(
                                             resolved.url,
                                             cleanUrl,
@@ -1104,10 +1126,31 @@ fun NativeYoutubePlayerOverlay(
                                             resolved.preferNoReferer,
                                         )
                                     } else {
-                                        Toast.makeText(context, "未发现直链，已转浏览器打开该集", Toast.LENGTH_SHORT).show()
-                                        detailDrawerOpen = false
-                                        animateYoutubeTo(1f)
-                                        onOpenInBrowser(cleanUrl)
+                                        // Stage 2: Try hidden Chromium WebView silent sniff before falling back to visible browser
+                                        val silentReport = withContext(Dispatchers.IO) {
+                                            NativeSilentSniffAndAdblockEngine.runNativeSilentSniffPipeline(
+                                                context = context,
+                                                targetUrl = cleanUrl,
+                                                title = epName,
+                                                useProxy = session.useProxy,
+                                            )
+                                        }
+                                        resolvingEpUrl = ""
+                                        val bestSilent = silentReport.bestRoute
+                                        if (bestSilent != null && bestSilent.streamUrl.isNotBlank() && !bestSilent.isAdSuspect) {
+                                            switchWithResolvedUrl(
+                                                bestSilent.streamUrl,
+                                                cleanUrl,
+                                                bestSilent.referer,
+                                                bestSilent.origin,
+                                                bestSilent.preferNoReferer,
+                                            )
+                                        } else {
+                                            Toast.makeText(context, "后台未捕获直链，已转浏览器打开该集", Toast.LENGTH_SHORT).show()
+                                            detailDrawerOpen = false
+                                            animateYoutubeTo(1f)
+                                            onOpenInBrowser(cleanUrl)
+                                        }
                                     }
                                 }
                             }
@@ -1535,8 +1578,66 @@ fun NativeYoutubePlayerOverlay(
                 }
             }
 
-            // 3E. Quiet Frosted Buffering Spinner
-            if (isBuffering && playbackError.isEmpty() && !isTransitioning && seekFeedback == null) {
+            // 3E. Silent Recapture Status Overlay OR Quiet Frosted Buffering Spinner
+            if (session.recapturingMessage.isNotBlank() && playbackError.isEmpty() && !isTransitioning) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xC8020617)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                        modifier = Modifier.padding(horizontal = 18.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF38BDF8),
+                            strokeWidth = 2.6.dp,
+                            modifier = Modifier.size(26.dp),
+                        )
+                        Text(
+                            text = session.recapturingMessage,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!isMiniSettled) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (liveHistoryItem != null && onBrowserRecaptureHistoryItem != null) {
+                                    Surface(
+                                        color = Color.White.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(7.dp),
+                                        modifier = Modifier.clickable { onBrowserRecaptureHistoryItem(liveHistoryItem) },
+                                    ) {
+                                        Text(
+                                            text = "浏览器抓流",
+                                            fontSize = 11.sp,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(7.dp),
+                                    modifier = Modifier.clickable { onClose() },
+                                ) {
+                                    Text(
+                                        text = "取消",
+                                        fontSize = 11.sp,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (isBuffering && playbackError.isEmpty() && !isTransitioning && seekFeedback == null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -1639,16 +1740,34 @@ fun NativeYoutubePlayerOverlay(
                             }
                             if (liveHistoryItem != null) {
                                 Surface(
-                                    color = Color.White.copy(alpha = 0.16f),
+                                    color = Color(0xFF0EA5E9),
                                     shape = RoundedCornerShape(7.dp),
-                                    modifier = Modifier.clickable { onRecaptureHistoryItem(liveHistoryItem) },
+                                    modifier = Modifier.clickable {
+                                        playbackError = ""
+                                        onRecaptureHistoryItem(liveHistoryItem)
+                                    },
                                 ) {
                                     Text(
-                                        text = "重抓直链",
+                                        text = "静默重抓",
                                         fontSize = 11.sp,
                                         color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                     )
+                                }
+                                if (onBrowserRecaptureHistoryItem != null) {
+                                    Surface(
+                                        color = Color.White.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(7.dp),
+                                        modifier = Modifier.clickable { onBrowserRecaptureHistoryItem(liveHistoryItem) },
+                                    ) {
+                                        Text(
+                                            text = "浏览器抓流",
+                                            fontSize = 11.sp,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
                                 }
                             }
                             Surface(
@@ -1699,7 +1818,7 @@ fun NativeYoutubePlayerOverlay(
 
             // 3I. Auto-Hiding Bright-White Minimalist Controls Overlay
             AnimatedVisibility(
-                visible = controlsVisible && !isTransitioning && !isSpeedBoost2x && playbackError.isEmpty(),
+                visible = controlsVisible && !isTransitioning && !isSpeedBoost2x && playbackError.isEmpty() && session.recapturingMessage.isBlank(),
                 enter = fadeIn(tween(160)),
                 exit = fadeOut(tween(160)),
                 modifier = Modifier.fillMaxSize(),

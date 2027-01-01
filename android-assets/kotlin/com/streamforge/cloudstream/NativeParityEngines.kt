@@ -1,6 +1,8 @@
 package com.streamforge.cloudstream
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -15,6 +17,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.math.abs
 import kotlin.math.floor
@@ -2223,6 +2227,8 @@ data class NativeVerifiedSniffRoute(
     val durationSeconds: Int = 0,
     val latencyMs: Long = 0L,
     val statusText: String = "",
+    val origin: String = "",
+    val preferNoReferer: Boolean = false,
 )
 
 data class NativeSilentSniffReport(
@@ -2263,6 +2269,17 @@ object NativeSilentSniffAndAdblockEngine {
         "ab=0" to mapOf("ab" to "0"),
         "ab=0,adb=0,adblock=0,noad=1" to mapOf("ab" to "0", "adb" to "0", "adblock" to "0", "noad" to "1"),
     )
+
+    private fun resolveActivity(ctx: Context?): Activity? {
+        var cur: Context? = ctx
+        var depth = 0
+        while (cur != null && depth < 12) {
+            if (cur is Activity) return cur
+            cur = if (cur is ContextWrapper) cur.baseContext else null
+            depth++
+        }
+        return null
+    }
 
     private fun normalizeOrigin(rawUrl: String): String? = try {
         val u = URL(rawUrl.trim())
@@ -2345,6 +2362,11 @@ object NativeSilentSniffAndAdblockEngine {
         val started = System.currentTimeMillis()
         val logs = ArrayList<String>()
         val cleanUrl = targetUrl.trim()
+        NativeStore.loadAdFilterConfig(context)
+        val liveTinyMp4Bytes = NativeBrowserPlugin.getTinyAdMp4MaxBytes()
+        val liveRealMp4Bytes = NativeBrowserPlugin.getRealFeatureMp4MinBytes()
+        val liveTinyDurSec = NativeBrowserPlugin.getTinyAdDurationSec().roundToInt().coerceAtLeast(0)
+        val liveRealDurSec = NativeBrowserPlugin.getRealFeatureDurationSec().roundToInt().coerceAtLeast(30)
         if (!cleanUrl.startsWith("http://", true) && !cleanUrl.startsWith("https://", true)) {
             return NativeSilentSniffReport(
                 targetUrl = cleanUrl,
@@ -2454,7 +2476,7 @@ object NativeSilentSniffAndAdblockEngine {
         for ((idx, streamUrl) in rawStreamUrls.take(8).withIndex()) {
             if (!seenUrls.add(streamUrl)) continue
             val streamType = when {
-                streamUrl.contains(".m3u8", ignoreCase = true) -> "hls"
+                NativeStore.isHlsStreamUrl(streamUrl) -> "hls"
                 streamUrl.contains(".mpd", ignoreCase = true) -> "dash"
                 else -> "mp4"
             }
@@ -2463,9 +2485,11 @@ object NativeSilentSniffAndAdblockEngine {
             if (combinedCookie.isNotBlank()) hdrs["Cookie"] = combinedCookie
             val diag = NativeVideoSpecsAndProfileEngine.probeLiveStreamSpecsAndContainer(streamUrl, hdrs, useProxy)
             val bytesLen = diag.container.contentLengthBytes
-            val isAd = isLikelyAdStreamUrl(streamUrl) || (bytesLen in 1L until TINY_AD_MP4_BYTES && streamType == "mp4")
-            val isReal = !isAd && (bytesLen >= REAL_FEATURE_MP4_BYTES || (diag.ok && streamType == "hls"))
-            val isShort = !isAd && !isReal && bytesLen in TINY_AD_MP4_BYTES until REAL_FEATURE_MP4_BYTES
+            val isAd = isLikelyAdStreamUrl(streamUrl) ||
+                NativeStore.isLikelyAdOrPreviewStreamUrl(streamUrl) ||
+                (liveTinyMp4Bytes > 0L && bytesLen in 1L until liveTinyMp4Bytes && streamType == "mp4")
+            val isReal = !isAd && (bytesLen >= liveRealMp4Bytes || (diag.ok && streamType == "hls"))
+            val isShort = !isAd && !isReal && bytesLen in max(1L, liveTinyMp4Bytes) until liveRealMp4Bytes
             val sizeTag = if (bytesLen > 0L) " · ${NativeStore.formatBytes(bytesLen)}" else ""
             val statusTxt = when {
                 isAd -> "疑似动态广告/短片$sizeTag（已自动降权）"
@@ -2492,16 +2516,128 @@ object NativeSilentSniffAndAdblockEngine {
             )
         }
 
-        // 4. Rank routes: verified playable non-ad fastest first, ad suspects last
-        val ranked = candidates.sortedWith(
+        // Stage 2B: Hidden Chromium WebView Silent Sniff (full Web-parity embed drill + JS/HLS interception)
+        val hasVerifiedHttpFeature = candidates.any { it.playable && !it.isAdSuspect && !it.isShortClip }
+        val hostActivity = resolveActivity(context)
+        if (!hasVerifiedHttpFeature && hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
+            val wvStart = System.currentTimeMillis()
+            logs.add("HTTP 阶段未拿到可用正片，启动后台隐藏 WebView 静默嗅探...")
+            val latch = CountDownLatch(1)
+            var sniffJson: JSONObject? = null
+            try {
+                NativeBrowserPlugin.sniffPlaybackForNative(
+                    hostActivity,
+                    cleanUrl,
+                    cleanUrl,
+                    "mobile",
+                    combinedCookie,
+                    useProxy,
+                    14500,
+                ) { res ->
+                    sniffJson = res
+                    latch.countDown()
+                }
+                latch.await(17L, TimeUnit.SECONDS)
+            } catch (t: Throwable) {
+                logs.add("隐藏 WebView 静默嗅探异常：${t.message ?: t.javaClass.simpleName}")
+            }
+            val wvElapsed = max(1L, System.currentTimeMillis() - wvStart)
+            val res = sniffJson
+            if (res != null) {
+                if (res.optBoolean("challengeDetected", false)) {
+                    challengeDetected = true
+                }
+                val wvLogs = res.optJSONArray("logs")
+                if (wvLogs != null) {
+                    for (i in 0 until min(wvLogs.length(), 16)) {
+                        val line = wvLogs.optString(i, "").trim()
+                        if (line.isNotEmpty()) logs.add("[WV] $line")
+                    }
+                }
+                val wvCookies = res.optString("cookies", "").trim()
+                val wvUa = res.optString("userAgent", "").trim()
+                val wvStreams = res.optJSONArray("streams")
+                if (wvStreams != null) {
+                    var addedWv = 0
+                    for (i in 0 until wvStreams.length()) {
+                        val sObj = wvStreams.optJSONObject(i) ?: continue
+                        val sUrl = sObj.optString("streamUrl", "").trim()
+                        if (sUrl.isEmpty() || !seenUrls.add(sUrl)) continue
+                        val probeStatus = sObj.optString("probeStatus", "").trim()
+                        val deadStream = sObj.optBoolean("deadStream", false) || probeStatus == "dead_stream"
+                        val sTypeRaw = sObj.optString("streamType", "").trim().lowercase(Locale.US)
+                        val sType = when {
+                            sTypeRaw == "hls" || NativeStore.isHlsStreamUrl(sUrl) -> "hls"
+                            sTypeRaw == "dash" || sUrl.contains(".mpd", ignoreCase = true) -> "dash"
+                            else -> "mp4"
+                        }
+                        val bytesLen = sObj.optLong("contentLengthBytes", 0L)
+                        val durSec = sObj.optDouble("durationSec", 0.0).roundToInt().coerceAtLeast(0)
+                        val adSuspect = sObj.optBoolean("adSuspect", false) ||
+                            probeStatus == "tiny_ad_clip" ||
+                            isLikelyAdStreamUrl(sUrl) ||
+                            NativeStore.isLikelyAdOrPreviewStreamUrl(sUrl) ||
+                            (liveTinyMp4Bytes > 0L && sType == "mp4" && bytesLen in 1L until liveTinyMp4Bytes) ||
+                            (liveTinyDurSec > 0 && durSec in 1 until liveTinyDurSec)
+                        if (deadStream || adSuspect) continue
+                        val segReachable = sObj.optBoolean("segmentReachable", false)
+                        val preferNoRef = sObj.optBoolean("preferNoReferer", false)
+                        val sRef = if (preferNoRef) "" else sObj.optString("referer", cleanUrl).trim().ifBlank { cleanUrl }
+                        val sOrigin = if (preferNoRef) "" else sObj.optString("origin", "").trim()
+                        val sUa = sObj.optString("userAgent", wvUa).trim().ifBlank { wvUa }
+                        val resLabel = sObj.optString("resolutionLabel", "").trim()
+                        val srvLabel = sObj.optString("serverLabel", "").trim().ifBlank { "静默内核 ${addedWv + 1}" }
+                        val isShort = probeStatus == "short_clip" ||
+                            (sType == "mp4" && bytesLen in 1L until liveRealMp4Bytes) ||
+                            (durSec in 1 until liveRealDurSec)
+                        val playable = !deadStream && (segReachable || probeStatus == "verified_real" || sType == "hls" || bytesLen >= liveRealMp4Bytes || durSec >= liveRealDurSec)
+                        val parts = ArrayList<String>()
+                        parts.add(if (playable) "后台静默已验证正片" else "后台静默捕获流")
+                        if (resLabel.isNotEmpty()) parts.add(resLabel)
+                        if (durSec > 0) parts.add("${durSec / 60}m${durSec % 60}s")
+                        else if (bytesLen > 0L) parts.add(NativeStore.formatBytes(bytesLen))
+                        parts.add(sType.uppercase(Locale.US))
+                        candidates.add(
+                            NativeVerifiedSniffRoute(
+                                serverLabel = srvLabel,
+                                streamUrl = sUrl,
+                                streamType = sType,
+                                embedUrl = sRef,
+                                referer = sRef,
+                                userAgent = sUa,
+                                cookie = wvCookies.ifBlank { combinedCookie },
+                                decryptionChain = listOf("隐藏WebView静默嗅探") + if (adBypassApplied) listOf("反屏蔽预热") else emptyList(),
+                                playable = playable,
+                                isAdSuspect = false,
+                                isShortClip = isShort,
+                                contentLengthBytes = bytesLen,
+                                durationSeconds = durSec,
+                                latencyMs = wvElapsed,
+                                statusText = parts.joinToString(" · "),
+                                origin = sOrigin,
+                                preferNoReferer = preferNoRef,
+                            )
+                        )
+                        addedWv++
+                    }
+                    logs.add("隐藏 WebView 静默嗅探完成 (${wvElapsed}ms)：筛选出 $addedWv 条非广告正片流")
+                }
+            }
+        }
+
+        // 4. Rank routes: verified playable non-ad fastest first, ad suspects filtered out when feature exists
+        val nonAdCandidates = candidates.filter { !it.isAdSuspect }
+        val ranked = nonAdCandidates.sortedWith(
             compareBy<NativeVerifiedSniffRoute>(
-                { if (it.playable && !it.isAdSuspect && !it.isShortClip) 0 else if (it.playable && !it.isAdSuspect) 1 else if (!it.isAdSuspect) 2 else 3 },
-                { if (it.latencyMs > 0L) it.latencyMs else 99_999L },
+                { if (it.playable && !it.isShortClip) 0 else if (it.playable) 1 else 2 },
+                { if (it.streamType == "hls") 0 else 1 },
+                { -it.durationSeconds },
                 { -it.contentLengthBytes },
+                { if (it.latencyMs > 0L) it.latencyMs else 99_999L },
             )
         )
-        val fullPlayable = ranked.filter { it.playable && !it.isAdSuspect && !it.isShortClip }
-        val best = fullPlayable.firstOrNull() ?: ranked.firstOrNull { !it.isAdSuspect } ?: ranked.firstOrNull()
+        val fullPlayable = ranked.filter { it.playable && !it.isShortClip }
+        val best = fullPlayable.firstOrNull() ?: ranked.firstOrNull()
         val elapsed = max(1L, System.currentTimeMillis() - started)
         val shouldPrompt = shouldPromptVisibleChallengeBrowser(
             challengeExpired = challengeDetected,

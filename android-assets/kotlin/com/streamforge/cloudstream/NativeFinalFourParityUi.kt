@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -1860,6 +1861,14 @@ fun WatchHistoryGridCard(
         }
     }
 
+    var showDoubleTapHint by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(showDoubleTapHint) {
+        if (showDoubleTapHint) {
+            delay(1300L)
+            showDoubleTapHint = false
+        }
+    }
+
     Surface(
         color = if (selectionMode && selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.White,
         border = BorderStroke(
@@ -1869,10 +1878,19 @@ fun WatchHistoryGridCard(
         shape = RoundedCornerShape(11.dp),
         modifier = modifier.combinedClickable(
             onClick = {
-                if (selectionMode) onToggleSelect() else onResume()
+                if (selectionMode) {
+                    onToggleSelect()
+                } else {
+                    showDoubleTapHint = true
+                }
             },
             onDoubleClick = {
-                if (selectionMode) onToggleSelect() else onOpenPlayPage()
+                if (selectionMode) {
+                    onToggleSelect()
+                } else {
+                    showDoubleTapHint = false
+                    onResume()
+                }
             },
         ),
     ) {
@@ -1973,6 +1991,23 @@ fun WatchHistoryGridCard(
                             text = if (slicedCount > 0) "已切${slicedCount}" else "已切片",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.White,
+                        )
+                    }
+                }
+
+                if (showDoubleTapHint && !selectionMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(StreamForgeLightColors.Slate900.copy(alpha = 0.84f))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "双击立即顶格播",
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
                             color = StreamForgeLightColors.White,
                         )
                     }
