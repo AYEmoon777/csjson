@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -49,6 +50,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -6787,6 +6789,9 @@ private fun NativeGitHubAndSystemScreen(
     }
 
     var showAdvancedTools by remember { mutableStateOf(false) }
+    var showAdFilterPanel by remember { mutableStateOf(false) }
+    var adFilterConfig by remember { mutableStateOf(NativeStore.loadAdFilterConfig(context)) }
+    var customAdHostsDraft by remember { mutableStateOf(adFilterConfig.customIgnoredHosts) }
     val githubScrollState = rememberScrollState()
     var githubReauthTick by remember { mutableStateOf(0) }
     var githubInvalidatedTick by remember { mutableStateOf(0) }
@@ -7261,6 +7266,283 @@ private fun NativeGitHubAndSystemScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .clickable { showAdFilterPanel = !showAdFilterPanel }
+                        .padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = "智能广告与短视频过滤",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate800,
+                        )
+                        Text(
+                            text = NativeStore.formatAdFilterSummary(adFilterConfig),
+                            fontSize = 10.sp,
+                            color = StreamForgeLightColors.Slate500,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = if (showAdFilterPanel) "收起 ▴" else "调节 ▾",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = StreamForgeLightColors.Blue600,
+                    )
+                }
+                if (showAdFilterPanel) {
+                    val tinyMbSteps = listOf(0, 2, 5, 8, 12, 15, 20, 30, 50)
+                    val realMbSteps = listOf(10, 15, 25, 40, 60, 80, 120)
+                    val tinySecSteps = listOf(0, 15, 30, 45, 60, 75, 90, 120, 180)
+                    val realSecSteps = listOf(60, 90, 120, 180, 240, 300, 600)
+                    fun stepValue(steps: List<Int>, current: Int, delta: Int): Int {
+                        val idx = steps.indexOfFirst { it >= current }.let { if (it < 0) steps.lastIndex else it }
+                        return steps[(idx + delta).coerceIn(0, steps.lastIndex)]
+                    }
+                    fun commitAdCfg(next: NativeStore.NativeAdFilterConfig) {
+                        val saved = NativeStore.saveAdFilterConfig(context, next)
+                        adFilterConfig = saved
+                        customAdHostsDraft = saved.customIgnoredHosts
+                    }
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                val presets = listOf(
+                                    "loose" to "宽松",
+                                    "standard" to "标准",
+                                    "strict" to "严格",
+                                    "custom" to "自定义",
+                                )
+                                for ((pKey, pLabel) in presets) {
+                                    val selected = adFilterConfig.preset == pKey
+                                    Surface(
+                                        color = if (selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.White,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                                        ),
+                                        shape = RoundedCornerShape(7.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(28.dp)
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .clickable {
+                                                if (pKey == "custom") {
+                                                    commitAdCfg(adFilterConfig.copy(preset = "custom"))
+                                                } else {
+                                                    commitAdCfg(
+                                                        NativeStore.presetAdFilterConfig(
+                                                            pKey,
+                                                            keepHosts = adFilterConfig.customIgnoredHosts,
+                                                        ),
+                                                    )
+                                                }
+                                            },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = pLabel,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate600,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            Text(
+                                text = when (adFilterConfig.preset) {
+                                    "loose" -> "宽松防误杀：适合短片/预告站，仅过滤极小与极短广告片段。"
+                                    "strict" -> "严格去广：适合长片站，拦截 12MB 或 120 秒以内的片头广告。"
+                                    "custom" -> "自定义阈值：调节大小或时长后，内置浏览器与嗅探立即生效。"
+                                    else -> "标准推荐：兼顾正片识别与常见广告拦截，默认 <5MB / <75 秒。"
+                                },
+                                fontSize = 9.5.sp,
+                                lineHeight = 13.sp,
+                                color = StreamForgeLightColors.Slate500,
+                            )
+                            HorizontalDivider(color = StreamForgeLightColors.Slate200)
+                            NativeAdThresholdStepperRow(
+                                label = "拦截短片/广告 MP4",
+                                valueText = if (adFilterConfig.tinyAdMp4Mb <= 0) "不限" else "< ${adFilterConfig.tinyAdMp4Mb} MB",
+                                hint = "误杀小视频时调低或设为「不限」",
+                                onMinus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            tinyAdMp4Mb = stepValue(tinyMbSteps, adFilterConfig.tinyAdMp4Mb, -1),
+                                        ),
+                                    )
+                                },
+                                onPlus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            tinyAdMp4Mb = stepValue(tinyMbSteps, adFilterConfig.tinyAdMp4Mb, 1),
+                                        ),
+                                    )
+                                },
+                            )
+                            NativeAdThresholdStepperRow(
+                                label = "认定正片 MP4 下限",
+                                valueText = "≥ ${adFilterConfig.realFeatureMp4Mb} MB",
+                                hint = "达到即优先排在最前并锁定正片",
+                                onMinus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            realFeatureMp4Mb = stepValue(realMbSteps, adFilterConfig.realFeatureMp4Mb, -1),
+                                        ),
+                                    )
+                                },
+                                onPlus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            realFeatureMp4Mb = stepValue(realMbSteps, adFilterConfig.realFeatureMp4Mb, 1),
+                                        ),
+                                    )
+                                },
+                            )
+                            NativeAdThresholdStepperRow(
+                                label = "拦截短片/广告时长",
+                                valueText = if (adFilterConfig.tinyAdDurationSec <= 0) "不限" else "< ${adFilterConfig.tinyAdDurationSec} 秒",
+                                hint = "同时作用于 HLS 时长探测与页面动态广告",
+                                onMinus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            tinyAdDurationSec = stepValue(tinySecSteps, adFilterConfig.tinyAdDurationSec, -1),
+                                        ),
+                                    )
+                                },
+                                onPlus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            tinyAdDurationSec = stepValue(tinySecSteps, adFilterConfig.tinyAdDurationSec, 1),
+                                        ),
+                                    )
+                                },
+                            )
+                            NativeAdThresholdStepperRow(
+                                label = "认定正片时长下限",
+                                valueText = "≥ ${adFilterConfig.realFeatureDurationSec} 秒",
+                                hint = "高于此时长且分片可达即视为正片",
+                                onMinus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            realFeatureDurationSec = stepValue(realSecSteps, adFilterConfig.realFeatureDurationSec, -1),
+                                        ),
+                                    )
+                                },
+                                onPlus = {
+                                    commitAdCfg(
+                                        adFilterConfig.copy(
+                                            preset = "custom",
+                                            realFeatureDurationSec = stepValue(realSecSteps, adFilterConfig.realFeatureDurationSec, 1),
+                                        ),
+                                    )
+                                },
+                            )
+                            HorizontalDivider(color = StreamForgeLightColors.Slate200)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("未知广告跳转特征识别", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
+                                    Text("不依赖固定域名，识别 H4sI 压缩跳转、追踪 .php/.cgi 及 zoneid/clickid 参数", fontSize = 9.sp, lineHeight = 12.sp, color = StreamForgeLightColors.Slate500)
+                                }
+                                Switch(
+                                    checked = adFilterConfig.smartBehaviorEnabled,
+                                    onCheckedChange = { checked ->
+                                        commitAdCfg(adFilterConfig.copy(smartBehaviorEnabled = checked))
+                                    },
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("过滤动态遮挡/小视频广告", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
+                                    Text("忽略悬浮/固定定位、无控件静音循环播放的小视频遮挡层", fontSize = 9.sp, lineHeight = 12.sp, color = StreamForgeLightColors.Slate500)
+                                }
+                                Switch(
+                                    checked = adFilterConfig.filterDynamicOverlays,
+                                    onCheckedChange = { checked ->
+                                        commitAdCfg(adFilterConfig.copy(filterDynamicOverlays = checked))
+                                    },
+                                )
+                            }
+                            HorizontalDivider(color = StreamForgeLightColors.Slate200)
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Text("自定义拦截广告域名（可选）", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
+                                OutlinedTextField(
+                                    value = customAdHostsDraft,
+                                    onValueChange = { customAdHostsDraft = it },
+                                    placeholder = { Text("如 badad.com, tracker.xyz（逗号或换行分隔）", fontSize = 10.sp) },
+                                    singleLine = false,
+                                    minLines = 1,
+                                    maxLines = 3,
+                                    textStyle = LocalTextStyle.current.copy(fontSize = 11.sp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            commitAdCfg(NativeStore.presetAdFilterConfig("standard", keepHosts = ""))
+                                            Toast.makeText(context, "已恢复默认过滤规则", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        shape = RoundedCornerShape(7.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) {
+                                        Text("恢复默认", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700, maxLines = 1)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            commitAdCfg(adFilterConfig.copy(customIgnoredHosts = customAdHostsDraft))
+                                            Toast.makeText(context, "已保存自定义广告域名并实时生效", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.weight(1f).height(30.dp),
+                                        shape = RoundedCornerShape(7.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) {
+                                        Text("保存域名", fontSize = 10.5.sp, maxLines = 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = StreamForgeLightColors.Slate100)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
                         .clickable { showAdvancedTools = !showAdvancedTools }
                         .padding(vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -7345,6 +7627,69 @@ private fun NativeGitHubAndSystemScreen(
                             Text("静默嗅探与反屏蔽", fontSize = 11.sp, color = StreamForgeLightColors.Emerald700, maxLines = 1)
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeAdThresholdStepperRow(
+    label: String,
+    valueText: String,
+    hint: String,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+            Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = StreamForgeLightColors.Slate800)
+            Text(hint, fontSize = 9.sp, color = StreamForgeLightColors.Slate500, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Surface(
+                color = StreamForgeLightColors.White,
+                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onMinus() },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("−", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate700)
+                }
+            }
+            Box(
+                modifier = Modifier.widthIn(min = 50.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = valueText,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = StreamForgeLightColors.Blue700,
+                    maxLines = 1,
+                )
+            }
+            Surface(
+                color = StreamForgeLightColors.White,
+                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onPlus() },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("+", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.Slate700)
                 }
             }
         }

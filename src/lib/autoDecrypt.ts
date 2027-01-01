@@ -676,11 +676,15 @@ export async function decryptCryptoJsJsonEnvelopeAsync(html: string): Promise<st
 }
 
 const AD_OR_PREVIEW_STREAM_RE =
-  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp\/(?:pv|litevideo|freepv)\/|sample\.mgstage\.com|prestige-av\.com\/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\.|\/hls\/\d{6,}\/master\/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating)\/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
+  /(?:https?:\/\/(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp\/(?:pv|litevideo|freepv)\/|sample\.mgstage\.com|prestige-av\.com\/sample)|(?:^|[./])(?:playhubconnect|chnsrv|exosrv|onclkds|a-ads|ad-maven|propellerads|galaksion|monetag|richads|kadam|evadav|pushub|adcash|bidvertiser|zeropark|plugrush|trafficstars|trafficfactory|adxpansion|adnium|popmyads|clickaine|syndication|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop)\.|\/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid|ssp|rtb|bid)\.php(?:[?#]|$)|\/hls\/\d{6,}\/master\/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|\/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating)\/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;
+
+/** Domain-agnostic behavioral signatures for rotating/unknown ad-network click/redirect endpoints. */
+const SMART_BEHAVIOR_AD_RE =
+  /(?:[?&](?:d|payload|data|enc|q)=H4sI[A-Za-z0-9_+/=%-]{12,}|\/(?:click|go|out|redir|redirect|track|tracker|pop|popunder|jump|visit|hit|imp|impression|beacon|pixel|serve|ssp|rtb|bid|vast|vpaid)\.(?:php|cgi|aspx?)(?:[?#]|$)|\/(?:click|popunder|redirect|track|beacon)(?:[/?#]|$)(?=.*[?&](?:d|cb|zoneid|zone_id|adid|ad_id|bannerid|banner_id|campaignid|campaign_id|clickid|click_id|aff_id|pub_id|placement_id|rnd|cachebuster)=)|[?&](?:zoneid|zone_id|bannerid|banner_id|campaignid|campaign_id|creativeid|clickid|click_id|aff_id|pub_id|placement_id|adzone|ad_unit_id)=)/i;
 
 /**
  * Returns true if a media URL strongly resembles an ad, pre-roll, bumper, teaser, sample, live-cam banner,
- * short preview clip, or matches a site-specific learned ignored host.
+ * unknown ad-network click redirect, short preview clip, or matches a site-specific learned ignored host.
  */
 export function isLikelyAdOrPreviewStreamUrl(
   url: string,
@@ -688,6 +692,7 @@ export function isLikelyAdOrPreviewStreamUrl(
 ): boolean {
   if (!url) return false;
   if (AD_OR_PREVIEW_STREAM_RE.test(url)) return true;
+  if (SMART_BEHAVIOR_AD_RE.test(url)) return true;
   if (extraIgnoredHosts && extraIgnoredHosts.length > 0) {
     try {
       const host = new URL(url).hostname.toLowerCase();

@@ -3283,6 +3283,7 @@ object NativeStore {
     /** Binds application context so non-CMS search can reuse Chromium WebViewStreamRelay on Cloudflare TLS blocks. */
     fun bindAppContext(context: android.content.Context) {
         appContextRef = context.applicationContext
+        loadAdFilterConfig(context.applicationContext)
     }
 
     /**
@@ -6184,7 +6185,7 @@ class $className : MainAPI() {
             hasUrlExtensionIgnoreCase(trimmed, end, ".m3u")
     }
 
-    /** Zero-alloc HLS playlist check (.m3u8, .m3u, plus disguised playlist.txt/index.txt/master.txt). */
+    /** Zero-alloc HLS playlist check (.m3u8, .m3u, disguised playlist.txt/index.txt/master.txt, and extensionless HLS hosts like f4splay/eyJ). */
     fun isHlsStreamUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         val end = urlPathEndIndex(trimmed)
@@ -6194,13 +6195,19 @@ class $className : MainAPI() {
         ) {
             return true
         }
+        val low = trimmed.lowercase(Locale.US)
         val path = trimmed.substring(0, end).lowercase(Locale.US)
         return path.endsWith("/playlist.txt") ||
             path.endsWith("/index.txt") ||
             path.endsWith("/master.txt") ||
             path.endsWith("/mono.txt") ||
             path.endsWith("/chunklist.txt") ||
-            (path.endsWith(".txt") && (path.contains("/hls") || path.contains("m3u8")))
+            (path.endsWith(".txt") && (path.contains("/hls") || path.contains("m3u8"))) ||
+            low.contains("type=hls") ||
+            low.contains("format=hls") ||
+            path.contains("/v/eyj") ||
+            (path.contains("f4splay.") && path.contains("/u/")) ||
+            Regex("/hls\\d*/").containsMatchIn(path)
     }
 
     /**
@@ -10591,10 +10598,13 @@ class $className : MainAPI() {
         val pageOrigin = safeOrigin(pageUrl)
         val pageHost = extractHost(pageUrl).lowercase(Locale.US)
         val refHost = extractHost(rawReferer).lowercase(Locale.US)
+        val refOrigin = safeOrigin(rawReferer)
+        val refPath = try { URL(rawReferer.trim()).path.lowercase(Locale.US) } catch (_: Throwable) { "" }
+        val refHasEmbedPath = refPath.contains("/e/") || refPath.contains("/embed") || refPath.contains("/play") || refPath.contains("/v/")
         val originHost = extractHost(rawOrigin).lowercase(Locale.US)
 
-        val isSelfRef = rawReferer.isNotBlank() && streamHost.isNotEmpty() && refHost == streamHost && pageHost.isNotEmpty() && pageHost != streamHost
-        val isSelfOrigin = rawOrigin.isNotBlank() && streamHost.isNotEmpty() && originHost == streamHost && pageHost.isNotEmpty() && pageHost != streamHost
+        val isSelfRef = rawReferer.isNotBlank() && streamHost.isNotEmpty() && refHost == streamHost && !refHasEmbedPath && pageHost.isNotEmpty() && pageHost != streamHost
+        val isSelfOrigin = rawOrigin.isNotBlank() && streamHost.isNotEmpty() && originHost == streamHost && !refHasEmbedPath && pageHost.isNotEmpty() && pageHost != streamHost
 
         val referer = when {
             isSelfRef -> if (pageOrigin.isNotEmpty()) "$pageOrigin/" else pageUrl
@@ -10606,6 +10616,7 @@ class $className : MainAPI() {
         val origin = when {
             isSelfOrigin -> pageOrigin
             rawOrigin.isNotBlank() -> rawOrigin.trim()
+            refOrigin.isNotEmpty() && streamHost.isNotEmpty() && (refHost != streamHost || refHasEmbedPath) -> refOrigin
             pageOrigin.isNotEmpty() && streamHost.isNotEmpty() && streamHost != pageHost -> pageOrigin
             else -> ""
         }
@@ -10808,20 +10819,202 @@ class $className : MainAPI() {
     }
 
     private val AD_OR_PREVIEW_STREAM_REGEX = Regex(
-        """(?:https?://(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp/(?:pv|litevideo|freepv)/|sample\.mgstage\.com|prestige-av\.com/sample)|(?:^|[./])(?:playhubconnect|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\.|/hls/\d{6,}/master/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating|ssp|rtb|openrtb|adx|bid|prebid|ima3?)/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
+        """(?:https?://(?:sample|preview|trailer|ads?)\.|(?:^|[./])(?:(?:tencc|cc|awscc)\d*\.(?:dmm\.co\.jp|r18\.com)|dmm\.co\.jp/(?:pv|litevideo|freepv)/|sample\.mgstage\.com|prestige-av\.com/sample)|(?:^|[./])(?:playhubconnect|chnsrv|exosrv|onclkds|a-ads|ad-maven|propellerads|galaksion|monetag|richads|kadam|evadav|pushub|adcash|bidvertiser|zeropark|plugrush|trafficstars|trafficfactory|adxpansion|adnium|popmyads|clickaine|syndication|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\.|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid|ssp|rtb|bid)\.php(?:[?#]|$)|/hls/\d{6,}/master/|preroll|pre-roll|midroll|postroll|vast|vpaid|adbreak|adserver|ad[-_]?video|video[-_]?ad|popunder|pop[-_]?video|commercial|bumper|teaser|banner[-_]?video|gif[-_]?video|floating[-_]?ad|autoplay[-_]?ad|promo[-_]?video|sample[-_]?(?:video|clip|mhb)|preview[-_]?video|short[-_]?clip|litevideo|freepv|/(?:ads?|promo|sponsors?|creatives?|campaigns?|samples?|previews?|trailers?|litevideo|freepv|pv|dmc|short|teaser|demo|clips?|banners?|floating|ssp|rtb|openrtb|adx|bid|prebid|ima3?)/|_(?:sm|dm|mhb|dmb)_(?:w|s)\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\d*|promo|banner)\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)""",
         RegexOption.IGNORE_CASE,
     )
 
-    /** Flags likely ad, preroll, teaser, live-cam banner, or preview stream URLs (100% Web parity). */
+    /**
+     * Domain-agnostic behavioral/structural ad-tracker signatures.
+     * Catches rotating/unknown ad-network domains (e.g. gzip-base64 H4sI click redirects,
+     * generic php/cgi/asp redirectors, zone/banner/campaign/click tracking query keys).
+     */
+    private val SMART_BEHAVIOR_AD_REGEX = Regex(
+        """(?:[?&](?:d|payload|data|enc|q)=H4sI[A-Za-z0-9_+/=%-]{12,}|/(?:click|go|out|redir|redirect|track|tracker|pop|popunder|jump|visit|hit|imp|impression|beacon|pixel|serve|ssp|rtb|bid|vast|vpaid)\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|popunder|redirect|track|beacon)(?:[/?#]|$)(?=.*[?&](?:d|cb|zoneid|zone_id|adid|ad_id|bannerid|banner_id|campaignid|campaign_id|clickid|click_id|aff_id|pub_id|placement_id|rnd|cachebuster)=)|[?&](?:zoneid|zone_id|bannerid|banner_id|campaignid|campaign_id|creativeid|clickid|click_id|aff_id|pub_id|placement_id|adzone|ad_unit_id)=)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    data class NativeAdFilterConfig(
+        val preset: String = "standard",
+        val tinyAdMp4Mb: Int = 5,
+        val realFeatureMp4Mb: Int = 25,
+        val tinyAdDurationSec: Int = 75,
+        val realFeatureDurationSec: Int = 180,
+        val smartBehaviorEnabled: Boolean = true,
+        val filterDynamicOverlays: Boolean = true,
+        val customIgnoredHosts: String = "",
+    )
+
+    private const val KEY_AD_FILTER_PRESET = "ad_filter_preset_v1"
+    private const val KEY_AD_FILTER_TINY_MB = "ad_filter_tiny_mp4_mb_v1"
+    private const val KEY_AD_FILTER_REAL_MB = "ad_filter_real_mp4_mb_v1"
+    private const val KEY_AD_FILTER_TINY_SEC = "ad_filter_tiny_sec_v1"
+    private const val KEY_AD_FILTER_REAL_SEC = "ad_filter_real_sec_v1"
+    private const val KEY_AD_FILTER_SMART_BEHAVIOR = "ad_filter_smart_behavior_v1"
+    private const val KEY_AD_FILTER_DYNAMIC_OVERLAYS = "ad_filter_dynamic_overlays_v1"
+    private const val KEY_AD_FILTER_CUSTOM_HOSTS = "ad_filter_custom_hosts_v1"
+
+    @Volatile
+    private var cachedAdFilterConfig: NativeAdFilterConfig = NativeAdFilterConfig()
+
+    @Volatile
+    private var cachedCustomAdHostList: List<String> = emptyList()
+
+    fun presetAdFilterConfig(preset: String, keepHosts: String = ""): NativeAdFilterConfig = when (preset) {
+        "loose" -> NativeAdFilterConfig(
+            preset = "loose",
+            tinyAdMp4Mb = 3,
+            realFeatureMp4Mb = 12,
+            tinyAdDurationSec = 25,
+            realFeatureDurationSec = 60,
+            smartBehaviorEnabled = true,
+            filterDynamicOverlays = true,
+            customIgnoredHosts = keepHosts,
+        )
+        "strict" -> NativeAdFilterConfig(
+            preset = "strict",
+            tinyAdMp4Mb = 12,
+            realFeatureMp4Mb = 60,
+            tinyAdDurationSec = 120,
+            realFeatureDurationSec = 300,
+            smartBehaviorEnabled = true,
+            filterDynamicOverlays = true,
+            customIgnoredHosts = keepHosts,
+        )
+        else -> NativeAdFilterConfig(
+            preset = "standard",
+            tinyAdMp4Mb = 5,
+            realFeatureMp4Mb = 25,
+            tinyAdDurationSec = 75,
+            realFeatureDurationSec = 180,
+            smartBehaviorEnabled = true,
+            filterDynamicOverlays = true,
+            customIgnoredHosts = keepHosts,
+        )
+    }
+
+    private fun parseAdHostList(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(',', ';', '\n', '\r', ' ')
+            .map { token ->
+                token.trim()
+                    .lowercase(Locale.US)
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                    .substringBefore('/')
+                    .substringBefore(':')
+                    .trimStart('.')
+            }
+            .filter { it.length >= 4 && it.contains('.') }
+            .distinct()
+    }
+
+    private fun normalizeAdFilterConfig(cfg: NativeAdFilterConfig): NativeAdFilterConfig {
+        val tinyMb = cfg.tinyAdMp4Mb.coerceIn(0, 100)
+        val realMb = cfg.realFeatureMp4Mb.coerceIn(maxOf(5, tinyMb), 300)
+        val tinySec = cfg.tinyAdDurationSec.coerceIn(0, 600)
+        val realSec = cfg.realFeatureDurationSec.coerceIn(maxOf(30, tinySec), 1200)
+        val safePreset = when (cfg.preset) {
+            "loose", "standard", "strict", "custom" -> cfg.preset
+            else -> "custom"
+        }
+        return cfg.copy(
+            preset = safePreset,
+            tinyAdMp4Mb = tinyMb,
+            realFeatureMp4Mb = realMb,
+            tinyAdDurationSec = tinySec,
+            realFeatureDurationSec = realSec,
+            customIgnoredHosts = cfg.customIgnoredHosts.trim().take(2000),
+        )
+    }
+
+    private fun syncAdFilterToRuntime(cfg: NativeAdFilterConfig) {
+        cachedAdFilterConfig = cfg
+        cachedCustomAdHostList = parseAdHostList(cfg.customIgnoredHosts)
+        try {
+            NativeBrowserPlugin.applyAdFilterConfig(
+                cfg.tinyAdMp4Mb.toLong() * 1024L * 1024L,
+                cfg.realFeatureMp4Mb.toLong() * 1024L * 1024L,
+                cfg.tinyAdDurationSec.toDouble(),
+                cfg.realFeatureDurationSec.toDouble(),
+                cfg.smartBehaviorEnabled,
+                cfg.filterDynamicOverlays,
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getCachedAdFilterConfig(): NativeAdFilterConfig = cachedAdFilterConfig
+
+    fun loadAdFilterConfig(context: Context): NativeAdFilterConfig {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+        val cfg = normalizeAdFilterConfig(
+            NativeAdFilterConfig(
+                preset = prefs.getString(KEY_AD_FILTER_PRESET, "standard") ?: "standard",
+                tinyAdMp4Mb = prefs.getInt(KEY_AD_FILTER_TINY_MB, 5),
+                realFeatureMp4Mb = prefs.getInt(KEY_AD_FILTER_REAL_MB, 25),
+                tinyAdDurationSec = prefs.getInt(KEY_AD_FILTER_TINY_SEC, 75),
+                realFeatureDurationSec = prefs.getInt(KEY_AD_FILTER_REAL_SEC, 180),
+                smartBehaviorEnabled = prefs.getBoolean(KEY_AD_FILTER_SMART_BEHAVIOR, true),
+                filterDynamicOverlays = prefs.getBoolean(KEY_AD_FILTER_DYNAMIC_OVERLAYS, true),
+                customIgnoredHosts = prefs.getString(KEY_AD_FILTER_CUSTOM_HOSTS, "") ?: "",
+            ),
+        )
+        syncAdFilterToRuntime(cfg)
+        return cfg
+    }
+
+    fun saveAdFilterConfig(context: Context, rawCfg: NativeAdFilterConfig): NativeAdFilterConfig {
+        val cfg = normalizeAdFilterConfig(rawCfg)
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_AD_FILTER_PRESET, cfg.preset)
+            .putInt(KEY_AD_FILTER_TINY_MB, cfg.tinyAdMp4Mb)
+            .putInt(KEY_AD_FILTER_REAL_MB, cfg.realFeatureMp4Mb)
+            .putInt(KEY_AD_FILTER_TINY_SEC, cfg.tinyAdDurationSec)
+            .putInt(KEY_AD_FILTER_REAL_SEC, cfg.realFeatureDurationSec)
+            .putBoolean(KEY_AD_FILTER_SMART_BEHAVIOR, cfg.smartBehaviorEnabled)
+            .putBoolean(KEY_AD_FILTER_DYNAMIC_OVERLAYS, cfg.filterDynamicOverlays)
+            .putString(KEY_AD_FILTER_CUSTOM_HOSTS, cfg.customIgnoredHosts)
+            .apply()
+        syncAdFilterToRuntime(cfg)
+        return cfg
+    }
+
+    fun formatAdFilterSummary(cfg: NativeAdFilterConfig): String {
+        val presetName = when (cfg.preset) {
+            "loose" -> "宽松"
+            "strict" -> "严格"
+            "custom" -> "自定义"
+            else -> "标准"
+        }
+        val sizePart = if (cfg.tinyAdMp4Mb <= 0) "不限大小" else "<${cfg.tinyAdMp4Mb}MB"
+        val durPart = if (cfg.tinyAdDurationSec <= 0) "不限时长" else "<${cfg.tinyAdDurationSec}秒"
+        val smartPart = if (cfg.smartBehaviorEnabled) " · 智能特征" else ""
+        return "$presetName · $sizePart / $durPart$smartPart"
+    }
+
+    /** Returns true if URL matches domain-agnostic ad-tracker/click-redirect behavior signatures. */
+    fun isSmartBehaviorAdUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        return SMART_BEHAVIOR_AD_REGEX.containsMatchIn(url)
+    }
+
+    /** Flags likely ad, preroll, teaser, live-cam banner, unknown ad-tracker redirects, or preview stream URLs. */
     @JvmOverloads
     fun isLikelyAdOrPreviewStreamUrl(url: String, extraIgnoredHosts: List<String> = emptyList()): Boolean {
         if (url.isBlank()) return false
         if (AD_OR_PREVIEW_STREAM_REGEX.containsMatchIn(url)) return true
-        if (extraIgnoredHosts.isNotEmpty()) {
+        if (cachedAdFilterConfig.smartBehaviorEnabled && SMART_BEHAVIOR_AD_REGEX.containsMatchIn(url)) return true
+        val customHosts = cachedCustomAdHostList
+        if (extraIgnoredHosts.isNotEmpty() || customHosts.isNotEmpty()) {
             val h = extractHost(url).lowercase(Locale.US)
             if (h.isNotEmpty()) {
                 for (raw in extraIgnoredHosts) {
                     val ig = raw.trim().lowercase(Locale.US)
+                    if (ig.isNotEmpty() && (h == ig || h.endsWith(".$ig"))) return true
+                }
+                for (ig in customHosts) {
                     if (ig.isNotEmpty() && (h == ig || h.endsWith(".$ig"))) return true
                 }
             }
