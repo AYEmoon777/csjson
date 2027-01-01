@@ -13,6 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -5066,20 +5067,400 @@ class $className : MainAPI() {
         }
     }
 
-    /** Cleans cached APK installers in cacheDir/updates (aligned with FileProvider cache-path). */
-    fun cleanupOldApkCache(context: Context, keepFileName: String = ""): Int {
-        var removed = 0
+    data class NativeApkCacheSummary(
+        val fileCount: Int = 0,
+        val totalBytes: Long = 0L,
+        val latestApkName: String = "",
+        val latestApkBytes: Long = 0L,
+    )
+
+    private const val KEY_APK_RETENTION_POLICY = "apk_retention_policy_v1"
+    private const val KEY_APK_LAST_SEEN_VERCODE = "apk_last_seen_vercode_v1"
+    private const val KEY_APK_INSTALL_LAUNCHED_VERCODE = "apk_install_launched_vercode_v1"
+    private const val KEY_APK_INSTALL_LAUNCHED_TAG = "apk_install_launched_tag_v1"
+
+    fun getApkRetentionPolicy(context: Context): String {
+        val raw = context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .getString(KEY_APK_RETENTION_POLICY, "after_install")
+            ?.trim()
+            ?: "after_install"
+        return when (raw) {
+            "after_install", "1d", "3d", "7d", "30d" -> raw
+            else -> "after_install"
+        }
+    }
+
+    fun setApkRetentionPolicy(context: Context, policy: String) {
+        val safe = when (policy.trim()) {
+            "after_install", "1d", "3d", "7d", "30d" -> policy.trim()
+            else -> "after_install"
+        }
+        context.applicationContext
+            .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_APK_RETENTION_POLICY, safe)
+            .apply()
+    }
+
+    fun formatApkRetentionLabel(policy: String): String = when (policy) {
+        "after_install" -> "安装完即删"
+        "1d" -> "1 天"
+        "3d" -> "3 天"
+        "7d" -> "7 天"
+        "30d" -> "1 个月"
+        else -> "安装完即删"
+    }
+
+    private fun apkRetentionMaxAgeMs(policy: String): Long = when (policy) {
+        "1d" -> 24L * 60L * 60L * 1000L
+        "3d" -> 3L * 24L * 60L * 60L * 1000L
+        "7d" -> 7L * 24L * 60L * 60L * 1000L
+        "30d" -> 30L * 24L * 60L * 60L * 1000L
+        else -> 0L
+    }
+
+    private fun getApkUpdateCacheDirs(context: Context): List<File> {
+        val appCtx = context.applicationContext
+        val dirs = ArrayList<File>(2)
+        dirs.add(File(appCtx.cacheDir, "updates"))
+        appCtx.externalCacheDir?.let { dirs.add(File(it, "updates")) }
+        return dirs
+    }
+
+    private fun isApkOrTempName(name: String): Boolean {
+        val low = name.lowercase(Locale.ROOT)
+        return low.endsWith(".apk")
+            || low.endsWith(".tmp")
+            || low.endsWith(".part")
+            || low.endsWith(".apk.bak")
+            || low.endsWith(".odex")
+            || low.endsWith(".vdex")
+            || low.endsWith(".oat")
+    }
+
+    private fun measureDirRecursive(dir: File): Pair<Int, Long> {
+        var count = 0
+        var bytes = 0L
+        dir.listFiles()?.forEach { child ->
+            if (child.isDirectory) {
+                val (c, b) = measureDirRecursive(child)
+                count += c
+                bytes += b
+            } else if (child.isFile) {
+                count++
+                bytes += child.length().coerceAtLeast(0L)
+            }
+        }
+        return count to bytes
+    }
+
+    private fun deleteRecursivelyWithStats(target: File): Pair<Int, Long> {
+        var count = 0
+        var bytes = 0L
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                val (c, b) = deleteRecursivelyWithStats(child)
+                count += c
+                bytes += b
+            }
+            target.delete()
+        } else if (target.isFile) {
+            val len = target.length().coerceAtLeast(0L)
+            if (target.delete()) {
+                count = 1
+                bytes = len
+            }
+        }
+        return count to bytes
+    }
+
+    private fun extractApkArchiveVersionCode(context: Context, apkFile: File): Long {
+        return try {
+            val info = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0) ?: return -1L
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    private fun hasValidApkZipHeader(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() < 512L * 1024L) return false
+        return try {
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(4)
+                fis.read(header) == 4 &&
+                    header[0] == 0x50.toByte() &&
+                    header[1] == 0x4B.toByte() &&
+                    header[2] == 0x03.toByte() &&
+                    header[3] == 0x04.toByte()
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun computeFileSha256Hex(file: File): String {
+        return try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { fis ->
+                val buf = ByteArray(32 * 1024)
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n == -1) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** Computes current disk usage of downloaded APKs, temp fragments, and extracted update caches. */
+    fun getApkCacheSummary(context: Context): NativeApkCacheSummary {
+        var totalFiles = 0
+        var totalBytes = 0L
+        var latestApk: File? = null
         try {
-            val updatesDir = File(context.applicationContext.cacheDir, "updates")
-            if (!updatesDir.exists()) return 0
-            updatesDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name != keepFileName && (f.name.endsWith(".apk") || f.name.endsWith(".tmp"))) {
-                    if (f.delete()) removed++
+            val appCtx = context.applicationContext
+            for (dir in getApkUpdateCacheDirs(appCtx)) {
+                if (!dir.exists() || !dir.isDirectory) continue
+                dir.listFiles()?.forEach { child ->
+                    if (child.isDirectory) {
+                        val (c, b) = measureDirRecursive(child)
+                        totalFiles += c
+                        totalBytes += b
+                    } else if (child.isFile) {
+                        totalFiles++
+                        totalBytes += child.length().coerceAtLeast(0L)
+                        if (child.name.endsWith(".apk", ignoreCase = true)) {
+                            if (latestApk == null || child.lastModified() > (latestApk?.lastModified() ?: 0L)) {
+                                latestApk = child
+                            }
+                        }
+                    }
+                }
+            }
+            val roots = listOfNotNull(appCtx.cacheDir, appCtx.externalCacheDir)
+            for (root in roots) {
+                root.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith("cloudstream-forge-", ignoreCase = true) && isApkOrTempName(f.name)) {
+                        totalFiles++
+                        totalBytes += f.length().coerceAtLeast(0L)
+                        if (f.name.endsWith(".apk", ignoreCase = true)) {
+                            if (latestApk == null || f.lastModified() > (latestApk?.lastModified() ?: 0L)) {
+                                latestApk = f
+                            }
+                        }
+                    }
                 }
             }
         } catch (_: Throwable) {
         }
-        return removed
+        return NativeApkCacheSummary(
+            fileCount = totalFiles,
+            totalBytes = totalBytes,
+            latestApkName = latestApk?.name.orEmpty(),
+            latestApkBytes = latestApk?.length()?.coerceAtLeast(0L) ?: 0L,
+        )
+    }
+
+    /** Removes all downloaded APK installers, temp downloads, and extracted subdirectories under update caches. */
+    fun deleteAllApkCache(context: Context, keepFileName: String = ""): Pair<Int, Long> {
+        var removed = 0
+        var freed = 0L
+        try {
+            val appCtx = context.applicationContext
+            for (dir in getApkUpdateCacheDirs(appCtx)) {
+                if (!dir.exists() || !dir.isDirectory) continue
+                dir.listFiles()?.forEach { child ->
+                    if (keepFileName.isNotEmpty() && child.isFile && child.name == keepFileName) {
+                        return@forEach
+                    }
+                    val (c, b) = deleteRecursivelyWithStats(child)
+                    removed += c
+                    freed += b
+                }
+            }
+            val roots = listOfNotNull(appCtx.cacheDir, appCtx.externalCacheDir)
+            for (root in roots) {
+                root.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name != keepFileName &&
+                        f.name.startsWith("cloudstream-forge-", ignoreCase = true) &&
+                        isApkOrTempName(f.name)
+                    ) {
+                        val len = f.length().coerceAtLeast(0L)
+                        if (f.delete()) {
+                            removed++
+                            freed += len
+                        }
+                    }
+                }
+            }
+            if (keepFileName.isEmpty()) {
+                appCtx.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                    .edit()
+                    .remove(KEY_APK_INSTALL_LAUNCHED_VERCODE)
+                    .remove(KEY_APK_INSTALL_LAUNCHED_TAG)
+                    .apply()
+            }
+        } catch (_: Throwable) {
+        }
+        return removed to freed
+    }
+
+    /** Cleans cached APK installers in cacheDir/updates (aligned with FileProvider cache-path). */
+    fun cleanupOldApkCache(context: Context, keepFileName: String = ""): Int {
+        return deleteAllApkCache(context, keepFileName = keepFileName).first
+    }
+
+    /** Remembers that the user launched the system installer so next cold start cleans up installer artifacts. */
+    fun recordApkInstallerLaunched(context: Context, versionTag: String = "") {
+        try {
+            val currentVer = getInstalledVersionCode(context).toLong()
+            context.applicationContext
+                .getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_APK_INSTALL_LAUNCHED_VERCODE, currentVer)
+                .putString(KEY_APK_INSTALL_LAUNCHED_TAG, versionTag.trim())
+                .apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Runs on app cold start:
+     * - Always clears leftover .tmp/.part/extracted update caches older than 30 min.
+     * - Default policy ("after_install"): once upgraded OR after launching installer and reopening,
+     *   deletes installed/older APKs immediately while preserving a single valid newer pending APK.
+     * - Time-based policies (1d / 3d / 7d / 30d): removes any cached APK/cache file past expiration.
+     */
+    fun runStartupApkCleanup(context: Context): Pair<Int, Long> {
+        var removed = 0
+        var freed = 0L
+        try {
+            val appCtx = context.applicationContext
+            val prefs = appCtx.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+            val policy = getApkRetentionPolicy(appCtx)
+            val installedVer = getInstalledVersionCode(appCtx).toLong()
+            val lastSeenVer = prefs.getLong(KEY_APK_LAST_SEEN_VERCODE, -1L)
+            val launchedVer = prefs.getLong(KEY_APK_INSTALL_LAUNCHED_VERCODE, -1L)
+            val upgraded = (lastSeenVer > 0L && installedVer > lastSeenVer)
+                || (launchedVer > 0L && installedVer > launchedVer)
+            val now = System.currentTimeMillis()
+
+            val editor = prefs.edit().putLong(KEY_APK_LAST_SEEN_VERCODE, installedVer)
+            if (upgraded) {
+                editor.remove(KEY_APK_INSTALL_LAUNCHED_VERCODE).remove(KEY_APK_INSTALL_LAUNCHED_TAG)
+            }
+            editor.apply()
+
+            if (policy == "after_install" && upgraded) {
+                val res = deleteAllApkCache(appCtx)
+                if (res.second > 0L) {
+                    appendLog("INFO", "UPD", "升级后已自动清理安装包缓存：${res.first} 个文件（释放 ${formatBytes(res.second)}）")
+                }
+                return res
+            }
+
+            val maxAgeMs = apkRetentionMaxAgeMs(policy)
+            for (dir in getApkUpdateCacheDirs(appCtx)) {
+                if (!dir.exists() || !dir.isDirectory) continue
+                dir.listFiles()?.forEach { child ->
+                    val ageMs = (now - child.lastModified()).coerceAtLeast(0L)
+                    val isApk = child.isFile && child.name.endsWith(".apk", ignoreCase = true)
+                    val shouldDelete = when {
+                        // Always purge extracted subdirectories and abandoned partial downloads
+                        child.isDirectory -> true
+                        !isApk -> ageMs >= 30L * 60L * 1000L
+                        policy == "after_install" -> {
+                            val apkVer = extractApkArchiveVersionCode(appCtx, child)
+                            val isAlreadyInstalledOrOld = apkVer <= 0L || (installedVer > 0L && apkVer <= installedVer)
+                            val staleAfterLaunch = launchedVer > 0L && installedVer >= launchedVer && isAlreadyInstalledOrOld
+                            isAlreadyInstalledOrOld || staleAfterLaunch || !hasValidApkZipHeader(child)
+                        }
+                        maxAgeMs > 0L -> ageMs >= maxAgeMs
+                        else -> false
+                    }
+                    if (shouldDelete) {
+                        val (c, b) = deleteRecursivelyWithStats(child)
+                        removed += c
+                        freed += b
+                    }
+                }
+            }
+            val roots = listOfNotNull(appCtx.cacheDir, appCtx.externalCacheDir)
+            for (root in roots) {
+                root.listFiles()?.forEach { f ->
+                    if (!f.isFile || !f.name.startsWith("cloudstream-forge-", ignoreCase = true) || !isApkOrTempName(f.name)) {
+                        return@forEach
+                    }
+                    val ageMs = (now - f.lastModified()).coerceAtLeast(0L)
+                    val shouldDelete = if (policy == "after_install") {
+                        val apkVer = if (f.name.endsWith(".apk", ignoreCase = true)) extractApkArchiveVersionCode(appCtx, f) else -1L
+                        apkVer <= 0L || (installedVer > 0L && apkVer <= installedVer) || ageMs >= 30L * 60L * 1000L
+                    } else {
+                        maxAgeMs > 0L && ageMs >= maxAgeMs
+                    }
+                    if (shouldDelete) {
+                        val len = f.length().coerceAtLeast(0L)
+                        if (f.delete()) {
+                            removed++
+                            freed += len
+                        }
+                    }
+                }
+            }
+            if (freed > 0L) {
+                appendLog("INFO", "UPD", "启动自动清理过期安装包：$removed 个文件（释放 ${formatBytes(freed)}）")
+            }
+        } catch (_: Throwable) {
+        }
+        return removed to freed
+    }
+
+    /** Returns an already-downloaded complete APK matching the target release so it is never re-downloaded. */
+    fun findValidCachedApkForRelease(
+        context: Context,
+        versionTag: String,
+        expectedSha256: String = "",
+        expectedCertSha256: String = "",
+    ): File? {
+        if (versionTag.isBlank()) return null
+        return try {
+            val safeTag = versionTag.replace(Regex("[^A-Za-z0-9._-]+"), "_").trim('_').ifBlank { "latest" }
+            val candidate = File(File(context.applicationContext.cacheDir, "updates"), "cloudstream-forge-$safeTag.apk")
+            if (!candidate.exists() || !candidate.isFile) return null
+            if (!hasValidApkZipHeader(candidate)) {
+                candidate.delete()
+                return null
+            }
+            val cleanExpectedSha = expectedSha256.trim().lowercase(Locale.US)
+            if (cleanExpectedSha.length == 64) {
+                val actualSha = computeFileSha256Hex(candidate)
+                if (!actualSha.equals(cleanExpectedSha, ignoreCase = true)) {
+                    candidate.delete()
+                    return null
+                }
+            }
+            val cleanExpectedCert = expectedCertSha256.trim().lowercase(Locale.US)
+            if (cleanExpectedCert.length == 64) {
+                val actualCert = extractApkCertSha256(context, candidate)
+                if (actualCert.isEmpty() || !actualCert.equals(cleanExpectedCert, ignoreCase = true)) {
+                    candidate.delete()
+                    return null
+                }
+            }
+            candidate
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** Extracts lowercase SHA-256 hex digest of an archive APK signing certificate (API 23+). */
@@ -5283,6 +5664,7 @@ class $className : MainAPI() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(installIntent)
+            recordApkInstallerLaunched(context, apkFile.nameWithoutExtension.removePrefix("cloudstream-forge-"))
             Result.success("LAUNCHED")
         } catch (t: Throwable) {
             Result.failure(t)

@@ -337,6 +337,16 @@ private fun NativeMainShell(
         snapshot = loaded
         playlistSummaryMap = pMap
         favorites = favs
+        val apkCleaned = withContext(Dispatchers.IO) {
+            NativeStore.runStartupApkCleanup(context)
+        }
+        if (apkCleaned.second > 0L) {
+            Toast.makeText(
+                context,
+                "已自动清理安装包缓存，释放 ${NativeStore.formatBytes(apkCleaned.second)}",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
         if (loaded.updateRepo.isNotBlank() && NativeStore.isAutoUpdateCheckEnabled(context)) {
             val autoUpdate = withContext(Dispatchers.IO) {
                 try {
@@ -6618,16 +6628,27 @@ private fun NativeGitHubAndSystemScreen(
     onSaveUpdateRepo: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val settingsScope = rememberCoroutineScope()
     var repoText by remember(snapshot.updateRepo) { mutableStateOf(snapshot.updateRepo) }
     var versionStr by remember { mutableStateOf("加载中...") }
     var crashCount by remember { mutableStateOf(0) }
     var unreadCrashCount by remember { mutableStateOf(0) }
     var cacheSummary by remember { mutableStateOf("计算中...") }
     var autoUpdateEnabled by remember { mutableStateOf(NativeStore.isAutoUpdateCheckEnabled(context)) }
+    var apkRetentionPolicy by remember { mutableStateOf(NativeStore.getApkRetentionPolicy(context)) }
+    var apkCacheTick by remember { mutableStateOf(0) }
+    var apkCacheSummary by remember { mutableStateOf(NativeStore.NativeApkCacheSummary()) }
+    var isCleaningApk by remember { mutableStateOf(false) }
     val lastCheckAtMs = remember(isCheckingRelease) { NativeStore.getLastUpdateCheckAtMs(context) }
     val lastCheckLabel = remember(lastCheckAtMs) {
         if (lastCheckAtMs <= 0L) "尚未检测"
         else java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date(lastCheckAtMs))
+    }
+
+    LaunchedEffect(apkCacheTick, isCheckingRelease) {
+        apkCacheSummary = withContext(Dispatchers.IO) {
+            NativeStore.getApkCacheSummary(context)
+        }
     }
 
     LaunchedEffect(crashLogsTick) {
@@ -6847,6 +6868,118 @@ private fun NativeGitHubAndSystemScreen(
                             autoUpdateEnabled = enabled
                             NativeStore.setAutoUpdateCheckEnabled(context, enabled)
                         },
+                    )
+                }
+                HorizontalDivider(color = StreamForgeLightColors.Slate100)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "安装包自动清理",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Slate800,
+                            )
+                            Text(
+                                text = if (apkCacheSummary.fileCount > 0) {
+                                    "当前残留：${NativeStore.formatBytes(apkCacheSummary.totalBytes)}（${apkCacheSummary.fileCount} 个文件）"
+                                } else {
+                                    "当前无残留安装包或解压缓存"
+                                },
+                                fontSize = 10.sp,
+                                color = if (apkCacheSummary.fileCount > 0) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Emerald700,
+                            )
+                        }
+                        Surface(
+                            color = if (apkCacheSummary.fileCount > 0) StreamForgeLightColors.Rose50 else StreamForgeLightColors.Slate50,
+                            border = BorderStroke(
+                                1.dp,
+                                if (apkCacheSummary.fileCount > 0) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Slate200,
+                            ),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable(enabled = !isCleaningApk && apkCacheSummary.fileCount > 0) {
+                                    isCleaningApk = true
+                                    settingsScope.launch {
+                                        val (cnt, freed) = withContext(Dispatchers.IO) {
+                                            NativeStore.deleteAllApkCache(context)
+                                        }
+                                        isCleaningApk = false
+                                        apkCacheTick++
+                                        val msg = if (cnt > 0) {
+                                            "已清理 $cnt 个安装包/缓存，释放 ${NativeStore.formatBytes(freed)}"
+                                        } else {
+                                            "暂无可清理的安装包"
+                                        }
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                        ) {
+                            Text(
+                                text = if (isCleaningApk) "清理中..." else "立刻删除",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (apkCacheSummary.fileCount > 0) StreamForgeLightColors.Rose700 else StreamForgeLightColors.Slate400,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        val options = listOf(
+                            "after_install" to "安装完即删",
+                            "1d" to "1天",
+                            "3d" to "3天",
+                            "7d" to "7天",
+                            "30d" to "1个月",
+                        )
+                        for ((key, label) in options) {
+                            val selected = apkRetentionPolicy == key
+                            Surface(
+                                color = if (selected) StreamForgeLightColors.Blue50 else StreamForgeLightColors.Slate50,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                                ),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .weight(if (key == "after_install") 1.55f else 1f)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .clickable {
+                                        apkRetentionPolicy = key
+                                        NativeStore.setApkRetentionPolicy(context, key)
+                                        Toast.makeText(
+                                            context,
+                                            if (key == "after_install") "已设为：安装完重新打开软件自动清理" else "已设为：安装包保留 $label 后自动清理",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 10.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate600,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = "默认「安装完即删」：新版本安装完成并重新进入应用后，自动清空安装包、临时分片与解压缓存。",
+                        fontSize = 9.5.sp,
+                        lineHeight = 13.sp,
+                        color = StreamForgeLightColors.Slate500,
                     )
                 }
                 Row(
@@ -9340,6 +9473,60 @@ private fun NativeCrashLogsDialog(
 }
 
 @Composable
+private fun NativeVersionBadgesRow(
+    currentVersion: String,
+    latestTag: String,
+    hasUpdate: Boolean,
+    isError: Boolean = false,
+) {
+    val curLabel = currentVersion.trim().ifBlank { "未知" }.let { if (it.startsWith("v", true)) it else "v$it" }
+    val newLabel = latestTag.trim().ifBlank { "" }.let {
+        if (it.isEmpty()) "" else if (it.startsWith("v", true)) it else "v$it"
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            color = StreamForgeLightColors.Slate100,
+            border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+            shape = RoundedCornerShape(6.dp),
+        ) {
+            Text(
+                text = "当前 $curLabel",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = StreamForgeLightColors.Slate700,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+        }
+        if (newLabel.isNotEmpty() && !isError) {
+            Text(
+                text = "→",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = StreamForgeLightColors.Slate400,
+            )
+            Surface(
+                color = if (hasUpdate) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600,
+                shape = RoundedCornerShape(6.dp),
+            ) {
+                Text(
+                    text = if (hasUpdate) "新版 $newLabel" else "最新 $newLabel",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    color = StreamForgeLightColors.White,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun NativeReleaseCheckDialog(
     result: NativeReleaseCheckResult,
     useProxy: Boolean = false,
@@ -9352,8 +9539,27 @@ private fun NativeReleaseCheckDialog(
     var downloadedBytes by remember { mutableStateOf(0L) }
     var totalBytes by remember { mutableStateOf(-1L) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var alreadyCached by remember { mutableStateOf(false) }
     var downloadStatus by remember { mutableStateOf<String?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(result.ok, result.hasUpdate, result.latestTag, result.expectedSha256) {
+        if (result.ok && result.hasUpdate && result.latestTag.isNotBlank()) {
+            val cached = withContext(Dispatchers.IO) {
+                NativeStore.findValidCachedApkForRelease(
+                    context = context,
+                    versionTag = result.latestTag,
+                    expectedSha256 = result.expectedSha256,
+                    expectedCertSha256 = result.certSha256,
+                )
+            }
+            if (cached != null) {
+                downloadedApkFile = cached
+                alreadyCached = true
+                downloadStatus = "已存在完整新版本安装包（${NativeStore.formatBytes(cached.length())}），无需重新下载"
+            }
+        }
+    }
 
     fun triggerInstall(apkFile: File) {
         val installRes = NativeStore.launchApkInstaller(context, apkFile)
@@ -9369,27 +9575,97 @@ private fun NativeReleaseCheckDialog(
         }
     }
 
+    fun startDownload() {
+        val apkUrl = result.apkUrl.trim()
+        if (apkUrl.isBlank()) return
+        isDownloading = true
+        alreadyCached = false
+        downloadError = null
+        downloadStatus = null
+        downloadedBytes = 0L
+        totalBytes = -1L
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                NativeStore.downloadApkWithProgress(
+                    context = context,
+                    downloadUrl = apkUrl,
+                    versionTag = result.latestTag,
+                    useProxy = useProxy,
+                    expectedSha256 = result.expectedSha256,
+                    expectedCertSha256 = result.certSha256,
+                    onProgress = { dl, tot ->
+                        scope.launch {
+                            downloadedBytes = dl
+                            totalBytes = tot
+                        }
+                    },
+                )
+            }
+            isDownloading = false
+            res.onSuccess { file ->
+                downloadedApkFile = file
+                alreadyCached = false
+                downloadStatus = "下载完成（${NativeStore.formatBytes(file.length())}），正在调起安装器..."
+                triggerInstall(file)
+            }.onFailure { err ->
+                downloadError = err.message ?: "应用内下载失败，可改用「浏览器」下载"
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = { if (!isDownloading) onDismiss() },
         containerColor = StreamForgeLightColors.White,
         title = {
-            Text(
-                text = if (!result.ok) "检查更新失败" else if (result.hasUpdate) "发现新版本 ${result.latestTag}" else "已是最新版本",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = StreamForgeLightColors.Slate900,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (!result.ok) "检查更新失败" else if (result.hasUpdate) "发现新版本" else "已是最新版本",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (!result.ok) StreamForgeLightColors.Rose700 else StreamForgeLightColors.Slate900,
+                    )
+                    if (result.ok && result.hasUpdate) {
+                        Surface(
+                            color = StreamForgeLightColors.Amber50,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Amber200),
+                            shape = RoundedCornerShape(6.dp),
+                        ) {
+                            Text(
+                                text = "待更新",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Amber700,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (result.ok) {
+                    NativeVersionBadgesRow(
+                        currentVersion = result.currentVersion,
+                        latestTag = result.latestTag,
+                        hasUpdate = result.hasUpdate,
+                    )
+                }
+            }
         },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = result.message,
-                    fontSize = 12.sp,
-                    color = if (result.ok) StreamForgeLightColors.Slate700 else StreamForgeLightColors.Rose600,
-                )
+                if (!result.ok || !result.hasUpdate || result.buildCode <= 0) {
+                    Text(
+                        text = result.message,
+                        fontSize = 11.5.sp,
+                        color = if (result.ok) StreamForgeLightColors.Slate600 else StreamForgeLightColors.Rose600,
+                    )
+                }
                 if (isDownloading || downloadedApkFile != null || !downloadStatus.isNullOrBlank()) {
                     val progressFraction = if (totalBytes > 0L) {
                         (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -9398,9 +9674,10 @@ private fun NativeReleaseCheckDialog(
                     } else {
                         0.15f
                     }
+                    val readyOk = downloadedApkFile != null && !isDownloading
                     Surface(
-                        color = StreamForgeLightColors.Blue50,
-                        border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                        color = if (readyOk) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Blue50,
+                        border = BorderStroke(1.dp, if (readyOk) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Blue200),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
@@ -9418,9 +9695,16 @@ private fun NativeReleaseCheckDialog(
                             Text(
                                 text = downloadStatus ?: pctText,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = StreamForgeLightColors.Blue700,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (readyOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue700,
                             )
+                            if (alreadyCached && readyOk) {
+                                Text(
+                                    text = "文件已通过完整性校验，点击下方绿色按钮即可直接安装。",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Emerald700,
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -9433,7 +9717,7 @@ private fun NativeReleaseCheckDialog(
                                         .fillMaxWidth(fraction = progressFraction.coerceIn(0.03f, 1f))
                                         .fillMaxHeight()
                                         .background(
-                                            if (downloadedApkFile != null) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600
+                                            if (readyOk) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600
                                         ),
                                 )
                             }
@@ -9457,9 +9741,9 @@ private fun NativeReleaseCheckDialog(
                 }
                 if (result.buildCode > 0 || result.expectedSha256.isNotBlank()) {
                     val verifyMeta = buildList {
-                        if (result.buildCode > 0) add("构建号 build ${result.buildCode}")
-                        if (result.expectedSha256.isNotBlank()) add("SHA-256 自动校验：${result.expectedSha256.take(12)}…")
-                        if (result.certSha256.isNotBlank()) add("签名指纹：${result.certSha256.take(12)}…")
+                        if (result.buildCode > 0) add("build ${result.buildCode}")
+                        if (result.expectedSha256.isNotBlank()) add("SHA-256 ${result.expectedSha256.take(10)}…")
+                        if (result.certSha256.isNotBlank()) add("签名 ${result.certSha256.take(10)}…")
                     }.joinToString(" · ")
                     Text(
                         text = verifyMeta,
@@ -9469,6 +9753,14 @@ private fun NativeReleaseCheckDialog(
                     )
                 }
                 if (result.body.isNotBlank()) {
+                    val cleanNoteLines = remember(result.body) {
+                        NativeStore.extractCleanReleaseNoteLines(result.body)
+                    }
+                    val displayNotes = if (cleanNoteLines.isNotEmpty()) {
+                        cleanNoteLines.joinToString("\n")
+                    } else {
+                        result.body.take(1000)
+                    }
                     Surface(
                         color = StreamForgeLightColors.Slate50,
                         border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -9476,7 +9768,7 @@ private fun NativeReleaseCheckDialog(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = result.body,
+                            text = displayNotes,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = StreamForgeLightColors.Slate700,
@@ -9490,85 +9782,91 @@ private fun NativeReleaseCheckDialog(
             val apkUrl = result.apkUrl.trim()
             val fallbackUrl = apkUrl.ifBlank { result.htmlUrl }
             val readyFile = downloadedApkFile
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (result.ok && fallbackUrl.isNotBlank() && !isDownloading) {
-                    OutlinedButton(
-                        onClick = { onOpenUrl(fallbackUrl) },
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text(
-                            text = if (apkUrl.isNotBlank()) "浏览器" else "发布页",
-                            fontSize = 11.5.sp,
-                            color = StreamForgeLightColors.Slate700,
-                        )
-                    }
-                }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (readyFile != null && readyFile.exists()) {
                     Button(
+                        enabled = !isDownloading,
                         onClick = { triggerInstall(readyFile) },
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Emerald600),
                         shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
                     ) {
-                        Text("立即安装", fontSize = 11.5.sp)
+                        Text(
+                            text = if (alreadyCached) "立即安装（已下载）" else "立即安装",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
-                } else if (result.ok && apkUrl.isNotBlank()) {
+                } else if (result.ok && apkUrl.isNotBlank() && result.hasUpdate) {
                     Button(
                         enabled = !isDownloading,
-                        onClick = {
-                            isDownloading = true
-                            downloadError = null
-                            downloadStatus = null
-                            downloadedBytes = 0L
-                            totalBytes = -1L
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    NativeStore.downloadApkWithProgress(
-                                        context = context,
-                                        downloadUrl = apkUrl,
-                                        versionTag = result.latestTag,
-                                        useProxy = useProxy,
-                                        expectedSha256 = result.expectedSha256,
-                                        expectedCertSha256 = result.certSha256,
-                                        onProgress = { dl, tot ->
-                                            scope.launch {
-                                                downloadedBytes = dl
-                                                totalBytes = tot
-                                            }
-                                        },
-                                    )
-                                }
-                                isDownloading = false
-                                res.onSuccess { file ->
-                                    downloadedApkFile = file
-                                    downloadStatus = "下载完成（${NativeStore.formatBytes(file.length())}），正在调起安装器..."
-                                    triggerInstall(file)
-                                }.onFailure { err ->
-                                    downloadError = err.message ?: "应用内下载失败，可改用右侧「浏览器」下载"
-                                }
-                            }
-                        },
+                        onClick = { startDownload() },
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                         shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
                     ) {
-                        Text(if (isDownloading) "下载中..." else "应用内直装", fontSize = 11.5.sp)
+                        Text(
+                            text = if (isDownloading) {
+                                val pct = if (totalBytes > 0L) ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
+                                "下载中 $pct%..."
+                            } else "下载并安装新版本",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        enabled = !isDownloading,
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp),
+                    ) {
+                        Text("关闭", fontSize = 11.5.sp, color = StreamForgeLightColors.Slate600)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (readyFile != null && readyFile.exists() && apkUrl.isNotBlank() && !isDownloading) {
+                            TextButton(
+                                onClick = {
+                                    readyFile.delete()
+                                    downloadedApkFile = null
+                                    alreadyCached = false
+                                    downloadStatus = null
+                                    startDownload()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(32.dp),
+                            ) {
+                                Text("删除重下", fontSize = 11.sp, color = StreamForgeLightColors.Rose600)
+                            }
+                        }
+                        if (result.ok && fallbackUrl.isNotBlank() && !isDownloading) {
+                            OutlinedButton(
+                                onClick = { onOpenUrl(fallbackUrl) },
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text(
+                                    text = if (apkUrl.isNotBlank()) "浏览器" else "发布页",
+                                    fontSize = 11.sp,
+                                    color = StreamForgeLightColors.Slate700,
+                                )
+                            }
+                        }
                     }
                 }
             }
         },
-        dismissButton = {
-            TextButton(
-                enabled = !isDownloading,
-                onClick = onDismiss,
-            ) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
+        dismissButton = null,
     )
 }
 
@@ -11984,8 +12282,29 @@ private fun NativeAutoUpdateModal(
     val scope = rememberCoroutineScope()
     var downloading by remember { mutableStateOf(false) }
     var progressPct by remember { mutableStateOf(0) }
+    var downloadedBytes by remember { mutableStateOf(0L) }
+    var totalBytes by remember { mutableStateOf(-1L) }
     var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var alreadyCached by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
+
+    LaunchedEffect(result.latestTag, result.expectedSha256) {
+        if (result.latestTag.isNotBlank()) {
+            val cached = withContext(Dispatchers.IO) {
+                NativeStore.findValidCachedApkForRelease(
+                    context = context,
+                    versionTag = result.latestTag,
+                    expectedSha256 = result.expectedSha256,
+                    expectedCertSha256 = result.certSha256,
+                )
+            }
+            if (cached != null) {
+                downloadedApkFile = cached
+                alreadyCached = true
+                statusMsg = "已存在完整新版本安装包（${NativeStore.formatBytes(cached.length())}），无需重新下载"
+            }
+        }
+    }
 
     fun triggerAutoInstall(apkFile: File) {
         NativeStore.launchApkInstaller(context, apkFile).onSuccess { status ->
@@ -12001,26 +12320,76 @@ private fun NativeAutoUpdateModal(
         }
     }
 
+    fun startAutoDownload() {
+        if (result.apkUrl.isBlank()) return
+        downloading = true
+        alreadyCached = false
+        progressPct = 0
+        downloadedBytes = 0L
+        totalBytes = -1L
+        statusMsg = ""
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                NativeStore.downloadApkWithProgress(
+                    context = context,
+                    downloadUrl = result.apkUrl,
+                    versionTag = result.latestTag,
+                    useProxy = useProxy,
+                    expectedSha256 = result.expectedSha256,
+                    expectedCertSha256 = result.certSha256,
+                    onProgress = { dl, total ->
+                        val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
+                        scope.launch {
+                            progressPct = pct
+                            downloadedBytes = dl
+                            totalBytes = total
+                        }
+                    },
+                )
+            }
+            downloading = false
+            res.onSuccess { file ->
+                downloadedApkFile = file
+                alreadyCached = false
+                statusMsg = "下载完成（${NativeStore.formatBytes(file.length())}），正在调起安装器..."
+                triggerAutoInstall(file)
+            }.onFailure { err ->
+                statusMsg = err.message ?: "下载失败"
+                Toast.makeText(context, statusMsg, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     AlertDialog(
         onDismissRequest = { if (!downloading) onDismiss() },
         containerColor = StreamForgeLightColors.White,
         title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "发现新版本 ${result.latestTag}",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = StreamForgeLightColors.Blue700,
-                )
-                Text(
-                    text = buildList {
-                        add("当前版本：${result.currentVersion.ifBlank { "未知" }}")
-                        add(result.releaseName.ifBlank { "GitHub Release" })
-                        val pubDate = result.publishedAt.take(10)
-                        if (pubDate.isNotBlank()) add("发布于 $pubDate")
-                    }.joinToString(" · "),
-                    fontSize = 10.5.sp,
-                    color = StreamForgeLightColors.Slate500,
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "发现新版本",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = StreamForgeLightColors.Slate900,
+                    )
+                    val pubDate = result.publishedAt.take(10)
+                    if (pubDate.isNotBlank()) {
+                        Text(
+                            text = pubDate,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = StreamForgeLightColors.Slate500,
+                        )
+                    }
+                }
+                NativeVersionBadgesRow(
+                    currentVersion = result.currentVersion,
+                    latestTag = result.latestTag,
+                    hasUpdate = true,
                 )
             }
         },
@@ -12031,11 +12400,50 @@ private fun NativeAutoUpdateModal(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (downloading || downloadedApkFile != null || statusMsg.isNotBlank()) {
+                    val readyOk = downloadedApkFile != null && !downloading
+                    val barFrac = if (downloading) (progressPct / 100f).coerceIn(0.05f, 1f) else 1f
+                    Surface(
+                        color = if (readyOk) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Blue50,
+                        border = BorderStroke(1.dp, if (readyOk) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Blue200),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = if (downloading) {
+                                    if (totalBytes > 0L) "正在下载 $progressPct% · ${NativeStore.formatBytes(downloadedBytes)} / ${NativeStore.formatBytes(totalBytes)}"
+                                    else "正在下载安装包：$progressPct%"
+                                } else statusMsg,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (readyOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue700,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(StreamForgeLightColors.Slate200),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction = barFrac)
+                                        .fillMaxHeight()
+                                        .background(if (readyOk) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600),
+                                )
+                            }
+                        }
+                    }
+                }
                 if (result.buildCode > 0 || result.expectedSha256.isNotBlank() || result.certSha256.isNotBlank()) {
                     val meta = buildList {
                         if (result.buildCode > 0) add("build ${result.buildCode}")
-                        if (result.expectedSha256.isNotBlank()) add("SHA-256 校验 ${result.expectedSha256.take(10)}…")
-                        if (result.certSha256.isNotBlank()) add("签名指纹 ${result.certSha256.take(10)}…")
+                        if (result.expectedSha256.isNotBlank()) add("SHA-256 ${result.expectedSha256.take(10)}…")
+                        if (result.certSha256.isNotBlank()) add("签名 ${result.certSha256.take(10)}…")
                     }.joinToString(" · ")
                     Text(
                         text = meta,
@@ -12064,104 +12472,112 @@ private fun NativeAutoUpdateModal(
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
                             color = StreamForgeLightColors.Slate700,
-                            modifier = Modifier.padding(8.dp),
+                            modifier = Modifier.padding(10.dp),
                         )
                     }
-                }
-                if (downloading || statusMsg.isNotBlank()) {
-                    Text(
-                        text = if (downloading) "正在下载安装包：$progressPct%" else statusMsg,
-                        fontSize = 11.sp,
-                        color = StreamForgeLightColors.Blue700,
-                    )
                 }
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val readyFile = downloadedApkFile
+            val readyFile = downloadedApkFile
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 if (readyFile != null && readyFile.exists()) {
                     Button(
                         enabled = !downloading,
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Emerald600),
                         shape = RoundedCornerShape(8.dp),
                         onClick = { triggerAutoInstall(readyFile) },
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
                     ) {
-                        Text("立即安装", fontSize = 11.5.sp)
+                        Text(
+                            text = if (alreadyCached) "立即安装（已存在安装包）" else "立即安装",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 } else if (result.apkUrl.isNotBlank()) {
                     Button(
                         enabled = !downloading,
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                         shape = RoundedCornerShape(8.dp),
-                        onClick = {
-                            downloading = true
-                            progressPct = 0
-                            statusMsg = ""
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    NativeStore.downloadApkWithProgress(
-                                        context = context,
-                                        downloadUrl = result.apkUrl,
-                                        versionTag = result.latestTag,
-                                        useProxy = useProxy,
-                                        expectedSha256 = result.expectedSha256,
-                                        expectedCertSha256 = result.certSha256,
-                                        onProgress = { dl, total ->
-                                            val pct = if (total > 0L) ((dl * 100L) / total).toInt().coerceIn(0, 100) else 0
-                                            scope.launch { progressPct = pct }
-                                        },
-                                    )
-                                }
-                                downloading = false
-                                res.onSuccess { file ->
-                                    downloadedApkFile = file
-                                    statusMsg = "下载完成（${NativeStore.formatBytes(file.length())}），正在调起安装器..."
-                                    triggerAutoInstall(file)
-                                }.onFailure { err ->
-                                    statusMsg = err.message ?: "下载失败"
-                                    Toast.makeText(context, statusMsg, Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        },
+                        onClick = { startAutoDownload() },
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
                     ) {
-                        Text(if (downloading) "$progressPct%" else "立即更新 APK", fontSize = 11.5.sp)
+                        Text(
+                            text = if (downloading) "下载中 $progressPct%..." else "下载并更新 APK",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 } else if (result.htmlUrl.isNotBlank()) {
                     Button(
                         colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                         shape = RoundedCornerShape(8.dp),
                         onClick = { onOpenReleasePage(result.htmlUrl) },
+                        modifier = Modifier.fillMaxWidth().height(38.dp),
                     ) {
-                        Text("前往下载", fontSize = 11.5.sp)
+                        Text("前往下载", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(
+                            enabled = !downloading,
+                            onClick = { onIgnoreVersion(result.latestTag) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Text("忽略此版", fontSize = 11.sp, color = StreamForgeLightColors.Slate500)
+                        }
+                        if (readyFile != null && readyFile.exists() && result.apkUrl.isNotBlank() && !downloading) {
+                            TextButton(
+                                onClick = {
+                                    readyFile.delete()
+                                    downloadedApkFile = null
+                                    alreadyCached = false
+                                    statusMsg = ""
+                                    startAutoDownload()
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text("删除重下", fontSize = 11.sp, color = StreamForgeLightColors.Rose600)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (result.htmlUrl.isNotBlank()) {
+                            TextButton(
+                                enabled = !downloading,
+                                onClick = { onOpenReleasePage(result.htmlUrl) },
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp),
+                            ) {
+                                Text("发布页", fontSize = 11.sp, color = StreamForgeLightColors.Blue700)
+                            }
+                        }
+                        OutlinedButton(
+                            enabled = !downloading,
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(7.dp),
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier.height(28.dp),
+                        ) {
+                            Text("稍后", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                        }
                     }
                 }
             }
         },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton(
-                    enabled = !downloading,
-                    onClick = { onIgnoreVersion(result.latestTag) },
-                ) {
-                    Text("忽略此版", fontSize = 11.sp, color = StreamForgeLightColors.Slate500)
-                }
-                if (result.htmlUrl.isNotBlank()) {
-                    TextButton(
-                        enabled = !downloading,
-                        onClick = { onOpenReleasePage(result.htmlUrl) },
-                    ) {
-                        Text("发布页", fontSize = 11.sp, color = StreamForgeLightColors.Blue700)
-                    }
-                }
-                TextButton(
-                    enabled = !downloading,
-                    onClick = onDismiss,
-                ) {
-                    Text("稍后", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
-                }
-            }
-        },
+        dismissButton = null,
     )
 }
 
