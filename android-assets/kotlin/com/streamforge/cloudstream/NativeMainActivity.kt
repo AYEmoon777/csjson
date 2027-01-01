@@ -9827,7 +9827,11 @@ private fun NativeVodSearchDialog(
                 )
                 Text(
                     text = if (site != null) {
-                        if (site.cmsApiUrl.isNotBlank()) "已缓存 CMS 接口 · 支持分类浏览、翻页与直连秒搜" else "免 WebView 直连 CMS 接口 · 自动拉取分类与最新片单"
+                        when {
+                            site.cmsApiUrl.isNotBlank() -> "已缓存 CMS 接口 · 支持分类浏览、翻页与直连秒搜"
+                            site.searchUrlTemplate.isNotBlank() -> "已锁目录 ${site.searchUrlTemplate.take(32)} · 留空拉首页最新，输入词直搜"
+                            else -> "直连 CMS 接口或自动嗅探目录 · 自动拉取分类与最新片单"
+                        }
                     } else {
                         "最多并发检索 12 个启用站 · 自动缓存 CMS 接口并优先展示直链"
                     },
@@ -9852,6 +9856,7 @@ private fun NativeVodSearchDialog(
                         placeholder = "片名关键词（留空拉最新）...",
                         leadingIcon = StreamForgeIcons.Search,
                         modifier = Modifier.weight(1f),
+                        onSearch = { triggerSearch(keyword) },
                     )
                     Button(
                         onClick = { triggerSearch(keyword) },

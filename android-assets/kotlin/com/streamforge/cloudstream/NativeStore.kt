@@ -6867,6 +6867,7 @@ class $className : MainAPI() {
         // Fast path: if site already sniffed a non-CMS HTML/SSR search template and has NO CMS endpoint, go straight to it!
         val hasDirectHtmlTemplate = cachedCmsApiUrl.isBlank() &&
             (customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{query}") || customSearchTemplate.contains("{keyword}"))
+        var fastHtmlErr = ""
         if (hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank()) {
             val fastHtml = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
@@ -6880,6 +6881,16 @@ class $className : MainAPI() {
                 deadlineMs = deadlineMs,
             )
             if (fastHtml.ok) return fastHtml
+            fastHtmlErr = fastHtml.message
+            // Respect locked non-CMS search template: do not overwrite with misleading CMS HTTP 404
+            if (searchTemplateLocked && fastHtmlErr.isNotBlank()) {
+                appendLog("WARN", "HTML_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$fastHtmlErr")
+                return NativeVodSearchResult(
+                    ok = false,
+                    message = "搜片失败：$fastHtmlErr",
+                    latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                )
+            }
         }
 
         val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl, safePage, typeId)
@@ -7042,7 +7053,7 @@ class $className : MainAPI() {
         }
 
         // Fallback: Non-CMS SSR Hydration & HTML rule search engine (parallel + homepage form sniff)
-        var fallbackMsg = ""
+        var fallbackMsg = fastHtmlErr
         if (!hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
             val htmlFallback = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
@@ -8678,7 +8689,7 @@ class $className : MainAPI() {
     private val NEXT_DATA_REGEX = Regex("<script[^>]+id\\s*=\\s*['\"]__NEXT_DATA__['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
     private val LD_JSON_REGEX = Regex("<script[^>]+type\\s*=\\s*['\"]application/ld\\+json['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
     private val WINDOW_STATE_REGEX = Regex("window\\.(?:__INITIAL_STATE__|__NUXT_DATA__|__PRELOADED_STATE__)\\s*=\\s*(\\{[\\s\\S]{20,200000}?\\})\\s*;?\\s*</script>", RegexOption.IGNORE_CASE)
-    private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{4,600})>([\\s\\S]{0,600}?)</a>", RegexOption.IGNORE_CASE)
+    private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{4,600})>([\\s\\S]{0,1600}?)</a>", RegexOption.IGNORE_CASE)
     private val ATTR_HREF_REGEX = Regex("\\bhref\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val ATTR_TITLE_REGEX = Regex("\\b(?:title|alt)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val ATTR_IMG_SRC_REGEX = Regex("\\b(?:data-original|data-src|data-lazy-src|src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
@@ -11085,8 +11096,13 @@ class $className : MainAPI() {
         val out = ArrayList<NativeVodSearchItem>()
         val seenUrls = HashSet<String>()
         val kwLower = keyword.trim().lowercase(Locale.US)
-        val detailHints = arrayOf("/voddetail/", "/detail/", "/video/", "/movie/", "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/watch/", "/film/")
+        val detailHints = arrayOf(
+            "/voddetail/", "/detail/", "/video/", "/videos/", "/movie/", "/movies/",
+            "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/watch/", "/film/",
+            "/v/", "/d/", "/view/", "/episode/", "/series/",
+        )
         val ignoreWords = arrayOf("首页", "登录", "注册", "留言", "APP", "下载", "排行", "专题", "分类", "更多", "下一页", "上一页")
+        val normalizedRoot = baseUrl.substringBefore('?').substringBefore('#').trimEnd('/').lowercase(Locale.US)
 
         HTML_ANCHOR_REGEX.findAll(safeHtml).forEach { m ->
             if (out.size >= 30) return@forEach
@@ -11095,13 +11111,14 @@ class $className : MainAPI() {
             val rawHref = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
             val absUrl = resolveRelativeHttpUrl(baseUrl, rawHref)
             if (absUrl.isEmpty() || isNonVideoCardUrl(absUrl) || !seenUrls.add(absUrl)) return@forEach
+            if (absUrl.substringBefore('?').substringBefore('#').trimEnd('/').lowercase(Locale.US) == normalizedRoot) return@forEach
             val lowerHref = rawHref.lowercase(Locale.US)
             val hasMediaPath = detailHints.any { lowerHref.contains(it) } || isDynamicCodeSlugHref(rawHref)
             val hasImg = inner.contains("<img", ignoreCase = true) || attrs.contains("data-original", ignoreCase = true)
             if (!hasMediaPath && !hasImg) return@forEach
 
-            val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()
-                ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()
+            val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: stripHtmlTagsCompact(inner, 80)
             val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
             if (cleanTitle.length < 2 || looksLikeCodeOrMarkupTitle(cleanTitle) || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
@@ -11164,6 +11181,9 @@ class $className : MainAPI() {
         var gateCookie = ""
         var sawSpaShell = false
         var sawAntiBot = false
+        var sawHttp200 = false
+        var lastHttpCode = 0
+        var lastNetErr = ""
         var detectedLoginUrl: String? = null
         val discoveredDetailUrls = ArrayList<String>(16)
 
@@ -11179,7 +11199,7 @@ class $className : MainAPI() {
         val hasCustomTpl = customSearchTemplate.contains("{q}") ||
             customSearchTemplate.contains("{keyword}") ||
             customSearchTemplate.contains("{query}")
-        if (hasCustomTpl) {
+        if (hasCustomTpl && cleanKw.isNotEmpty()) {
             addSpec(SearchDirSpec(customSearchTemplate.trim(), "GET", "html", "wd", "已存目录", "cached"))
         }
 
@@ -11233,6 +11253,9 @@ class $className : MainAPI() {
             }
         } else {
             addSpec(SearchDirSpec(effectiveHome, "GET", "html", "wd", "首页", "preset"))
+            if (base.trimEnd('/') != effectiveHome.trimEnd('/')) {
+                addSpec(SearchDirSpec(base, "GET", "html", "wd", "站点首页", "preset"))
+            }
         }
 
         val activeQueue = candidates.take(10)
@@ -11273,6 +11296,7 @@ class $className : MainAPI() {
                             }
                             val respCode = activeConn.responseCode
                             if (respCode !in 200..299) {
+                                lastHttpCode = respCode
                                 if (respCode == 403 || respCode == 503) {
                                     val eb = readErrorBodyBounded(activeConn)
                                     if (looksLikeAntiBotBody(eb)) {
@@ -11282,6 +11306,7 @@ class $className : MainAPI() {
                                 }
                                 break
                             }
+                            sawHttp200 = true
                             var body = readBoundedDecoded(activeConn.inputStream ?: break, 550_000, activeConn.contentType)
                             if (body.length < 20) break
                             val finalUrl = activeConn.url?.toString() ?: targetUrl
@@ -11334,12 +11359,17 @@ class $className : MainAPI() {
                                 } else {
                                     ""
                                 }
+                                val hitMsg = if (cleanKw.isEmpty()) {
+                                    "首页最新 ${items.size} 部 · ${latency}ms"
+                                } else {
+                                    "$engTag 规则命中 ${items.size} 部 · ${latency}ms"
+                                }
                                 appendLog("INFO", "${engTag}_VOD", "${siteName.ifBlank { extractHost(base) }} $engTag 命中 ${items.size} 部 (${latency}ms)")
                                 winner.compareAndSet(
                                     null,
                                     NativeVodSearchResult(
                                         ok = true,
-                                        message = "$engTag 规则命中 ${items.size} 部 · ${latency}ms",
+                                        message = hitMsg,
                                         endpointUrl = if (engTag == "CMS" || engTag == "PROXY") finalUrl else "",
                                         latencyMs = latency,
                                         items = items,
@@ -11349,7 +11379,8 @@ class $className : MainAPI() {
                                 )
                             }
                             break
-                        } catch (_: Throwable) {
+                        } catch (t: Throwable) {
+                            lastNetErr = t.message?.take(50) ?: t.javaClass.simpleName
                             break
                         } finally {
                             try { conn?.disconnect() } catch (_: Throwable) {}
@@ -11404,10 +11435,14 @@ class $className : MainAPI() {
             dynamicPlayerEndpoint = dynamicPlayerEndpoint,
         )
         val hint = when {
-            sawAntiBot -> "站点触发人机验证，请点「内置浏览器」过验证保存 Cookie 后重试"
-            preferSilentSniff -> "检测到 SPA 空壳页面，建议走「内置浏览器」抓取或静默嗅探"
+            sawAntiBot -> "站点触发人机验证，请点「浏览器嗅探」过验证保存 Cookie 后重试"
+            preferSilentSniff -> "检测到 SPA 空壳页面，建议点「浏览器嗅探」抓取"
+            lastHttpCode == 403 || lastHttpCode == 503 -> "站点返回 HTTP $lastHttpCode，可能 Cookie 已失效，请点「浏览器嗅探」过验证"
             !detectedLoginUrl.isNullOrBlank() -> "站点可能需要登录（登录页：$detectedLoginUrl）"
-            System.currentTimeMillis() > deadlineMs -> "搜索超时，可点「内置浏览器」或切换其他站点"
+            sawHttp200 && cleanKw.isEmpty() -> "已访问首页但未解析到影片卡片，请输入关键词或点「浏览器嗅探」"
+            lastHttpCode in 400..599 -> "站点返回 HTTP $lastHttpCode，可点「浏览器嗅探」查看"
+            System.currentTimeMillis() > deadlineMs -> "搜索超时，可点「浏览器嗅探」或切换其他站点"
+            lastNetErr.isNotBlank() && !sawHttp200 -> "网络请求失败：$lastNetErr"
             else -> "已并发探测 ${activeQueue.size} 个目录均未命中结果"
         }
         return NativeVodSearchResult(ok = false, message = hint)
