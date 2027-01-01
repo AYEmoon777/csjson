@@ -7199,21 +7199,23 @@ class $className : MainAPI() {
 
         // Step 1b: If Java HTTP got blocked/empty or had very few links (JS-rendered / Cloudflare session), try WebView relay
         if ((homeHtml.isEmpty() || needsBrowserAuth || homeHtml.length < 3000) && System.currentTimeMillis() < deadlineMs - 2_000L) {
-            val wvFast = fetchHtmlViaWebViewRelay(effectiveHome, timeoutMs = 4_500)
-            val wvFastBody = wvFast?.body.orEmpty()
-            if (wvFast != null && wvFastBody.length >= 600 && !looksLikeAntiBotBody(wvFastBody, wvFast.status)) {
+            val wvFast = fetchHtmlViaWebViewRelay(effectiveHome, origin, timeoutMs = 4_500)
+            val wvFastStatus = wvFast?.first ?: 0
+            val wvFastBody = wvFast?.second.orEmpty()
+            if (wvFast != null && wvFastStatus in 200..299 && wvFastBody.length >= 600 && !looksLikeAntiBotBody(wvFastBody, wvFastStatus)) {
                 homeHtml = wvFastBody
                 homeReachable = true
-                homeHttpCode = wvFast.status
+                homeHttpCode = wvFastStatus
                 needsBrowserAuth = false
                 trace.add("WebView 会话拉取首页成功 (${wvFastBody.length / 1024}KB)")
             } else {
                 val wvRendered = fetchRenderedHtmlViaWebViewRelay(effectiveHome, timeoutMs = 6_500)
-                val wvDomBody = wvRendered?.body.orEmpty()
-                if (wvRendered != null && wvDomBody.length >= 600 && !looksLikeAntiBotBody(wvDomBody, wvRendered.status)) {
+                val wvDomStatus = wvRendered?.first ?: 0
+                val wvDomBody = wvRendered?.second.orEmpty()
+                if (wvRendered != null && wvDomStatus in 200..299 && wvDomBody.length >= 600 && !looksLikeAntiBotBody(wvDomBody, wvDomStatus)) {
                     homeHtml = wvDomBody
                     homeReachable = true
-                    homeHttpCode = wvRendered.status
+                    homeHttpCode = wvDomStatus
                     needsBrowserAuth = false
                     trace.add("WebView DOM 渲染首页成功 (${wvDomBody.length / 1024}KB)")
                 }
