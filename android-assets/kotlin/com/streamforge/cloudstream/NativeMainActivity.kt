@@ -155,6 +155,7 @@ class NativeMainActivity : ComponentActivity() {
         applyLightSystemBars(this)
         CrashLogManager.install(this)
         ProxyRouter.init(this)
+        NativeStore.bindAppContext(applicationContext)
 
         extractIncomingHttpUrl(intent)?.let { url ->
             incomingExternalUrlState.value = System.nanoTime() to url

@@ -3166,6 +3166,55 @@ object NativeStore {
         return expiredHostMarkers.containsKey(host)
     }
 
+    @Volatile
+    private var appContextRef: android.content.Context? = null
+
+    @Volatile
+    private var searchWebViewRelay: WebViewStreamRelay? = null
+
+    private val searchRelayLock = Any()
+
+    /** Binds application context so non-CMS search can reuse Chromium WebViewStreamRelay on Cloudflare TLS blocks. */
+    fun bindAppContext(context: android.content.Context) {
+        appContextRef = context.applicationContext
+    }
+
+    /**
+     * Fetches HTML/JSON through Android's real Chromium WebView (shared CookieManager + BoringSSL TLS + HTTP/2)
+     * so verified cf_clearance sessions work even when Cloudflare blocks Java HttpURLConnection TLS fingerprints.
+     */
+    private fun fetchHtmlViaWebViewRelay(
+        targetUrl: String,
+        originUrl: String,
+        timeoutMs: Int = 9_500,
+    ): Triple<Int, String, String>? {
+        val ctx = appContextRef ?: return null
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
+        return try {
+            val relay = synchronized(searchRelayLock) {
+                searchWebViewRelay ?: WebViewStreamRelay(ctx).also { searchWebViewRelay = it }
+            }
+            val ua = getEphemeralHostSessionUserAgent(targetUrl)
+            val res = relay.fetchHtml(
+                relay.allocateRequestId(),
+                targetUrl,
+                originUrl,
+                ua,
+                timeoutMs,
+            )
+            if (res.error.isNotBlank() && res.status == 0) {
+                appendLog("WARN", "WV_RELAY", "${extractHost(targetUrl)} relay error: ${res.error.take(60)}")
+                return null
+            }
+            val bodyStr = if (res.body.isNotEmpty()) String(res.body, Charsets.UTF_8) else ""
+            val finalUrl = res.finalUrl.ifBlank { targetUrl }
+            Triple(res.status, bodyStr, finalUrl)
+        } catch (t: Throwable) {
+            appendLog("WARN", "WV_RELAY", "${extractHost(targetUrl)} relay fail: ${t.message?.take(50)}")
+            null
+        }
+    }
+
     /** Clears learned player/script memory & ephemeral anti-bot session for a single site so it re-learns cleanly. */
     fun clearLearnedSitePlayerMemory(
         context: Context,
@@ -6051,10 +6100,41 @@ class $className : MainAPI() {
         rawUrl.trimEnd('/')
     }
 
-    private fun looksLikeAntiBotBody(body: String): Boolean {
+    private fun looksLikeAntiBotBody(body: String, httpStatus: Int = 0): Boolean {
         if (body.isBlank()) return false
-        val head = body.take(12_000).lowercase(Locale.US)
-        return head.contains("cf-chl-") ||
+        val head = body.take(16_000).lowercase(Locale.US)
+        val titleMatch = Regex("<title[^>]*>([\\s\\S]{0,160}?)</title>", RegexOption.IGNORE_CASE).find(head)
+        val titleLower = titleMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val hasChallengeTitle = titleLower.contains("just a moment") ||
+            titleLower.contains("attention required") ||
+            titleLower.contains("security check") ||
+            titleLower.contains("ddos-guard") ||
+            titleLower.contains("人机验证") ||
+            titleLower.contains("安全验证") ||
+            titleLower.contains("正在检查")
+        if (hasChallengeTitle) return true
+
+        val hasStrongInterstitial = head.contains("cf-chl-opt") ||
+            head.contains("cf-challenge-running") ||
+            head.contains("id=\"challenge-form\"") ||
+            head.contains("id='challenge-form'") ||
+            head.contains("id=\"challenge-error-title\"") ||
+            head.contains("id=\"challenge-running\"") ||
+            head.contains("enable javascript and cookies to continue") ||
+            head.contains("checking your browser") ||
+            head.contains("防火墙正在检查") ||
+            head.contains("id=\"bt-info\"") ||
+            head.contains("id='bt-info'")
+
+        // Normal HTTP 200 pages frequently embed Cloudflare Turnstile / beacon / challenge-platform scripts;
+        // only flag 200 OK pages when they are real interstitial challenge shells.
+        if (httpStatus in 200..299) {
+            if (body.length > 45_000) return false
+            return hasStrongInterstitial || (body.length < 18_000 && (head.contains("cf-chl-") || head.contains("safe_line") || head.contains("safeline")))
+        }
+
+        return hasStrongInterstitial ||
+            head.contains("cf-chl-") ||
             head.contains("just a moment") ||
             head.contains("attention required") ||
             head.contains("challenge-platform") ||
@@ -6062,9 +6142,6 @@ class $className : MainAPI() {
             head.contains("turnstile") ||
             head.contains("enable javascript and cookies") ||
             head.contains("人机验证") ||
-            head.contains("防火墙正在检查") ||
-            head.contains("id=\"bt-info\"") ||
-            head.contains("id='bt-info'") ||
             head.contains("safe_line") ||
             head.contains("safeline")
     }
@@ -6095,6 +6172,15 @@ class $className : MainAPI() {
         }
         if (isAjax) {
             conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+            conn.setRequestProperty("Sec-Fetch-Dest", "empty")
+            conn.setRequestProperty("Sec-Fetch-Mode", "cors")
+            conn.setRequestProperty("Sec-Fetch-Site", "same-origin")
+        } else {
+            conn.setRequestProperty("Upgrade-Insecure-Requests", "1")
+            conn.setRequestProperty("Sec-Fetch-Dest", "document")
+            conn.setRequestProperty("Sec-Fetch-Mode", "navigate")
+            conn.setRequestProperty("Sec-Fetch-Site", if (cleanRef.isNotEmpty() && extractHost(cleanRef).equals(extractHost(targetUrl), ignoreCase = true)) "same-origin" else "none")
+            conn.setRequestProperty("Sec-Fetch-User", "?1")
         }
         val mergedCookie = buildString {
             val eph = getEphemeralHostSessionCookie(targetUrl)
@@ -6471,9 +6557,8 @@ class $className : MainAPI() {
                     if (homeHttpCode in 200..299) {
                         homeReachable = true
                         val body = readBoundedDecoded(c.inputStream ?: break, 520_000, c.contentType)
-                        if (looksLikeAntiBotBody(body)) {
+                        if (looksLikeAntiBotBody(body, homeHttpCode)) {
                             needsBrowserAuth = true
-                            markEphemeralHostSessionExpired(effectiveHome)
                             trace.add("首页返回人机验证页（HTTP $homeHttpCode）")
                             break
                         }
@@ -6490,9 +6575,8 @@ class $className : MainAPI() {
                         break
                     } else if (homeHttpCode == 403 || homeHttpCode == 503) {
                         val errBody = readErrorBodyBounded(c)
-                        if (looksLikeAntiBotBody(errBody) || homeHttpCode == 503) {
+                        if (looksLikeAntiBotBody(errBody, homeHttpCode) || homeHttpCode == 503) {
                             needsBrowserAuth = true
-                            markEphemeralHostSessionExpired(effectiveHome)
                         }
                         trace.add("首页返回 HTTP $homeHttpCode${if (needsBrowserAuth) "（需过验证）" else ""}")
                         break
@@ -11216,9 +11300,8 @@ class $className : MainAPI() {
                 applyBrowserSearchHeaders(c, effectiveHome, "$origin/", "text/html,application/xhtml+xml,*/*")
                 if (c.responseCode in 200..299) {
                     val hBody = readBoundedDecoded(c.inputStream ?: throw RuntimeException("empty"), 420_000, c.contentType)
-                    if (looksLikeAntiBotBody(hBody)) {
+                    if (looksLikeAntiBotBody(hBody, c.responseCode)) {
                         sawAntiBot = true
-                        markEphemeralHostSessionExpired(effectiveHome)
                     } else {
                         val gate = extractJsCookieGate(hBody)
                         if (!gate.isNullOrBlank()) gateCookie = gate
@@ -11228,9 +11311,8 @@ class $className : MainAPI() {
                     }
                 } else if (c.responseCode == 403 || c.responseCode == 503) {
                     val eb = readErrorBodyBounded(c)
-                    if (looksLikeAntiBotBody(eb)) {
+                    if (looksLikeAntiBotBody(eb, c.responseCode)) {
                         sawAntiBot = true
-                        markEphemeralHostSessionExpired(effectiveHome)
                     }
                 }
             } catch (_: Throwable) {
@@ -11299,9 +11381,8 @@ class $className : MainAPI() {
                                 lastHttpCode = respCode
                                 if (respCode == 403 || respCode == 503) {
                                     val eb = readErrorBodyBounded(activeConn)
-                                    if (looksLikeAntiBotBody(eb)) {
+                                    if (looksLikeAntiBotBody(eb, respCode)) {
                                         sawAntiBot = true
-                                        markEphemeralHostSessionExpired(targetUrl)
                                     }
                                 }
                                 break
@@ -11310,9 +11391,8 @@ class $className : MainAPI() {
                             var body = readBoundedDecoded(activeConn.inputStream ?: break, 550_000, activeConn.contentType)
                             if (body.length < 20) break
                             val finalUrl = activeConn.url?.toString() ?: targetUrl
-                            if (looksLikeAntiBotBody(body)) {
+                            if (looksLikeAntiBotBody(body, respCode)) {
                                 sawAntiBot = true
-                                markEphemeralHostSessionExpired(targetUrl)
                                 break
                             }
                             if (targetUrl.contains("proxy.php", ignoreCase = true)) {
@@ -11428,6 +11508,69 @@ class $className : MainAPI() {
                     total = slugItems.size,
                 )
             }
+        }
+
+        // Cloudflare TLS-fingerprint bypass: retry primary URL via headless Chromium WebViewStreamRelay
+        // using the exact same CookieManager (cf_clearance), BoringSSL TLS/HTTP2 fingerprint, and User-Agent.
+        if (appContextRef != null && activeQueue.isNotEmpty() && (sawAntiBot || lastHttpCode == 403 || lastHttpCode == 503 || sawSpaShell)) {
+            val relayTargets = activeQueue.take(if (cleanKw.isEmpty()) 1 else 2)
+            var relayAlsoBlocked = false
+            for (spec in relayTargets) {
+                val targetUrl = buildSearchRequestUrl(spec, origin, encoded)
+                if (targetUrl.isEmpty()) continue
+                val relayResp = fetchHtmlViaWebViewRelay(targetUrl, origin, timeoutMs = 9_500) ?: continue
+                val (rStatus, rBody, rFinalUrl) = relayResp
+                if (rStatus in 200..299 && rBody.length >= 120) {
+                    if (looksLikeAntiBotBody(rBody, rStatus)) {
+                        relayAlsoBlocked = true
+                        continue
+                    }
+                    sawHttp200 = true
+                    sawAntiBot = false
+                    val (rItems, rEngTag) = evaluateSearchCandidateResponse(
+                        spec = spec,
+                        finalUrl = rFinalUrl,
+                        body = rBody,
+                        origin = origin,
+                        siteName = siteName,
+                        keyword = cleanKw,
+                    )
+                    if (rItems.isNotEmpty()) {
+                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                        val fullTpl = if (cleanKw.isNotEmpty()) {
+                            if (spec.template.startsWith("http", ignoreCase = true)) spec.template else "$origin${spec.template}"
+                        } else {
+                            ""
+                        }
+                        val hitMsg = if (cleanKw.isEmpty()) {
+                            "首页最新 ${rItems.size} 部（WebView 直通）· ${latency}ms"
+                        } else {
+                            "$rEngTag（WebView 直通）命中 ${rItems.size} 部 · ${latency}ms"
+                        }
+                        appendLog("INFO", "WV_VOD", "${siteName.ifBlank { extractHost(base) }} WebView 直通命中 ${rItems.size} 部 (${latency}ms)")
+                        return NativeVodSearchResult(
+                            ok = true,
+                            message = hitMsg,
+                            endpointUrl = if (rEngTag == "CMS" || rEngTag == "PROXY") rFinalUrl else "",
+                            latencyMs = latency,
+                            items = rItems,
+                            total = rItems.size,
+                            searchTemplateUrl = fullTpl,
+                        )
+                    }
+                } else if (rStatus == 403 || rStatus == 503) {
+                    lastHttpCode = rStatus
+                    if (looksLikeAntiBotBody(rBody, rStatus)) {
+                        relayAlsoBlocked = true
+                    }
+                }
+            }
+            if (relayAlsoBlocked) {
+                markEphemeralHostSessionExpired(effectiveHome)
+                sawAntiBot = true
+            }
+        } else if (sawAntiBot) {
+            markEphemeralHostSessionExpired(effectiveHome)
         }
 
         val preferSilentSniff = NativeSilentSniffAndAdblockEngine.shouldPreferDirectSilentSniff(

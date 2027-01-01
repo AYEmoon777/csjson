@@ -136,6 +136,30 @@ public class WebViewStreamRelay {
             + "    if(window.__sfRelayBridge){window.__sfRelayBridge.fail(reqId,msg);}"
             + "  }finally{clearTimeout(timer);}"
             + "};"
+            + "window.__sfRelayFetchHtml=async function(reqId,url,timeoutMs){"
+            + "  var ctrl=(typeof AbortController!=='undefined')?new AbortController():null;"
+            + "  var timer=setTimeout(function(){try{if(ctrl)ctrl.abort();}catch(e){}},Math.max(4000,timeoutMs||12000));"
+            + "  try{"
+            + "    var r=await fetch(url,{"
+            + "      method:'GET',"
+            + "      mode:'cors',"
+            + "      credentials:'include',"
+            + "      redirect:'follow',"
+            + "      cache:'no-store',"
+            + "      headers:{'Accept':'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},"
+            + "      signal:ctrl?ctrl.signal:undefined"
+            + "    });"
+            + "    var status=r.status;"
+            + "    var ct=r.headers.get('content-type')||'';"
+            + "    var finalUrl=r.url||url;"
+            + "    var buf=await r.arrayBuffer();"
+            + "    if(buf.byteLength>4194304){buf=buf.slice(0,4194304);}"
+            + "    deliverViaBridge(reqId,status,ct,finalUrl,'','',buf);"
+            + "  }catch(err){"
+            + "    var msg=(err&&err.message)?String(err.message):String(err||'relay_html_error');"
+            + "    if(window.__sfRelayBridge){window.__sfRelayBridge.fail(reqId,msg);}"
+            + "  }finally{clearTimeout(timer);}"
+            + "};"
             + "})();"
             + "</script></body></html>";
 
@@ -277,6 +301,86 @@ public class WebViewStreamRelay {
                 }
             });
 
+            boolean completed = pending.latch.await(effectiveTimeout + 2500L, TimeUnit.MILLISECONDS);
+            if (!completed || pending.result == null) {
+                errRes.error = "relay_timeout";
+                return errRes;
+            }
+            return pending.result;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            errRes.error = "relay_interrupted";
+            return errRes;
+        } finally {
+            pendingMap.remove(reqId);
+        }
+    }
+
+    /**
+     * Fetches an HTML/JSON page via Chromium Blink fetch() with credentials:include
+     * using the shared CookieManager (cf_clearance + site cookies) and BoringSSL TLS/HTTP2.
+     * Must be called from a background worker thread (never the main UI thread).
+     */
+    public RelayResult fetchHtml(
+            final String reqId,
+            final String targetUrl,
+            final String baseOriginUrl,
+            final String userAgent,
+            final int timeoutMs
+    ) {
+        RelayResult errRes = new RelayResult();
+        if (destroyed) {
+            errRes.error = "relay_destroyed";
+            return errRes;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            errRes.error = "cannot_call_on_main_thread";
+            return errRes;
+        }
+        final String safeBase = normalizeBaseOrigin(baseOriginUrl, targetUrl);
+        final String safeUa = (userAgent != null && !userAgent.trim().isEmpty())
+                ? userAgent.trim()
+                : DEFAULT_UA;
+        final int effectiveTimeout = Math.max(4000, Math.min(20000, timeoutMs));
+        if (!ensureReady(safeBase, safeUa)) {
+            errRes.error = "webview_init_failed";
+            return errRes;
+        }
+        PendingRelay pending = new PendingRelay();
+        pendingMap.put(reqId, pending);
+        try {
+            final String jsCall = "if(window.__sfRelayFetchHtml){window.__sfRelayFetchHtml("
+                    + JSONObject.quote(reqId) + ","
+                    + JSONObject.quote(targetUrl) + ","
+                    + effectiveTimeout + ");}"
+                    + "else if(window.__sfRelayBridge){window.__sfRelayBridge.fail("
+                    + JSONObject.quote(reqId) + ",'relay_html_fn_missing');}";
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (destroyed || webView == null) {
+                        PendingRelay p = pendingMap.get(reqId);
+                        if (p != null) {
+                            RelayResult r = new RelayResult();
+                            r.error = "webview_unavailable";
+                            p.result = r;
+                            p.latch.countDown();
+                        }
+                        return;
+                    }
+                    try {
+                        webView.evaluateJavascript(jsCall, null);
+                    } catch (Throwable t) {
+                        PendingRelay p = pendingMap.get(reqId);
+                        if (p != null) {
+                            RelayResult r = new RelayResult();
+                            r.error = t.getMessage() != null ? t.getMessage() : "eval_failed";
+                            p.result = r;
+                            p.latch.countDown();
+                        }
+                    }
+                }
+            });
             boolean completed = pending.latch.await(effectiveTimeout + 2500L, TimeUnit.MILLISECONDS);
             if (!completed || pending.result == null) {
                 errRes.error = "relay_timeout";
