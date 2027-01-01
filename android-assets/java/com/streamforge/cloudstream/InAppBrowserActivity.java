@@ -139,6 +139,7 @@ public class InAppBrowserActivity extends Activity {
     private volatile JSONObject pendingTapHint = null;
     private volatile long pendingTapAtMs = 0L;
     private volatile String pendingTapPageUrl = "";
+    private final List<JSONObject> pendingTapSequence = Collections.synchronizedList(new ArrayList<JSONObject>());
     private volatile boolean gestureSavedForCurrentCapture = false;
     private volatile int gestureClearEpoch = 0;
     private volatile long lastBlockedPopupAtMs = 0L;
@@ -402,6 +403,7 @@ public class InAppBrowserActivity extends Activity {
                 pendingTapHint = null;
                 pendingTapAtMs = 0L;
                 pendingTapPageUrl = "";
+                pendingTapSequence.clear();
                 gestureSavedForCurrentCapture = false;
                 showedGestureSaveToast = false;
                 boolean removedSaved = NativeBrowserPlugin.clearPlayerGestureHint(InAppBrowserActivity.this, current);
@@ -615,6 +617,7 @@ public class InAppBrowserActivity extends Activity {
                 pendingTapHint = null;
                 pendingTapAtMs = 0L;
                 pendingTapPageUrl = "";
+                pendingTapSequence.clear();
                 gestureSavedForCurrentCapture = false;
                 showedGestureSaveToast = false;
                 streamHooksInjectedForPage = false;
@@ -1244,39 +1247,41 @@ public class InAppBrowserActivity extends Activity {
         if (view == null) return;
         String js = "(function(){"
                 + "var count=0;"
-                + "var skipRe=/turnstile|captcha|cf-|challenge|plyr|jwplayer|vjs|video-js|controls|play-btn|poster/i;"
+                + "var skipRe=/turnstile|captcha|cf-|challenge|plyr|jwplayer|vjs|video-js|dplayer|artplayer|controls|play-btn|poster/i;"
+                + "var adBoxRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|floating-?ad|ad-?widget|popunder|popup-?ad|overlay-?ad|sticky-?ad|casino|betting|app-?dl|tg-?ad|livecam|cam-?ad|interstitial|preroll)(?:$|[-_\\s\\d])/i;"
                 + "var media=Array.prototype.slice.call(document.querySelectorAll('video,iframe:not([src*=\"challenges.cloudflare.com\"]):not([src*=\"recaptcha\"]):not([src*=\"hcaptcha\"])'));"
-                + "var els=document.querySelectorAll('a,div,span');"
-                + "for(var i=0;i<els.length;i++){"
+                + "var els=document.querySelectorAll('a,div,span,aside,section');"
+                + "for(var i=0;i<els.length&&i<380;i++){"
                 + "var el=els[i];"
                 + "if(el.dataset&&el.dataset.sfCleaned)continue;"
-                + "var idc=((el.id||'')+' '+(el.className||''));"
+                + "var idc=((el.id||'')+' '+(typeof el.className==='string'?el.className:''));"
                 + "if(skipRe.test(idc))continue;"
+                + "if(el.querySelector&&el.querySelector('video,iframe[src]:not([src*=\"ads\"]):not([src*=\"exoclick\"]):not([src*=\"tsyndicate\"]):not([src*=\"chaturbate\"])')){if(!adBoxRe.test(idc))continue;}"
                 + "var cs=window.getComputedStyle(el);"
                 + "if(cs.pointerEvents==='none'||cs.display==='none'||cs.visibility==='hidden')continue;"
+                + "if(/play\\.(?:png|svg|webp|gif)/i.test(cs.backgroundImage||''))continue;"
                 + "var pos=cs.position;"
                 + "var z=parseInt(cs.zIndex||'0',10)||0;"
-                + "if((pos==='fixed'||pos==='absolute')&&z>=1){"
+                + "if(pos!=='fixed'&&pos!=='absolute'&&pos!=='sticky')continue;"
                 + "var r=el.getBoundingClientRect();"
-                + "if(r.width<120||r.height<80)continue;"
-                + "var isTransparent=parseFloat(cs.opacity||'1')<=0.08||cs.backgroundColor==='rgba(0, 0, 0, 0)'||cs.backgroundColor==='transparent';"
-                + "if(!isTransparent)continue;"
+                + "if(r.width<60||r.height<40)continue;"
                 + "var isBlankAdEl=(el.tagName==='A'&&el.target==='_blank');"
-                + "if(!isBlankAdEl&&el.querySelector('video,iframe,input,button,img,svg,canvas'))continue;"
-                + "var txt=(el.textContent||'').replace(/\\s+/g,'');"
-                + "if(txt.length>(isBlankAdEl?2:0))continue;"
+                + "var isAdCls=adBoxRe.test(idc);"
+                + "var isTransparent=parseFloat(cs.opacity||'1')<=0.12||cs.backgroundColor==='rgba(0, 0, 0, 0)'||cs.backgroundColor==='transparent';"
                 + "var coversMedia=false;"
                 + "for(var m=0;m<media.length;m++){"
                 + "var mr=media[m].getBoundingClientRect();"
                 + "if(mr.width>100&&mr.height>60&&r.left<mr.right&&r.right>mr.left&&r.top<mr.bottom&&r.bottom>mr.top){coversMedia=true;break;}"
                 + "}"
-                + "var fullScreen=(r.width>=window.innerWidth*0.7&&r.height>=window.innerHeight*0.5&&z>=100);"
+                + "var fullScreen=(r.width>=window.innerWidth*0.7&&r.height>=window.innerHeight*0.5&&z>=60);"
+                + "var emptyCover=(isTransparent&&z>=1&&!isBlankAdEl&&!el.querySelector('input,button,img,svg,canvas')&&(el.textContent||'').replace(/\\s+/g,'').length===0&&(coversMedia||fullScreen));"
+                + "var adFloat=(isAdCls&&(pos==='fixed'||pos==='sticky'||coversMedia)&&!el.querySelector('video'));"
                 + "var isBlankAdLink=(isBlankAdEl&&coversMedia);"
-                + "if(coversMedia||fullScreen||isBlankAdLink){"
+                + "if(emptyCover||adFloat||isBlankAdLink){"
                 + "el.style.setProperty('pointer-events','none','important');"
+                + "if(adFloat||isBlankAdLink){el.style.setProperty('opacity','0','important');el.style.setProperty('visibility','hidden','important');}"
                 + "el.dataset.sfCleaned='1';"
                 + "count++;"
-                + "}"
                 + "}"
                 + "}"
                 + "return count;"
@@ -1420,20 +1425,21 @@ public class InAppBrowserActivity extends Activity {
                 + "  try{"
                 + "    var v=(el.tagName==='VIDEO')?el:(el.closest&&el.closest('video'));"
                 + "    var t=v||el;"
+                + "    var hasCtrl=Boolean(v&&(v.hasAttribute('controls')||(v.videoWidth>=400&&v.videoHeight>=220)||(v.closest&&v.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
+                + "    if(v&&w){var vr0=v.getBoundingClientRect();if(vr0.width>=w.innerWidth*0.6&&vr0.height>=180)hasCtrl=true;}"
                 + "    var anc=t.closest&&t.closest('a[href]');"
-                + "    if(anc){var al=anc.getAttribute('href')||'';if(anc.target==='_blank'||(/^https?:\\/\\//i.test(al)&&al.indexOf(w.location.host)<0))return true;}"
-                + "    var hasCtrl=Boolean(v&&(v.hasAttribute('controls')||(v.closest&&v.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
+                + "    if(anc&&!hasCtrl){var al=anc.getAttribute('href')||'';if(anc.target==='_blank'||(/^https?:\\/\\//i.test(al)&&al.indexOf(w.location.host)<0))return true;}"
                 + "    var p=t,depth=0;"
-                + "    var adClsRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|floating-?ad|ad-?widget|pop|popup|popunder|overlay-?ad|side-?bar|sticky-?ad|casino|betting|app-?dl|tg-?ad|creative|livecam|cam-?ad|interstitial|preroll|vjs-ad|ima-ad)(?:$|[-_\\s\\d])/i;"
+                + "    var adClsRe=/(?:^|[-_\\s])(?:ad|ads|adv|advert|banner|promo|sponsor|floating-?ad|ad-?widget|popunder|popup-?ad|overlay-?ad|ad-?overlay|sticky-?ad|casino|betting|app-?dl|tg-?ad|creative|livecam|cam-?ad|interstitial|preroll|vjs-ad|ima-ad)(?:$|[-_\\s\\d])/i;"
                 + "    while(p&&depth<6){"
                 + "      var idc=((p.id||'')+' '+(typeof p.className==='string'?p.className:''));"
-                + "      if(adClsRe.test(idc))return true;"
+                + "      if(!hasCtrl&&adClsRe.test(idc))return true;"
                 + "      if(!hasCtrl&&w&&w.getComputedStyle){try{var pcs=w.getComputedStyle(p);if((pcs.position==='fixed'||pcs.position==='sticky')&&depth<4){var pr=p.getBoundingClientRect();if(pr.width>0&&pr.height>0&&(pr.width<w.innerWidth*0.65||pr.height<w.innerHeight*0.45))return true;}}catch(e){}}"
                 + "      p=p.parentElement;depth++;"
                 + "    }"
                 + "    if(v){"
                 + "      var d=Number(v.duration);"
-                + "      if(isFinite(d)&&d>0&&d<75)return true;"
+                + "      if(isFinite(d)&&d>0&&d<75&&!(hasCtrl&&v.videoWidth>=640))return true;"
                 + "      if(!hasCtrl&&v.hasAttribute('loop')&&(v.hasAttribute('muted')||v.muted)&&v.hasAttribute('autoplay'))return true;"
                 + "      var r=v.getBoundingClientRect();if(r.width>0&&r.height>0&&(r.width<220||r.height<130)&&!hasCtrl)return true;"
                 + "    }"
@@ -1603,7 +1609,6 @@ public class InAppBrowserActivity extends Activity {
         if (request == null || request.getUrl() == null) return;
         String url = request.getUrl().toString();
         if (!(url.startsWith("http://") || url.startsWith("https://"))) return;
-        if (SKIP_STREAM_PATTERN.matcher(url).find()) return;
 
         Map<String, String> headers = request.getRequestHeaders();
         String referer = "";
@@ -1635,7 +1640,11 @@ public class InAppBrowserActivity extends Activity {
         if (!STREAM_URL_PATTERN.matcher(url).find() && !isVideoFetchDest && !isGenericByteRange) {
             return;
         }
-        enqueueCapturedStreamCandidate(url, "", referer, origin, false, false, 0.0);
+        boolean allowBypass = isVideoFetchDest || isGenericByteRange;
+        if (!allowBypass && SKIP_STREAM_PATTERN.matcher(url).find()) {
+            return;
+        }
+        enqueueCapturedStreamCandidate(url, "", referer, origin, allowBypass, false, 0.0);
     }
 
     private void enqueueCapturedStreamCandidate(
@@ -1683,8 +1692,13 @@ public class InAppBrowserActivity extends Activity {
             // keep original headers if URI parsing fails
         }
 
-        if (preFlaggedAd) {
-            // Never consume real-stream slots for DOM-pre-flagged dynamic ads
+        boolean definitelyAd = preFlaggedAd && (
+                SKIP_STREAM_PATTERN.matcher(url).find()
+                        || (domDurationSec > 0.0 && domDurationSec < 75.0)
+                        || hasVerifiedRealStreamCaptured()
+        );
+        if (definitelyAd) {
+            // Only hard-drop when clearly an ad URL, confirmed short clip, or after real feature stream is captured
             boolean isNewAd = filteredAdUrls.add(url);
             if (isNewAd) {
                 runOnUiThread(new Runnable() {
@@ -2152,6 +2166,24 @@ public class InAppBrowserActivity extends Activity {
                     }
                     String prevKind = pendingTapHint != null ? pendingTapHint.optString("kind", "") : "";
                     pendingTapHint = obj;
+                    synchronized (pendingTapSequence) {
+                        boolean dup = false;
+                        double nx0 = obj.optDouble("nx", 0.5);
+                        double ny0 = obj.optDouble("ny", 0.5);
+                        if (!pendingTapSequence.isEmpty()) {
+                            JSONObject last = pendingTapSequence.get(pendingTapSequence.size() - 1);
+                            double dx = Math.abs(last.optDouble("nx", -1.0) - nx0);
+                            double dy = Math.abs(last.optDouble("ny", -1.0) - ny0);
+                            if (dx < 0.03 && dy < 0.03) {
+                                pendingTapSequence.set(pendingTapSequence.size() - 1, obj);
+                                dup = true;
+                            }
+                        }
+                        if (!dup) {
+                            if (pendingTapSequence.size() >= 4) pendingTapSequence.remove(0);
+                            pendingTapSequence.add(obj);
+                        }
+                    }
                     if (hasFullMediaStreamCaptured() && (!gestureSavedForCurrentCapture || "viewport".equals(prevKind))) {
                         if ("viewport".equals(prevKind)) {
                             gestureSavedForCurrentCapture = false;
@@ -2313,12 +2345,26 @@ public class InAppBrowserActivity extends Activity {
         }
         String currentUrl = (webView != null && webView.getUrl() != null) ? webView.getUrl() : initialUrl;
         if (!isSameRootDomain(tapUrl, currentUrl)) return;
+        try {
+            JSONArray stepsArr = new JSONArray();
+            synchronized (pendingTapSequence) {
+                for (JSONObject st : pendingTapSequence) {
+                    if (st != null) stepsArr.put(st);
+                }
+            }
+            if (stepsArr.length() > 1) {
+                hint.put("steps", stepsArr);
+            }
+        } catch (Exception ignored) {
+        }
         NativeBrowserPlugin.savePlayerGestureHint(InAppBrowserActivity.this, tapUrl, hint);
         gestureSavedForCurrentCapture = true;
         updateClearGestureButton();
         String label = formatGestureHintLabel(hint);
+        int stepCount = hint.optJSONArray("steps") != null ? hint.optJSONArray("steps").length() : 1;
+        String stepSuffix = stepCount > 1 ? "（共 " + stepCount + " 步连点）" : "";
         showTapFeedbackChip(
-                "已记住手势：" + label + "，下次自动模拟点击",
+                "已记住手势：" + label + stepSuffix + "，下次自动静默回放",
                 "#E6064E3B",
                 "#34D399",
                 3600L

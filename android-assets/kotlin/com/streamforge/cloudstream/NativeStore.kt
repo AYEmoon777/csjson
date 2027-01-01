@@ -3149,6 +3149,108 @@ object NativeStore {
         return MOBILE_CHROME_UA
     }
 
+    data class NativeSessionCookieStatus(
+        val active: Boolean,
+        val host: String = "",
+        val expiresAtMs: Long = 0L,
+        val remainingMs: Long = 0L,
+        val isExactExpiry: Boolean = false,
+        val cookieCount: Int = 0,
+    )
+
+    /** Returns live session/temporary cookie status for display above the search box. */
+    fun getEphemeralHostSessionStatus(rawUrl: String): NativeSessionCookieStatus {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return NativeSessionCookieStatus(active = false)
+        val rootParts = host.split('.')
+        val rootDomain = if (rootParts.size >= 3) {
+            "${rootParts[rootParts.size - 2]}.${rootParts[rootParts.size - 1]}"
+        } else {
+            ""
+        }
+        val now = System.currentTimeMillis()
+        var bestEntry: EphemeralSessionEntry? = null
+        for (h in listOfNotNull(host, rootDomain.takeIf { it.isNotEmpty() })) {
+            val entry = ephemeralHostSessions[h] ?: continue
+            if (now > entry.expiresAtMs) {
+                ephemeralHostSessions.remove(h)
+                expiredHostMarkers[h] = entry.expiresAtMs
+                continue
+            }
+            if (bestEntry == null || entry.expiresAtMs > bestEntry.expiresAtMs) {
+                bestEntry = entry
+            }
+        }
+        val mergedCookie = getEphemeralHostSessionCookie(rawUrl)
+        val count = mergedCookie.split(';').count { it.contains('=') && it.trim().isNotEmpty() }
+        if (bestEntry != null && count > 0) {
+            return NativeSessionCookieStatus(
+                active = true,
+                host = host,
+                expiresAtMs = bestEntry.expiresAtMs,
+                remainingMs = (bestEntry.expiresAtMs - now).coerceAtLeast(0L),
+                isExactExpiry = bestEntry.isExactExpiry,
+                cookieCount = count,
+            )
+        }
+        if (count > 0) {
+            return NativeSessionCookieStatus(
+                active = true,
+                host = host,
+                expiresAtMs = 0L,
+                remainingMs = 0L,
+                isExactExpiry = false,
+                cookieCount = count,
+            )
+        }
+        return NativeSessionCookieStatus(active = false, host = host)
+    }
+
+    /** Clears ephemeral session cookies and WebView CookieManager entries for the specified host. */
+    fun clearEphemeralHostSession(rawUrl: String) {
+        val host = extractHost(rawUrl).lowercase(Locale.US)
+        if (host.isEmpty()) return
+        val rootParts = host.split('.')
+        val rootDomain = if (rootParts.size >= 3) {
+            "${rootParts[rootParts.size - 2]}.${rootParts[rootParts.size - 1]}"
+        } else {
+            ""
+        }
+        val hosts = listOfNotNull(host, rootDomain.takeIf { it.isNotEmpty() }, "www.$host")
+        val existingRaw = getEphemeralHostSessionCookie(rawUrl)
+        for (h in hosts) {
+            ephemeralHostSessions.remove(h)
+            expiredHostMarkers.remove(h)
+        }
+        try {
+            val cm = android.webkit.CookieManager.getInstance()
+            val scheme = try {
+                android.net.Uri.parse(rawUrl).scheme?.takeIf { it.isNotBlank() } ?: "https"
+            } catch (_: Throwable) {
+                "https"
+            }
+            val names = LinkedHashSet<String>()
+            for (part in existingRaw.split(';')) {
+                val eq = part.indexOf('=')
+                if (eq > 0) {
+                    val n = part.substring(0, eq).trim()
+                    if (n.isNotEmpty()) names.add(n)
+                }
+            }
+            for (h in hosts) {
+                val originUrl = "$scheme://$h/"
+                for (n in names) {
+                    cm.setCookie(originUrl, "$n=; Max-Age=0; Path=/")
+                    if (rootDomain.isNotEmpty()) {
+                        cm.setCookie(originUrl, "$n=; Max-Age=0; Path=/; Domain=.$rootDomain")
+                    }
+                }
+            }
+            cm.flush()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** Explicitly marks a host's ephemeral anti-bot session expired so callers prompt re-verification. */
     fun markEphemeralHostSessionExpired(rawUrl: String) {
         val host = extractHost(rawUrl).lowercase(Locale.US)

@@ -9766,7 +9766,27 @@ private fun NativeVodSearchDialog(
     var layoutMode by remember { mutableStateOf(NativeStore.getVodLayoutMode(context)) }
     var recentKeywords by remember(sessionKey) { mutableStateOf<List<String>>(emptyList()) }
     var suggestBatchIndex by remember(sessionKey) { mutableStateOf(0) }
+    var cookieStatus by remember(sessionKey) {
+        mutableStateOf(
+            site?.baseUrl?.takeIf { it.isNotBlank() }?.let { NativeStore.getEphemeralHostSessionStatus(it) }
+                ?: NativeStore.NativeSessionCookieStatus(active = false)
+        )
+    }
     val listState = rememberLazyListState()
+
+    LaunchedEffect(site?.baseUrl, isSearching, isSyncingBg) {
+        val targetBase = site?.baseUrl?.trim().orEmpty()
+        if (targetBase.isEmpty()) {
+            cookieStatus = NativeStore.NativeSessionCookieStatus(active = false)
+            return@LaunchedEffect
+        }
+        while (true) {
+            cookieStatus = withContext(Dispatchers.IO) {
+                NativeStore.getEphemeralHostSessionStatus(targetBase)
+            }
+            kotlinx.coroutines.delay(30_000L)
+        }
+    }
 
     val suggestedPool = remember(site?.id, sites) {
         val list = ArrayList<String>()
@@ -10167,6 +10187,74 @@ private fun NativeVodSearchDialog(
                                 )
                             }
                         }
+                    }
+                }
+
+                // Live temporary session Cookie status row (shown right above search input)
+                if (site != null && cookieStatus.active) {
+                    val statusLabel = remember(cookieStatus) {
+                        val remMin = if (cookieStatus.remainingMs > 0L) {
+                            ((cookieStatus.remainingMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+                        } else 0L
+                        when {
+                            remMin > 0L && cookieStatus.isExactExpiry ->
+                                "已加载当前会话临时 Cookie · 有效约 $remMin 分钟"
+                            remMin > 0L ->
+                                "已加载当前会话临时 Cookie · 剩余 $remMin 分钟"
+                            cookieStatus.cookieCount > 0 ->
+                                "已加载当前会话临时 Cookie（${cookieStatus.cookieCount} 项）"
+                            else -> "已加载当前会话临时 Cookie"
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(StreamForgeLightColors.Emerald50)
+                            .border(0.6.dp, StreamForgeLightColors.Emerald200, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(StreamForgeLightColors.Emerald600),
+                            )
+                            Text(
+                                text = statusLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Emerald700,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "清除",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = StreamForgeLightColors.Emerald700,
+                            modifier = Modifier
+                                .clickable {
+                                    val base = site.baseUrl
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            NativeStore.clearEphemeralHostSession(base)
+                                        }
+                                        cookieStatus = NativeStore.NativeSessionCookieStatus(active = false)
+                                        Toast.makeText(context, "已清除当前站点临时 Cookie", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
                     }
                 }
 
