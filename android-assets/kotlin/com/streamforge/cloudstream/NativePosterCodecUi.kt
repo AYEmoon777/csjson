@@ -293,6 +293,7 @@ fun NativeVodSingleWideCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.clickable(onClick = onToggleExpand),
                 )
+                NativeMetaCompactChips(item = item, maxChips = 4)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -563,6 +564,7 @@ fun NativeVodCompactListCard(
                         if (item.year.isNotEmpty() && item.year != "0") {
                             SmallTag(item.year, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
                         }
+                        NativeMetaCompactChips(item = item, maxChips = 2)
                         if (item.remarks.isNotEmpty() && item.remarks != "点击查看详情与选集") {
                             SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
                         }

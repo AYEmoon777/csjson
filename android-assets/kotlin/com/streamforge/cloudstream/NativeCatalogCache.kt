@@ -200,6 +200,30 @@ object NativeCatalogCache {
         }
     }
 
+    /** Reads a persisted video item by canonical detail URL for instant frame-1 detail rendering. */
+    fun getVideoItemByUrl(context: Context, detailUrl: String): NativeVodSearchItem? {
+        if (detailUrl.isBlank()) return null
+        return try {
+            val key = canonicalVideoKeyFromUrl(detailUrl)
+            if (key.isEmpty()) return null
+            readVideoItem(itemsDir(context), sha256Hex(key))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** Persists enriched metadata (extraMeta, plot, director, actors, playLines, poster) bound to detailUrl. */
+    fun updateVideoEnriched(context: Context, item: NativeVodSearchItem) {
+        if (item.detailUrl.isBlank()) return
+        try {
+            val iDir = itemsDir(context).apply { if (!exists()) mkdirs() }
+            val key = canonicalVideoKey(item)
+            if (key.isEmpty()) return
+            writeVideoItem(iDir, sha256Hex(key), item, forceReplaceMeta = true)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun getStats(context: Context): CatalogCacheStats {
         var qCount = 0
         var vCount = 0
@@ -225,6 +249,7 @@ object NativeCatalogCache {
     fun clearAll(context: Context): Int {
         var deleted = 0
         try {
+            NativeMetaPrefetcher.clearMemoryCache()
             listOf(queriesDir(context), itemsDir(context)).forEach { dir ->
                 dir.listFiles()?.forEach { f ->
                     if (f.isFile && f.delete()) deleted++
@@ -268,18 +293,51 @@ object NativeCatalogCache {
                 engineTag = o.optString("engineTag", "CMS"),
                 posterFallbacks = fallbacks,
                 releaseDate = o.optString("releaseDate", ""),
+                extraMeta = NativeVodMetaEngine.parseFieldsJson(o.optString("extraMetaJson", "")),
+                metaEnrichedAtMs = o.optLong("metaEnrichedAtMs", 0L),
             )
         } catch (_: Throwable) {
             null
         }
     }
 
-    private fun writeVideoItem(iDir: File, keyHash: String, item: NativeVodSearchItem) {
+    private fun writeVideoItem(
+        iDir: File,
+        keyHash: String,
+        item: NativeVodSearchItem,
+        forceReplaceMeta: Boolean = false,
+    ) {
         val f = File(iDir, "$keyHash.json")
-        // Preserve already-recovered non-empty poster if incoming item has blank poster
-        val existingPoster = if (item.posterUrl.isBlank() && f.isFile) {
-            try { JSONObject(f.readText(Charsets.UTF_8)).optString("posterUrl", "") } catch (_: Throwable) { "" }
-        } else ""
+        val existingObj: JSONObject? = if (f.isFile) {
+            try { JSONObject(f.readText(Charsets.UTF_8)) } catch (_: Throwable) { null }
+        } else null
+        val existingPoster = existingObj?.optString("posterUrl", "").orEmpty()
+        val existingPlot = existingObj?.optString("plot", "").orEmpty()
+        val existingDirector = existingObj?.optString("director", "").orEmpty()
+        val existingActors = existingObj?.optString("actors", "").orEmpty()
+        val existingRelease = existingObj?.optString("releaseDate", "").orEmpty()
+        val existingExtraMetaJson = existingObj?.optString("extraMetaJson", "").orEmpty()
+        val existingEnrichedAt = existingObj?.optLong("metaEnrichedAtMs", 0L) ?: 0L
+        val existingPlayLinesJson = existingObj?.optString("playLinesJson", "").orEmpty()
+
+        val incomingPlayLinesJson = NativeStore.buildPlayLinesJson(item.playLines)
+        val mergedPlayLinesJson = if (!forceReplaceMeta && item.playLines.isEmpty() && existingPlayLinesJson.length > 4) {
+            existingPlayLinesJson
+        } else {
+            incomingPlayLinesJson
+        }
+        val incomingExtraMetaJson = NativeVodMetaEngine.buildFieldsJson(item.extraMeta)
+        val mergedExtraMetaJson = if (forceReplaceMeta || incomingExtraMetaJson.isNotEmpty()) {
+            incomingExtraMetaJson
+        } else {
+            existingExtraMetaJson
+        }
+        val mergedEnrichedAt = if (forceReplaceMeta && item.metaEnrichedAtMs > 0L) {
+            item.metaEnrichedAtMs
+        } else {
+            maxOf(item.metaEnrichedAtMs.coerceAtLeast(0L), existingEnrichedAt)
+        }
+
         val fbArr = JSONArray()
         for (u in item.posterFallbacks.take(6)) fbArr.put(u)
         val obj = JSONObject().apply {
@@ -290,17 +348,19 @@ object NativeCatalogCache {
             put("typeName", item.typeName)
             put("year", item.year)
             put("area", item.area)
-            put("playLinesJson", NativeStore.buildPlayLinesJson(item.playLines))
+            put("playLinesJson", mergedPlayLinesJson)
             put("sourceSiteName", item.sourceSiteName)
             put("sourceBaseUrl", item.sourceBaseUrl)
             put("score", item.score)
-            put("director", item.director)
-            put("actors", item.actors)
-            put("plot", item.plot)
+            put("director", item.director.ifBlank { existingDirector })
+            put("actors", item.actors.ifBlank { existingActors })
+            put("plot", item.plot.ifBlank { existingPlot })
             put("detailUrl", item.detailUrl)
             put("engineTag", item.engineTag)
             put("posterFallbacks", fbArr)
-            put("releaseDate", item.releaseDate)
+            put("releaseDate", item.releaseDate.ifBlank { existingRelease })
+            if (mergedExtraMetaJson.isNotEmpty()) put("extraMetaJson", mergedExtraMetaJson)
+            if (mergedEnrichedAt > 0L) put("metaEnrichedAtMs", mergedEnrichedAt)
             put("updatedAtMs", System.currentTimeMillis())
         }
         writeTextAtomic(f, obj.toString())

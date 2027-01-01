@@ -9830,6 +9830,27 @@ private fun NativeVodSearchDialog(
                         maxDimPx = decodeDimForLayout,
                     )
                 }
+                // Stream-prefetch structured metadata (Director, Studio, Label, Cast, Genre, Runtime, Quality)
+                val metaStart = (startIdx - 4).coerceAtLeast(0)
+                val metaEnd = (startIdx + preloadCount.coerceAtMost(8)).coerceAtMost(visibleResultItems.size)
+                if (metaStart < metaEnd) {
+                    val metaSlice = visibleResultItems.subList(metaStart, metaEnd).map { vod ->
+                        val vodProxy = globalProxyEnabled || (site?.useProxy ?: (proxyByBaseUrl[vod.sourceBaseUrl] == true))
+                        vod to vodProxy
+                    }
+                    NativeMetaPrefetcher.prefetch(
+                        context = context,
+                        items = metaSlice,
+                        onItemEnriched = { enriched ->
+                            scope.launch(Dispatchers.Main) {
+                                val enrichedKey = NativeCatalogCache.canonicalVideoKey(enriched)
+                                resultItems = resultItems.map { cur ->
+                                    if (NativeCatalogCache.canonicalVideoKey(cur) == enrichedKey) enriched else cur
+                                }
+                            }
+                        },
+                    )
+                }
             }
     }
 
@@ -11039,7 +11060,13 @@ private fun NativeVodDetailDialog(
     onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode, List<NativeVodEpisode>, Int) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var item by remember(initialItem.id, initialItem.sourceBaseUrl) { mutableStateOf(initialItem) }
+    val context = LocalContext.current
+    val initialCached = remember(initialItem.id, initialItem.detailUrl) {
+        if (initialItem.detailUrl.isNotBlank()) {
+            NativeMetaPrefetcher.getCachedItem(context, initialItem.detailUrl) ?: initialItem
+        } else initialItem
+    }
+    var item by remember(initialItem.id, initialItem.sourceBaseUrl) { mutableStateOf(initialCached) }
     var isEnriching by remember(initialItem.id) { mutableStateOf(false) }
     var selectedLineIndex by remember(initialItem.id) { mutableStateOf(0) }
     var reverseOrder by remember(initialItem.id) { mutableStateOf(false) }
@@ -11048,11 +11075,11 @@ private fun NativeVodDetailDialog(
     var streamVerifyRes by remember(initialItem.id) { mutableStateOf<NativeStreamVerifyResult?>(null) }
 
     LaunchedEffect(initialItem.id, initialItem.detailUrl) {
-        if (initialItem.detailUrl.isNotBlank() && (initialItem.playLines.isEmpty() || initialItem.plot.isBlank())) {
+        if (initialItem.detailUrl.isNotBlank() && (item.playLines.isEmpty() || item.plot.isBlank() || item.extraMeta.isEmpty())) {
             isEnriching = true
             try {
                 val enriched = withContext(Dispatchers.IO) {
-                    NativeStore.fetchVodItemDetail(initialItem, useProxy)
+                    NativeStore.fetchVodItemDetail(item, useProxy, context)
                 }
                 item = enriched
             } finally {
@@ -11201,12 +11228,19 @@ private fun NativeVodDetailDialog(
             ) {
                 if (isEnriching) {
                     Text(
-                        text = "正在拉取详情页元数据、选集与自动解密流...",
+                        text = "正在极速拉取详情元数据、选集与自动解密流...",
                         fontSize = 11.sp,
                         color = StreamForgeLightColors.Blue700,
                     )
                 }
-                if (item.director.isNotBlank()) {
+                NativeVodExtraMetaSection(
+                    item = item,
+                    onItemUpdated = { updated -> item = updated },
+                    onCopyText = { text -> onCopyStreamUrl(text) },
+                )
+                val hasMetaDirector = item.extraMeta.any { NativeVodMetaEngine.normalizeKey(it.rawKey) == "director" }
+                val hasMetaCast = item.extraMeta.any { NativeVodMetaEngine.normalizeKey(it.rawKey) == "cast" }
+                if (!hasMetaDirector && item.director.isNotBlank()) {
                     Text(
                         text = "导演：${item.director}",
                         fontSize = 11.sp,
@@ -11215,7 +11249,7 @@ private fun NativeVodDetailDialog(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (item.actors.isNotBlank()) {
+                if (!hasMetaCast && item.actors.isNotBlank()) {
                     Text(
                         text = "主演：${item.actors}",
                         fontSize = 11.sp,

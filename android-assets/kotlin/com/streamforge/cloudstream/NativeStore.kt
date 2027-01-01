@@ -225,6 +225,8 @@ data class NativeVodSearchItem(
     val engineTag: String = "CMS",
     val posterFallbacks: List<String> = emptyList(),
     val releaseDate: String = "",
+    val extraMeta: List<NativeMetaField> = emptyList(),
+    val metaEnrichedAtMs: Long = 0L,
 )
 
 data class NativeVodCategory(
@@ -4117,6 +4119,10 @@ object NativeStore {
             }
             put("nativeFavorites", favArr)
             put("nativePlayerPrefs", prefsObj)
+            val metaProfilesObj = NativeVodMetaEngine.exportProfilesJsonObject(context)
+            if (metaProfilesObj.length() > 0) {
+                put("siteMetaProfiles", metaProfilesObj)
+            }
         }.toString(2)
     }
 
@@ -4372,11 +4378,17 @@ object NativeStore {
                     }
                 }
 
+                var importedMetaProfiles = 0
+                val metaProfilesObj = root.optJSONObject("siteMetaProfiles")
+                if (metaProfilesObj != null && metaProfilesObj.length() > 0) {
+                    importedMetaProfiles += NativeVodMetaEngine.importProfilesJsonObject(context, metaProfilesObj)
+                }
+
                 cachedSnapshot = null
                 if (importedRepos > 0) {
                     refreshProxyDirectHostsIfEnabled(context, loadSnapshot(context, forceReload = true).workspaces)
                 }
-                if (importedRepos == 0 && importedMemories == 0 && importedHistory == 0 && importedFavorites == 0 && !importedPrefs) {
+                if (importedRepos == 0 && importedMemories == 0 && importedHistory == 0 && importedFavorites == 0 && !importedPrefs && importedMetaProfiles == 0) {
                     return Result.failure(IllegalArgumentException("未在文件中识别到有效的仓库、记忆库、收藏或观看历史数据"))
                 }
                 val parts = mutableListOf<String>()
@@ -4384,6 +4396,7 @@ object NativeStore {
                 if (importedMemories > 0) parts.add("$importedMemories 条记忆")
                 if (importedHistory > 0) parts.add("$importedHistory 条历史")
                 if (importedFavorites > 0) parts.add("$importedFavorites 部收藏")
+                if (importedMetaProfiles > 0) parts.add("$importedMetaProfiles 站分类记忆")
                 if (importedPrefs) parts.add("播放偏好")
                 Result.success("已导入 " + parts.joinToString("、"))
             } catch (t: Throwable) {
@@ -11672,9 +11685,15 @@ class $className : MainAPI() {
     }
 
     /**
-     * Fetches detail page for HTML/SSR items (or enriches plot/episodes) and auto-decrypts embedded streams.
+     * Fast metadata & detail fetcher used by both streaming background prefetch and detail dialog.
+     * When allowWebViewRelay=false, anti-bot pages return metaEnrichedAtMs=-1L so prefetcher backs off cleanly.
      */
-    fun fetchVodItemDetail(item: NativeVodSearchItem, useProxy: Boolean): NativeVodSearchItem {
+    fun fetchVodItemDetailFast(
+        item: NativeVodSearchItem,
+        useProxy: Boolean,
+        context: Context? = null,
+        allowWebViewRelay: Boolean = false,
+    ): NativeVodSearchItem {
         val target = item.detailUrl.trim()
         if (target.isEmpty() || (!target.startsWith("http://", ignoreCase = true) && !target.startsWith("https://", ignoreCase = true))) {
             return item
@@ -11685,13 +11704,14 @@ class $className : MainAPI() {
             var html = ""
             var finalUrl = target
             var needRelay = false
+            val maxRead = if (allowWebViewRelay) 600_000 else 200_000
             try {
                 val activeConn = ProxyRouter.openConnection(URL(target), useProxy)
                 conn = activeConn
                 activeConn.requestMethod = "GET"
                 activeConn.instanceFollowRedirects = true
-                activeConn.connectTimeout = 4500
-                activeConn.readTimeout = 6000
+                activeConn.connectTimeout = if (allowWebViewRelay) 4500 else 3200
+                activeConn.readTimeout = if (allowWebViewRelay) 6000 else 4200
                 applyBrowserSearchHeaders(
                     conn = activeConn,
                     targetUrl = target,
@@ -11700,7 +11720,7 @@ class $className : MainAPI() {
                 )
                 val code = activeConn.responseCode
                 if (code in 200..299) {
-                    val body = readBoundedDecoded(activeConn.inputStream ?: return item, 600_000, activeConn.contentType)
+                    val body = readBoundedDecoded(activeConn.inputStream ?: return item, maxRead, activeConn.contentType)
                     if (looksLikeAntiBotBody(body, code) || isSpaShellHtml(body)) {
                         needRelay = true
                     } else {
@@ -11720,6 +11740,9 @@ class $className : MainAPI() {
             }
 
             if (needRelay) {
+                if (!allowWebViewRelay) {
+                    return item.copy(metaEnrichedAtMs = -1L)
+                }
                 val relayRes = fetchHtmlViaWebViewRelay(target, origin, timeoutMs = 9_500)
                 if (relayRes != null && relayRes.first in 200..299 && relayRes.second.length >= 120) {
                     if (looksLikeAntiBotBody(relayRes.second, relayRes.first)) {
@@ -11743,7 +11766,7 @@ class $className : MainAPI() {
 
             val newLines = ArrayList<NativeVodPlayLine>(item.playLines)
             val directStreams = extractEmbeddedStreamsFromHtml(html, finalUrl)
-            if (directStreams.isNotEmpty()) {
+            if (directStreams.isNotEmpty() && newLines.none { it.lineName == "自动解密直链" }) {
                 val eps = directStreams.mapIndexed { idx, u ->
                     NativeVodEpisode(
                         name = if (directStreams.size == 1) "直链播放" else "直链 ${idx + 1}",
@@ -11752,7 +11775,7 @@ class $className : MainAPI() {
                     )
                 }
                 newLines.add(0, NativeVodPlayLine("自动解密直链", eps, hasDirectStream = true))
-            } else {
+            } else if (allowWebViewRelay && newLines.isEmpty()) {
                 val dynCfg = detectDynamicPlayerConfig(html)
                 if (dynCfg != null) {
                     val dynEps = executeDynamicPlayerConfig(html, finalUrl, dynCfg, useProxy)
@@ -11763,31 +11786,33 @@ class $className : MainAPI() {
             }
 
             // Parse HTML episode links (/vodplay/, /play/, /watch/, 第N集)
-            val epLinks = ArrayList<NativeVodEpisode>()
-            val seenEpUrls = HashSet<String>()
-            HTML_ANCHOR_REGEX.findAll(html).forEach { m ->
-                if (epLinks.size >= 80) return@forEach
-                val attrs = m.groupValues[1]
-                val inner = m.groupValues[2]
-                val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
-                val low = href.lowercase(Locale.US)
-                val label = stripHtmlTagsCompact(inner, 32)
-                val looksLikeEp = low.contains("/vodplay/") || low.contains("/play/") || low.contains("/watch/") ||
-                    label.startsWith("第") || label.contains("集") || label.equals("HD", ignoreCase = true) || label.contains("正片")
-                if (!looksLikeEp || label.isEmpty()) return@forEach
-                val abs = resolveRelativeHttpUrl(finalUrl, href)
-                if (abs.isNotEmpty() && seenEpUrls.add(abs)) {
-                    epLinks.add(NativeVodEpisode(label, abs, isHlsStreamUrl(abs)))
+            if (newLines.none { it.lineName.startsWith("网页选集") }) {
+                val epLinks = ArrayList<NativeVodEpisode>()
+                val seenEpUrls = HashSet<String>()
+                HTML_ANCHOR_REGEX.findAll(html).forEach { m ->
+                    if (epLinks.size >= 80) return@forEach
+                    val attrs = m.groupValues[1]
+                    val inner = m.groupValues[2]
+                    val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
+                    val low = href.lowercase(Locale.US)
+                    val label = stripHtmlTagsCompact(inner, 32)
+                    val looksLikeEp = low.contains("/vodplay/") || low.contains("/play/") || low.contains("/watch/") ||
+                        label.startsWith("第") || label.contains("集") || label.equals("HD", ignoreCase = true) || label.contains("正片")
+                    if (!looksLikeEp || label.isEmpty()) return@forEach
+                    val abs = resolveRelativeHttpUrl(finalUrl, href)
+                    if (abs.isNotEmpty() && seenEpUrls.add(abs)) {
+                        epLinks.add(NativeVodEpisode(label, abs, isHlsStreamUrl(abs)))
+                    }
                 }
-            }
-            if (epLinks.isNotEmpty()) {
-                newLines.add(
-                    NativeVodPlayLine(
-                        lineName = "网页选集（点播自动解密）",
-                        episodes = epLinks,
-                        hasDirectStream = epLinks.any { isDirectMediaUrl(it.url) },
+                if (epLinks.isNotEmpty()) {
+                    newLines.add(
+                        NativeVodPlayLine(
+                            lineName = "网页选集（点播自动解密）",
+                            episodes = epLinks,
+                            hasDirectStream = epLinks.any { isDirectMediaUrl(it.url) },
+                        )
                     )
-                )
+                }
             }
 
             val primaryPoster = item.posterUrl.ifBlank { ssrEnrich?.posterUrl ?: metaImg }
@@ -11802,9 +11827,14 @@ class $className : MainAPI() {
                     ?: Regex("(?:发行(?:日期|时间)?|上映(?:日期|时间)?|配信開始日|配信日|Release\\s*Date)\\s*[:：]?\\s*(?:</[^>]+>\\s*)*([0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?)", RegexOption.IGNORE_CASE)
                         .find(html)?.groupValues?.getOrNull(1)?.trim()
                     ?: ""
-            item.copy(
+
+            val siteProfile = context?.let {
+                NativeVodMetaEngine.getProfile(it, finalUrl.ifBlank { item.sourceBaseUrl })
+            }
+            val mergedPlot = item.plot.ifBlank { ssrEnrich?.plot ?: metaDesc }
+            val baseMerged = item.copy(
                 posterUrl = primaryPoster,
-                plot = item.plot.ifBlank { ssrEnrich?.plot ?: metaDesc },
+                plot = mergedPlot,
                 director = item.director.ifBlank { ssrEnrich?.director ?: "" },
                 actors = item.actors.ifBlank { ssrEnrich?.actors ?: "" },
                 score = item.score.ifBlank { ssrEnrich?.score ?: "" },
@@ -11813,11 +11843,47 @@ class $className : MainAPI() {
                 posterFallbacks = if (fallbackPosters.isNotEmpty()) fallbackPosters else item.posterFallbacks,
                 releaseDate = item.releaseDate.ifBlank { extractedReleaseDate.take(24) },
             )
+            val extractedMeta = NativeVodMetaEngine.extractStructuredMetadata(
+                html = html,
+                pageUrl = finalUrl,
+                profile = siteProfile,
+                existingItem = baseMerged,
+                metaDesc = metaDesc,
+            )
+            val enriched = baseMerged.copy(
+                director = baseMerged.director.ifBlank { extractedMeta.firstOrNull { it.rawKey == "director" }?.value.orEmpty() },
+                actors = baseMerged.actors.ifBlank { extractedMeta.firstOrNull { it.rawKey == "cast" }?.value.orEmpty() },
+                area = baseMerged.area.ifBlank { extractedMeta.firstOrNull { it.rawKey == "area" }?.value.orEmpty() },
+                score = baseMerged.score.ifBlank { extractedMeta.firstOrNull { it.rawKey == "score" }?.value.orEmpty() },
+                releaseDate = baseMerged.releaseDate.ifBlank { extractedMeta.firstOrNull { it.rawKey == "release" }?.value.orEmpty() },
+                extraMeta = extractedMeta,
+                metaEnrichedAtMs = System.currentTimeMillis(),
+            )
+            if (context != null) {
+                NativeMetaPrefetcher.putCachedItem(context, enriched)
+            }
+            enriched
         } catch (_: Throwable) {
             item
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}
         }
+    }
+
+    /**
+     * Fetches detail page for HTML/SSR items (or enriches plot/metadata/episodes) and auto-decrypts embedded streams.
+     */
+    fun fetchVodItemDetail(
+        item: NativeVodSearchItem,
+        useProxy: Boolean,
+        context: Context? = null,
+    ): NativeVodSearchItem {
+        return fetchVodItemDetailFast(
+            item = item,
+            useProxy = useProxy,
+            context = context,
+            allowWebViewRelay = true,
+        )
     }
 
     /**
@@ -12848,6 +12914,10 @@ class $className : MainAPI() {
                 )
             }
         }
+        if (sel.workspaces || sel.memory) {
+            val mpObj = NativeVodMetaEngine.exportProfilesJsonObject(context)
+            if (mpObj.length() > 0) root.put("siteMetaProfiles", mpObj)
+        }
         return root.toString(2)
     }
 
@@ -12876,6 +12946,9 @@ class $className : MainAPI() {
                 if (sel.memory) {
                     if (src.has("memoryRecords")) put("memoryRecords", src.opt("memoryRecords"))
                     else if (src.has("records")) put("memoryRecords", src.opt("records"))
+                }
+                if ((sel.workspaces || sel.memory) && src.has("siteMetaProfiles")) {
+                    put("siteMetaProfiles", src.opt("siteMetaProfiles"))
                 }
                 if (sel.favorites && src.has("nativeFavorites")) put("nativeFavorites", src.opt("nativeFavorites"))
                 if (sel.playerPrefs) {
