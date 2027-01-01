@@ -11391,7 +11391,11 @@ private fun NativeVodDetailDialog(
                                                                 "${fail.message} · 可点「原页」重新嗅探"
                                                             },
                                                         )
-                                                    } ?: NativeStreamVerifyResult(ok = false, message = "未找到可校验直链")
+                                                    } ?: NativeStreamVerifyResult(
+                                                        ok = false,
+                                                        streamUrl = firstEp.url,
+                                                        message = "未找到可校验直链",
+                                                    )
                                                 }
                                                 streamVerifyRes = res
                                             } finally {
