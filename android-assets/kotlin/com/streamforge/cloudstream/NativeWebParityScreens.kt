@@ -74,6 +74,8 @@ internal fun NativeGitHubDeviceAuthCard(
     useProxy: Boolean,
     authTick: Int,
     onAuthStateChanged: () -> Unit,
+    reauthTriggerTick: Int = 0,
+    invalidatedTick: Int = 0,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -96,6 +98,11 @@ internal fun NativeGitHubDeviceAuthCard(
             }
         )
     }
+    var tokenInvalidated by remember(authTick) { mutableStateOf(false) }
+    var tokenKindLabel by remember(authTick) {
+        val tok = saved["token"].orEmpty()
+        mutableStateOf(if (tok.isNotBlank()) NativeGitHubDirectPublisherEngine.formatTokenKindLabel(context, tok) else "")
+    }
 
     var authBusy by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
@@ -105,32 +112,12 @@ internal fun NativeGitHubDeviceAuthCard(
     var deviceIntervalSec by remember { mutableIntStateOf(5) }
     var copiedCleanCode by remember { mutableStateOf(false) }
 
-    // If a token exists without cached login, verify it once quietly
-    LaunchedEffect(authTick) {
-        val existingTok = saved["token"].orEmpty()
-        val existingLogin = saved["userLogin"].orEmpty()
-        if (existingTok.isNotBlank() && existingLogin.isBlank()) {
-            val res = withContext(Dispatchers.IO) {
-                NativeGitHubDirectPublisherEngine.verifyGitHubToken(existingTok, useProxy)
-            }
-            res.onSuccess { user ->
-                verifiedUser = user
-                withContext(Dispatchers.IO) {
-                    NativeGitHubDirectPublisherEngine.saveSession(
-                        context = context,
-                        userLogin = user.login,
-                        userName = user.name,
-                    )
-                }
-            }
-        }
-    }
-
     fun persistAuthorizedSession(
         accessToken: String,
         refreshToken: String,
         expiresInSec: Int,
         user: NativeGitHubUser,
+        clearExpiryAndRefresh: Boolean = false,
     ) {
         val cleanClient = clientId.trim()
         NativeGitHubDirectPublisherEngine.saveSession(
@@ -141,6 +128,7 @@ internal fun NativeGitHubDeviceAuthCard(
             expiresInSec = expiresInSec,
             userLogin = user.login,
             userName = user.name,
+            clearExpiryAndRefresh = clearExpiryAndRefresh,
         )
         val existingSync = NativeStore.getGitHubSyncConfig(context)
         val defaultSlug = existingSync.repoSlug.ifBlank { "${user.login}/cloudstream-forge-cloud-sync" }
@@ -161,6 +149,116 @@ internal fun NativeGitHubDeviceAuthCard(
         } catch (_: Throwable) {
             Toast.makeText(context, "无法拉起系统浏览器，请手动访问 $url", Toast.LENGTH_LONG).show()
         }
+    }
+
+    fun startDeviceFlowAction() {
+        val cleanId = clientId.trim()
+        if (cleanId.isEmpty()) {
+            showClientIdEditor = true
+            showPatFallback = true
+            authError = "请先填写 GitHub OAuth App Client ID（例如 Ov23...）以获取 8 位授权码，或直接点击「一键去 GitHub 生成 PAT 令牌」。"
+            Toast.makeText(context, "未配置 Client ID，可填写后获取 8 位码或直接生成 PAT", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (authBusy) return
+        authBusy = true
+        authError = null
+        copiedCleanCode = false
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                NativeGitHubDirectPublisherEngine.saveSession(context, clientId = cleanId)
+                NativeGitHubDirectPublisherEngine.startGitHubDeviceFlow(cleanId, useProxy)
+            }
+            authBusy = false
+            res.onSuccess { sess ->
+                verifiedUser = null
+                deviceSession = sess
+                devicePollMsg = "已生成 8 位授权码，请点击「打开 GitHub 自动填码」完成确认"
+                copyPlainText(context, "8位授权码", sess.cleanCode)
+                copiedCleanCode = true
+            }.onFailure { err ->
+                authError = err.message ?: "获取 8 位授权码失败"
+            }
+        }
+    }
+
+    // Quietly refresh expiring OAuth token & verify token validity (never wipe session on transient network error)
+    LaunchedEffect(authTick) {
+        val existingTok = saved["token"].orEmpty()
+        if (existingTok.isBlank()) {
+            tokenInvalidated = false
+            tokenKindLabel = ""
+            return@LaunchedEffect
+        }
+        val activeTok = withContext(Dispatchers.IO) {
+            NativeGitHubDirectPublisherEngine.ensureFreshSessionToken(context, existingTok, useProxy, forceRefresh = false)
+        }
+        val res = withContext(Dispatchers.IO) {
+            NativeGitHubDirectPublisherEngine.verifyGitHubToken(activeTok, useProxy)
+        }
+        res.onSuccess { user ->
+            verifiedUser = user
+            tokenInvalidated = false
+            if (authError?.contains("401") == true || authError?.contains("失效") == true) {
+                authError = null
+            }
+            withContext(Dispatchers.IO) {
+                NativeGitHubDirectPublisherEngine.saveSession(
+                    context = context,
+                    userLogin = user.login,
+                    userName = user.name,
+                )
+            }
+            tokenKindLabel = NativeGitHubDirectPublisherEngine.formatTokenKindLabel(context, activeTok)
+        }.onFailure { err ->
+            val msg = err.message.orEmpty()
+            if (msg.contains("401") || msg.contains("无效") || msg.contains("过期")) {
+                var recovered = false
+                if (withContext(Dispatchers.IO) { NativeGitHubDirectPublisherEngine.hasRefreshCredentials(context, activeTok) }) {
+                    val refreshedTok = withContext(Dispatchers.IO) {
+                        NativeGitHubDirectPublisherEngine.ensureFreshSessionToken(context, activeTok, useProxy, forceRefresh = true)
+                    }
+                    if (refreshedTok.isNotBlank() && refreshedTok != activeTok) {
+                        val retryRes = withContext(Dispatchers.IO) {
+                            NativeGitHubDirectPublisherEngine.verifyGitHubToken(refreshedTok, useProxy)
+                        }
+                        retryRes.onSuccess { u ->
+                            verifiedUser = u
+                            tokenInvalidated = false
+                            authError = null
+                            tokenKindLabel = NativeGitHubDirectPublisherEngine.formatTokenKindLabel(context, refreshedTok)
+                            onAuthStateChanged()
+                            recovered = true
+                        }
+                    }
+                }
+                if (!recovered) {
+                    verifiedUser = null
+                    tokenInvalidated = true
+                    showPatFallback = true
+                    tokenKindLabel = ""
+                    authError = "当前 GitHub 登录令牌已失效 (HTTP 401)。请直接点击下方「获取 8 位授权码登录」，或一键生成并粘贴新的 PAT 令牌。"
+                }
+            }
+        }
+    }
+
+    // Immediate invalidation signal from Cloud Sync V2 when it hits HTTP 401
+    LaunchedEffect(invalidatedTick) {
+        if (invalidatedTick <= 0) return@LaunchedEffect
+        verifiedUser = null
+        tokenInvalidated = true
+        showPatFallback = true
+        tokenKindLabel = ""
+        authError = "云同步检测到当前 GitHub 令牌已失效 (HTTP 401)。请重新获取 8 位授权码登录，或一键生成 PAT 令牌替换。"
+    }
+
+    // One-tap jump from Cloud Sync V2 card: immediately generate fresh 8-digit code when clientId exists
+    LaunchedEffect(reauthTriggerTick) {
+        if (reauthTriggerTick <= 0) return@LaunchedEffect
+        verifiedUser = null
+        authError = null
+        startDeviceFlowAction()
     }
 
     // Live 8-digit Device Flow countdown & auto-poll loop
@@ -188,6 +286,7 @@ internal fun NativeGitHubDeviceAuthCard(
                     }
                     is NativeDeviceFlowPollResult.Authorized -> {
                         verifiedUser = res.user
+                        tokenInvalidated = false
                         deviceSession = null
                         devicePollMsg = null
                         authError = null
@@ -197,8 +296,10 @@ internal fun NativeGitHubDeviceAuthCard(
                                 refreshToken = res.refreshToken,
                                 expiresInSec = res.expiresInSec,
                                 user = res.user,
+                                clearExpiryAndRefresh = false,
                             )
                         }
+                        tokenKindLabel = NativeGitHubDirectPublisherEngine.formatTokenKindLabel(context, res.accessToken)
                         onAuthStateChanged()
                         Toast.makeText(context, "GitHub 授权登录成功：@${res.user.login}", Toast.LENGTH_SHORT).show()
                         break
@@ -218,7 +319,11 @@ internal fun NativeGitHubDeviceAuthCard(
         color = StreamForgeLightColors.White,
         border = BorderStroke(
             1.dp,
-            if (verifiedUser != null) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Blue200,
+            when {
+                verifiedUser != null -> StreamForgeLightColors.Emerald200
+                tokenInvalidated -> StreamForgeLightColors.Rose200
+                else -> StreamForgeLightColors.Blue200
+            },
         ),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
@@ -238,9 +343,17 @@ internal fun NativeGitHubDeviceAuthCard(
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(
-                        imageVector = if (verifiedUser != null) StreamForgeIcons.CheckCircle else StreamForgeIcons.Globe,
+                        imageVector = when {
+                            verifiedUser != null -> StreamForgeIcons.CheckCircle
+                            tokenInvalidated -> StreamForgeIcons.AlertTriangle
+                            else -> StreamForgeIcons.Globe
+                        },
                         contentDescription = null,
-                        tint = if (verifiedUser != null) StreamForgeLightColors.Emerald600 else StreamForgeLightColors.Blue600,
+                        tint = when {
+                            verifiedUser != null -> StreamForgeLightColors.Emerald600
+                            tokenInvalidated -> StreamForgeLightColors.Rose600
+                            else -> StreamForgeLightColors.Blue600
+                        },
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
@@ -250,35 +363,57 @@ internal fun NativeGitHubDeviceAuthCard(
                         color = StreamForgeLightColors.Slate900,
                     )
                     SmallTag(
-                        text = if (verifiedUser != null) "已连接" else "8 位码免密",
-                        bg = if (verifiedUser != null) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Blue50,
-                        fg = if (verifiedUser != null) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Blue700,
-                        border = if (verifiedUser != null) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Blue200,
+                        text = when {
+                            verifiedUser != null -> "已连接"
+                            tokenInvalidated -> "已失效需重登"
+                            else -> "8 位码免密"
+                        },
+                        bg = when {
+                            verifiedUser != null -> StreamForgeLightColors.Emerald50
+                            tokenInvalidated -> StreamForgeLightColors.Rose50
+                            else -> StreamForgeLightColors.Blue50
+                        },
+                        fg = when {
+                            verifiedUser != null -> StreamForgeLightColors.Emerald700
+                            tokenInvalidated -> StreamForgeLightColors.Rose700
+                            else -> StreamForgeLightColors.Blue700
+                        },
+                        border = when {
+                            verifiedUser != null -> StreamForgeLightColors.Emerald200
+                            tokenInvalidated -> StreamForgeLightColors.Rose200
+                            else -> StreamForgeLightColors.Blue200
+                        },
                     )
                 }
                 if (verifiedUser != null) {
-                    Text(
-                        text = "断开登录",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = StreamForgeLightColors.Rose600,
-                        modifier = Modifier.clickable {
-                            verifiedUser = null
-                            deviceSession = null
-                            devicePollMsg = null
-                            authError = null
-                            NativeGitHubDirectPublisherEngine.clearSessionToken(context)
-                            val cfg = NativeStore.getGitHubSyncConfig(context)
-                            NativeStore.saveGitHubSyncConfig(
-                                context = context,
-                                rawToken = "",
-                                rawRepoSlug = cfg.repoSlug,
-                                rawBranch = cfg.branch.ifBlank { "main" },
-                            )
-                            onAuthStateChanged()
-                            Toast.makeText(context, "已断开 GitHub 登录", Toast.LENGTH_SHORT).show()
-                        },
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "重新授权",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Blue700,
+                            modifier = Modifier.clickable {
+                                startDeviceFlowAction()
+                            },
+                        )
+                        Text(
+                            text = "断开登录",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Rose600,
+                            modifier = Modifier.clickable {
+                                verifiedUser = null
+                                tokenInvalidated = false
+                                tokenKindLabel = ""
+                                deviceSession = null
+                                devicePollMsg = null
+                                authError = null
+                                NativeStore.clearGitHubToken(context)
+                                onAuthStateChanged()
+                                Toast.makeText(context, "已断开 GitHub 登录", Toast.LENGTH_SHORT).show()
+                            },
+                        )
+                    }
                 }
             }
 
@@ -304,6 +439,14 @@ internal fun NativeGitHubDeviceAuthCard(
                                 fontWeight = FontWeight.SemiBold,
                                 color = StreamForgeLightColors.Emerald700,
                             )
+                            if (tokenKindLabel.isNotBlank()) {
+                                Text(
+                                    text = tokenKindLabel,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Emerald700,
+                                )
+                            }
                             Text(
                                 text = "已自动同步至云同步与插件源仓发布，点击下方卡片即可一键推送/拉取。",
                                 fontSize = 10.5.sp,
@@ -328,9 +471,9 @@ internal fun NativeGitHubDeviceAuthCard(
                     else -> NativeGitHubDirectPublisherEngine.OAUTH_APPS_URL
                 }
                 val quickWay1Label = when {
-                    quickDevice != null -> "方式 1：一键打开 GitHub 填码授权"
-                    hasClientIdNow -> "方式 1：一键打开 GitHub 授权页"
-                    else -> "方式 1：一键去 GitHub 获取 Client ID"
+                    quickDevice != null -> "方式 1：打开 GitHub 填码授权"
+                    hasClientIdNow -> "方式 1：一键获取 8 位授权码"
+                    else -> "方式 1：去 GitHub 获取 Client ID"
                 }
                 Surface(
                     color = StreamForgeLightColors.Slate50,
@@ -354,11 +497,19 @@ internal fun NativeGitHubDeviceAuthCard(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    if (quickDevice != null) {
-                                        copyPlainText(context, "8位授权码", quickDevice.cleanCode)
-                                        copiedCleanCode = true
+                                    when {
+                                        quickDevice != null -> {
+                                            copyPlainText(context, "8位授权码", quickDevice.cleanCode)
+                                            copiedCleanCode = true
+                                            openExternalUrl(quickWay1Href)
+                                        }
+                                        hasClientIdNow -> {
+                                            startDeviceFlowAction()
+                                        }
+                                        else -> {
+                                            openExternalUrl(quickWay1Href)
+                                        }
                                     }
-                                    openExternalUrl(quickWay1Href)
                                 },
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
@@ -611,32 +762,7 @@ internal fun NativeGitHubDeviceAuthCard(
                     ) {
                         Button(
                             enabled = !authBusy,
-                            onClick = {
-                                val cleanId = clientId.trim()
-                                if (cleanId.isEmpty()) {
-                                    showClientIdEditor = true
-                                    authError = "请先填写 GitHub OAuth App 的 Client ID（例如 Ov23...，无需填写 Client Secret）"
-                                    return@Button
-                                }
-                                authBusy = true
-                                authError = null
-                                copiedCleanCode = false
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        NativeGitHubDirectPublisherEngine.saveSession(context, clientId = cleanId)
-                                        NativeGitHubDirectPublisherEngine.startGitHubDeviceFlow(cleanId, useProxy)
-                                    }
-                                    authBusy = false
-                                    res.onSuccess { sess ->
-                                        deviceSession = sess
-                                        devicePollMsg = "已生成 8 位授权码，请点击「打开 GitHub 自动填码」完成确认"
-                                        copyPlainText(context, "8位授权码", sess.cleanCode)
-                                        copiedCleanCode = true
-                                    }.onFailure { err ->
-                                        authError = err.message ?: "获取 8 位授权码失败"
-                                    }
-                                }
-                            },
+                            onClick = { startDeviceFlowAction() },
                             colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
                             shape = RoundedCornerShape(9.dp),
                             modifier = Modifier.height(40.dp),
@@ -770,6 +896,7 @@ internal fun NativeGitHubDeviceAuthCard(
                                             authBusy = false
                                             res.onSuccess { u ->
                                                 verifiedUser = u
+                                                tokenInvalidated = false
                                                 tokenInput = ""
                                                 withContext(Dispatchers.IO) {
                                                     persistAuthorizedSession(
@@ -777,8 +904,10 @@ internal fun NativeGitHubDeviceAuthCard(
                                                         refreshToken = "",
                                                         expiresInSec = 0,
                                                         user = u,
+                                                        clearExpiryAndRefresh = true,
                                                     )
                                                 }
+                                                tokenKindLabel = NativeGitHubDirectPublisherEngine.formatTokenKindLabel(context, cleanTok)
                                                 onAuthStateChanged()
                                                 Toast.makeText(context, "GitHub 令牌验证成功：@${u.login}", Toast.LENGTH_SHORT).show()
                                             }.onFailure { err ->

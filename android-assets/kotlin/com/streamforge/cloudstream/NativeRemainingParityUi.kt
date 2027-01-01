@@ -340,7 +340,7 @@ fun NativeGitHubPublishAndMonitorDialog(
                                         token = ""
                                         verifiedUser = null
                                         deviceSession = null
-                                        NativeGitHubDirectPublisherEngine.clearSessionToken(context)
+                                        NativeStore.clearGitHubToken(context)
                                     },
                                 )
                             }

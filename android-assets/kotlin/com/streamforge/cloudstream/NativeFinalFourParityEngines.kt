@@ -1341,6 +1341,32 @@ object NativeCloudSyncV2Engine {
         }
     }
 
+    private fun resolveEffectiveToken(
+        context: Context,
+        rawToken: String,
+        useProxy: Boolean,
+        forceRefresh: Boolean = false,
+    ): String {
+        val candidate = rawToken.trim().ifBlank {
+            NativeGitHubDirectPublisherEngine.loadSavedSession(context)["token"].orEmpty()
+        }
+        if (candidate.isEmpty()) return ""
+        return NativeGitHubDirectPublisherEngine.ensureFreshSessionToken(
+            context = context,
+            rawToken = candidate,
+            useProxy = useProxy,
+            forceRefresh = forceRefresh,
+        )
+    }
+
+    private fun tokenInvalidMessage(attemptedRefresh: Boolean): String {
+        return if (attemptedRefresh) {
+            "GitHub 令牌已失效且自动续期失败 (HTTP 401)，请重新获取 8 位授权码或改用 PAT"
+        } else {
+            "GitHub 令牌已失效 (HTTP 401)，请重新获取 8 位授权码或改用 PAT"
+        }
+    }
+
     private fun resolveOwnerAndRepo(
         context: Context,
         token: String,
@@ -1365,9 +1391,19 @@ object NativeCloudSyncV2Engine {
         if (cachedOwner.isNotBlank() && cachedToken == token) {
             return Result.success(cachedOwner to repoName)
         }
-        val userRes = httpReq("$API_BASE/user", "GET", githubHeaders(token), null, useProxy)
+        var activeToken = token
+        var userRes = httpReq("$API_BASE/user", "GET", githubHeaders(activeToken), null, useProxy)
+        var attemptedRefresh = false
+        if (userRes.code == 401 && NativeGitHubDirectPublisherEngine.hasRefreshCredentials(context, activeToken)) {
+            attemptedRefresh = true
+            val refreshed = resolveEffectiveToken(context, activeToken, useProxy, forceRefresh = true)
+            if (refreshed.isNotBlank() && refreshed != activeToken) {
+                activeToken = refreshed
+                userRes = httpReq("$API_BASE/user", "GET", githubHeaders(activeToken), null, useProxy)
+            }
+        }
         if (userRes.code == 401) {
-            return Result.failure(IllegalStateException("GitHub 令牌已失效 (HTTP 401)"))
+            return Result.failure(IllegalStateException(tokenInvalidMessage(attemptedRefresh)))
         }
         if (userRes.code !in 200..299) {
             return Result.failure(IllegalStateException("读取 GitHub 账号信息失败 (HTTP ${userRes.code})，请改填 owner/repo"))
@@ -1390,14 +1426,12 @@ object NativeCloudSyncV2Engine {
     ): NativeCloudInspectResult {
         val snap = NativeStore.loadSnapshot(context)
         val local = computeLocalSummary(snap)
-        val effectiveToken = rawToken.trim().ifBlank {
-            NativeGitHubDirectPublisherEngine.loadSavedSession(context)["token"].orEmpty()
-        }
+        var effectiveToken = resolveEffectiveToken(context, rawToken, useProxy, forceRefresh = false)
         if (effectiveToken.isEmpty()) {
             return NativeCloudInspectResult(
                 ok = false,
                 localHash = local.dataHash,
-                errorMessage = "请先填写 GitHub Token 或完成 OAuth 授权",
+                errorMessage = "请先填写 GitHub Token 或完成 8 位授权码登录",
             )
         }
         val resolved = resolveOwnerAndRepo(context, effectiveToken, rawRepoInput, useProxy)
@@ -1408,16 +1442,22 @@ object NativeCloudSyncV2Engine {
                 errorMessage = it.message ?: "仓库名解析失败",
             )
         }
+        // Pick up any token silently refreshed by resolveOwnerAndRepo
+        effectiveToken = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = false)
         val repoUrl = "https://github.com/$owner/$repoName"
-        val repoRes = httpReq(
-            "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}",
-            "GET",
-            githubHeaders(effectiveToken),
-            null,
-            useProxy,
-        )
+        val repoApiUrl = "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}"
+        var repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+        var attemptedRefresh = false
+        if (repoRes.code == 401 && NativeGitHubDirectPublisherEngine.hasRefreshCredentials(context, effectiveToken)) {
+            attemptedRefresh = true
+            val refreshed = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = true)
+            if (refreshed.isNotBlank() && refreshed != effectiveToken) {
+                effectiveToken = refreshed
+                repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+            }
+        }
         if (repoRes.code == 401) {
-            return NativeCloudInspectResult(ok = false, owner = owner, repoName = repoName, repoUrl = repoUrl, localHash = local.dataHash, errorMessage = "GitHub 令牌已失效")
+            return NativeCloudInspectResult(ok = false, owner = owner, repoName = repoName, repoUrl = repoUrl, localHash = local.dataHash, errorMessage = tokenInvalidMessage(attemptedRefresh))
         }
         if (repoRes.code == 404) {
             return NativeCloudInspectResult(
@@ -1619,30 +1659,34 @@ object NativeCloudSyncV2Engine {
         useProxy: Boolean,
         onStep: (String) -> Unit = {},
     ): NativeCloudPushOutcome {
-        val effectiveToken = rawToken.trim().ifBlank {
-            NativeGitHubDirectPublisherEngine.loadSavedSession(context)["token"].orEmpty()
-        }
+        var effectiveToken = resolveEffectiveToken(context, rawToken, useProxy, forceRefresh = false)
         if (effectiveToken.isEmpty()) {
-            return NativeCloudPushOutcome(false, "请先输入 GitHub Token 或通过 OAuth 授权登录后再推送")
+            return NativeCloudPushOutcome(false, "请先输入 GitHub Token 或通过 8 位授权码登录后再推送")
         }
         val (owner, repoName) = resolveOwnerAndRepo(context, effectiveToken, rawRepoInput, useProxy).getOrElse {
             return NativeCloudPushOutcome(false, it.message ?: "仓库名称无效")
         }
+        effectiveToken = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = false)
         val repoUrl = "https://github.com/$owner/$repoName"
         var branch = rawBranch.trim().ifBlank { "main" }
         var actualPrivate = isPrivateDesired
         var createdNewRepo = false
 
         onStep("正在检查云同步仓库 $owner/$repoName ...")
-        val repoRes = httpReq(
-            "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}",
-            "GET",
-            githubHeaders(effectiveToken),
-            null,
-            useProxy,
-        )
+        val repoApiUrl = "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}"
+        var repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+        var attemptedRefresh = false
+        if (repoRes.code == 401 && NativeGitHubDirectPublisherEngine.hasRefreshCredentials(context, effectiveToken)) {
+            attemptedRefresh = true
+            onStep("检测到令牌过期，正在自动续期 GitHub 登录...")
+            val refreshed = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = true)
+            if (refreshed.isNotBlank() && refreshed != effectiveToken) {
+                effectiveToken = refreshed
+                repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+            }
+        }
         if (repoRes.code == 401) {
-            return NativeCloudPushOutcome(false, "GitHub 令牌已失效，请重新验证 (HTTP 401)")
+            return NativeCloudPushOutcome(false, tokenInvalidMessage(attemptedRefresh))
         } else if (repoRes.code in 200..299) {
             val meta = JSONObject(repoRes.body)
             branch = rawBranch.trim().ifBlank { meta.optString("default_branch", "main") }
@@ -1803,27 +1847,31 @@ object NativeCloudSyncV2Engine {
         useProxy: Boolean,
         onStep: (String) -> Unit = {},
     ): NativeCloudPullOutcome {
-        val effectiveToken = rawToken.trim().ifBlank {
-            NativeGitHubDirectPublisherEngine.loadSavedSession(context)["token"].orEmpty()
-        }
+        var effectiveToken = resolveEffectiveToken(context, rawToken, useProxy, forceRefresh = false)
         if (effectiveToken.isEmpty()) {
-            return NativeCloudPullOutcome(false, "请先填写 GitHub Token 或先进行 OAuth 授权")
+            return NativeCloudPullOutcome(false, "请先填写 GitHub Token 或通过 8 位授权码登录")
         }
         val (owner, repoName) = resolveOwnerAndRepo(context, effectiveToken, rawRepoInput, useProxy).getOrElse {
             return NativeCloudPullOutcome(false, it.message ?: "仓库名无效")
         }
+        effectiveToken = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = false)
         val repoUrl = "https://github.com/$owner/$repoName"
 
         onStep("正在连接云同步仓库 $owner/$repoName ...")
-        val repoRes = httpReq(
-            "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}",
-            "GET",
-            githubHeaders(effectiveToken),
-            null,
-            useProxy,
-        )
+        val repoApiUrl = "$API_BASE/repos/${URLEncoder.encode(owner, "UTF-8")}/${URLEncoder.encode(repoName, "UTF-8")}"
+        var repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+        var attemptedRefresh = false
+        if (repoRes.code == 401 && NativeGitHubDirectPublisherEngine.hasRefreshCredentials(context, effectiveToken)) {
+            attemptedRefresh = true
+            onStep("检测到令牌过期，正在自动续期 GitHub 登录...")
+            val refreshed = resolveEffectiveToken(context, effectiveToken, useProxy, forceRefresh = true)
+            if (refreshed.isNotBlank() && refreshed != effectiveToken) {
+                effectiveToken = refreshed
+                repoRes = httpReq(repoApiUrl, "GET", githubHeaders(effectiveToken), null, useProxy)
+            }
+        }
         if (repoRes.code == 401) {
-            return NativeCloudPullOutcome(false, "GitHub 令牌已失效 (HTTP 401)")
+            return NativeCloudPullOutcome(false, tokenInvalidMessage(attemptedRefresh))
         }
         if (repoRes.code == 404) {
             return NativeCloudPullOutcome(false, "未找到云同步仓库 $owner/$repoName，请先在已有设备执行一次推送")

@@ -815,6 +815,7 @@ fun NativeCloudSyncV2Card(
     onSnapshotReloaded: () -> Unit,
     onConfigSaved: () -> Unit,
     onJumpToGithubAuth: (() -> Unit)? = null,
+    onAuthInvalidated: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -829,6 +830,7 @@ fun NativeCloudSyncV2Card(
     var stepMessage by remember { mutableStateOf("") }
     var statusBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var inspectRes by remember { mutableStateOf<NativeCloudInspectResult?>(null) }
+    var lastNotifiedInvalidToken by remember { mutableStateOf("") }
     var localSummary by remember(snapshot) { mutableStateOf(NativeCloudSyncV2Engine.computeLocalSummary(snapshot)) }
 
     // Pull Options
@@ -836,6 +838,26 @@ fun NativeCloudSyncV2Card(
     var includeWorkspaces by remember { mutableStateOf(true) }
     var includeMemory by remember { mutableStateOf(true) }
     var includeHistory by remember { mutableStateOf(true) }
+
+    fun openExternalSafe(url: String) {
+        runCatching {
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure {
+            Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun isAuthInvalidMsg(msg: String): Boolean =
+        msg.contains("401") || msg.contains("失效") || msg.contains("未授权")
+
+    fun notifyInvalidOnceIfNeeded(badToken: String, msg: String) {
+        if (isAuthInvalidMsg(msg) && badToken.isNotBlank() && lastNotifiedInvalidToken != badToken) {
+            lastNotifiedInvalidToken = badToken
+            onAuthInvalidated()
+        }
+    }
 
     LaunchedEffect(cloudSyncTick) {
         val (cfg, priv, oauthSession) = withContext(Dispatchers.IO) {
@@ -857,12 +879,33 @@ fun NativeCloudSyncV2Card(
                 NativeCloudSyncV2Engine.inspectCloudSync(context, token, repoInput, branch, snapshot.proxyConfig.enabled)
             }
             inspectRes = ins
+            if (ins.ok) {
+                lastNotifiedInvalidToken = ""
+                val refreshed = withContext(Dispatchers.IO) { NativeStore.getGitHubSyncConfig(context).token }
+                if (refreshed.isNotBlank()) token = refreshed
+            } else if (ins.errorMessage.isNotBlank()) {
+                if (isAuthInvalidMsg(ins.errorMessage)) {
+                    statusBanner = false to ins.errorMessage
+                    notifyInvalidOnceIfNeeded(token, ins.errorMessage)
+                }
+            }
+        } else {
+            inspectRes = null
+            lastNotifiedInvalidToken = ""
         }
+    }
+
+    val isTokenInvalid = remember(inspectRes, statusBanner) {
+        (inspectRes?.ok == false && isAuthInvalidMsg(inspectRes?.errorMessage.orEmpty())) ||
+            (statusBanner?.first == false && isAuthInvalidMsg(statusBanner?.second.orEmpty()))
     }
 
     Surface(
         color = StreamForgeLightColors.White,
-        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+        border = BorderStroke(
+            1.dp,
+            if (isTokenInvalid) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Slate200,
+        ),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -884,24 +927,28 @@ fun NativeCloudSyncV2Card(
                 )
                 val ins = inspectRes
                 val badgeText = when {
+                    isTokenInvalid -> "! 令牌已失效"
                     ins != null && ins.ok && ins.isUpToDate -> "✓ 云端已最新"
                     ins != null && ins.ok && ins.hasManifest -> "● 有更新可同步"
                     ins != null && ins.ok && !ins.exists -> "首次将自动建库"
                     else -> "#${localSummary.dataHash}"
                 }
                 val badgeBg = when {
+                    isTokenInvalid -> StreamForgeLightColors.Rose50
                     ins != null && ins.ok && ins.isUpToDate -> StreamForgeLightColors.Emerald50
                     ins != null && ins.ok && ins.hasManifest -> StreamForgeLightColors.Amber50
                     ins != null && ins.ok && !ins.exists -> StreamForgeLightColors.Blue50
                     else -> StreamForgeLightColors.Slate100
                 }
                 val badgeFg = when {
+                    isTokenInvalid -> StreamForgeLightColors.Rose700
                     ins != null && ins.ok && ins.isUpToDate -> StreamForgeLightColors.Emerald700
                     ins != null && ins.ok && ins.hasManifest -> StreamForgeLightColors.Amber700
                     ins != null && ins.ok && !ins.exists -> StreamForgeLightColors.Blue700
                     else -> StreamForgeLightColors.Slate600
                 }
                 val badgeBorder = when {
+                    isTokenInvalid -> StreamForgeLightColors.Rose200
                     ins != null && ins.ok && ins.isUpToDate -> StreamForgeLightColors.Emerald200
                     ins != null && ins.ok && ins.hasManifest -> StreamForgeLightColors.Amber200
                     ins != null && ins.ok && !ins.exists -> StreamForgeLightColors.Blue200
@@ -922,22 +969,26 @@ fun NativeCloudSyncV2Card(
                 color = StreamForgeLightColors.Slate500,
             )
 
-            if (token.isBlank()) {
+            if (token.isBlank() || isTokenInvalid) {
                 Surface(
-                    color = StreamForgeLightColors.Slate50,
-                    border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                    color = if (isTokenInvalid) StreamForgeLightColors.Rose50 else StreamForgeLightColors.Slate50,
+                    border = BorderStroke(1.dp, if (isTokenInvalid) StreamForgeLightColors.Rose200 else StreamForgeLightColors.Blue200),
                     shape = RoundedCornerShape(9.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
                         modifier = Modifier.padding(9.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "尚未检测到 GitHub 凭证 · 一键跳转授权",
+                            text = if (isTokenInvalid) {
+                                "令牌已失效 (HTTP 401) · 一键重新获取 8 位授权码或生成 PAT"
+                            } else {
+                                "尚未检测到 GitHub 凭证 · 一键跳转授权"
+                            },
                             fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = StreamForgeLightColors.Slate700,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isTokenInvalid) StreamForgeLightColors.Rose700 else StreamForgeLightColors.Slate700,
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -948,40 +999,44 @@ fun NativeCloudSyncV2Card(
                                     if (onJumpToGithubAuth != null) {
                                         onJumpToGithubAuth()
                                     } else {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL))
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            )
-                                        }.onFailure {
-                                            Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
-                                        }
+                                        openExternalSafe(NativeGitHubDirectPublisherEngine.DEVICE_VERIFY_URL)
                                     }
                                 },
                                 shape = RoundedCornerShape(7.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = StreamForgeLightColors.White),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(32.dp),
+                                modifier = Modifier.weight(1f).height(34.dp),
                             ) {
-                                Text("方式 1：打开 8 位授权页", fontSize = 10.sp, color = StreamForgeLightColors.Blue700, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = if (isTokenInvalid) "重新获取 8 位码" else "方式 1：8 位授权码",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Blue700,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             OutlinedButton(
                                 onClick = {
-                                    runCatching {
-                                        context.startActivity(
-                                            Intent(Intent.ACTION_VIEW, Uri.parse(NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL))
-                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        )
-                                    }.onFailure {
-                                        Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
-                                    }
+                                    openExternalSafe(NativeGitHubDirectPublisherEngine.CREATE_TOKEN_URL)
                                 },
                                 shape = RoundedCornerShape(7.dp),
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                colors = ButtonDefaults.outlinedButtonColors(containerColor = StreamForgeLightColors.White),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                modifier = Modifier.weight(1f).height(32.dp),
+                                modifier = Modifier.weight(1f).height(34.dp),
                             ) {
-                                Text("方式 2：一键生成 PAT", fontSize = 10.sp, color = StreamForgeLightColors.Slate800, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = "一键生成 PAT",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = StreamForgeLightColors.Slate800,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Icon(StreamForgeIcons.ExternalLink, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(11.dp))
                             }
                         }
                     }
@@ -1049,14 +1104,20 @@ fun NativeCloudSyncV2Card(
                             stepMessage = ""
                             if (!ins.ok && ins.errorMessage.isNotBlank()) {
                                 statusBanner = false to ins.errorMessage
-                            } else if (ins.ok && ins.hasManifest) {
-                                val diffMsg = if (ins.isUpToDate) "✓ 云端与本机 Hash 一致（#${ins.remoteHash}），无需重复推送"
-                                else "检测到差异：云端 ${ins.remoteRepoCount}库/${ins.remoteSiteCount}站/${ins.remoteMemoryCount}记忆/${ins.remoteHistoryCount}历史 (#${ins.remoteHash})"
-                                statusBanner = true to diffMsg
-                            } else if (ins.ok && ins.hasLegacyBackup) {
-                                statusBanner = true to "检测到兼容旧版单文件 cloudstream-forge-backup.json，可直接拉取或 Push 升级为 5 文件结构"
-                            } else if (ins.ok && !ins.exists) {
-                                statusBanner = true to "云同步库 ${ins.owner}/${ins.repoName} 尚未创建，点击推送将自动创建${if (isPrivateRepo) "私有库" else "公开库"}"
+                                notifyInvalidOnceIfNeeded(token, ins.errorMessage)
+                            } else if (ins.ok) {
+                                lastNotifiedInvalidToken = ""
+                                val refreshed = withContext(Dispatchers.IO) { NativeStore.getGitHubSyncConfig(context).token }
+                                if (refreshed.isNotBlank()) token = refreshed
+                                if (ins.hasManifest) {
+                                    val diffMsg = if (ins.isUpToDate) "✓ 云端与本机 Hash 一致（#${ins.remoteHash}），无需重复推送"
+                                    else "检测到差异：云端 ${ins.remoteRepoCount}库/${ins.remoteSiteCount}站/${ins.remoteMemoryCount}记忆/${ins.remoteHistoryCount}历史 (#${ins.remoteHash})"
+                                    statusBanner = true to diffMsg
+                                } else if (ins.hasLegacyBackup) {
+                                    statusBanner = true to "检测到兼容旧版单文件 cloudstream-forge-backup.json，可直接拉取或 Push 升级为 5 文件结构"
+                                } else if (!ins.exists) {
+                                    statusBanner = true to "云同步库 ${ins.owner}/${ins.repoName} 尚未创建，点击推送将自动创建${if (isPrivateRepo) "私有库" else "公开库"}"
+                                }
                             }
                         }
                     },
@@ -1073,7 +1134,8 @@ fun NativeCloudSyncV2Card(
                                 withContext(Dispatchers.IO) { NativeStore.clearGitHubToken(context) }
                                 token = ""
                                 inspectRes = null
-                                statusBanner = true to "已清除本地保存的 Token"
+                                lastNotifiedInvalidToken = ""
+                                statusBanner = true to "已清除本地保存的 Token，请点击上方按钮重新获取 8 位码或生成 PAT"
                                 onConfigSaved()
                             }
                         },
@@ -1140,11 +1202,19 @@ fun NativeCloudSyncV2Card(
                 Text(stepMessage, fontSize = 10.5.sp, color = StreamForgeLightColors.Blue700)
             }
             statusBanner?.let { (ok, msg) ->
-                Text(
-                    text = msg,
-                    fontSize = 11.sp,
-                    color = if (ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
-                )
+                Surface(
+                    color = if (ok) StreamForgeLightColors.Emerald50 else StreamForgeLightColors.Rose50,
+                    border = BorderStroke(1.dp, if (ok) StreamForgeLightColors.Emerald200 else StreamForgeLightColors.Rose200),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = msg,
+                        fontSize = 11.sp,
+                        color = if (ok) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose700,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    )
+                }
             }
 
             Row(
@@ -1190,6 +1260,9 @@ fun NativeCloudSyncV2Card(
                                 )
                             }
                             if (outcome.ok) {
+                                lastNotifiedInvalidToken = ""
+                                val refreshedTok = withContext(Dispatchers.IO) { NativeStore.getGitHubSyncConfig(context).token }
+                                if (refreshedTok.isNotBlank()) token = refreshedTok
                                 if (outcome.owner.isNotEmpty() && outcome.repoName.isNotEmpty()) {
                                     repoInput = "${outcome.owner}/${outcome.repoName}"
                                     branch = outcome.branch
@@ -1200,6 +1273,8 @@ fun NativeCloudSyncV2Card(
                                 }
                                 inspectRes = refreshedIns
                                 onConfigSaved()
+                            } else {
+                                notifyInvalidOnceIfNeeded(token, outcome.message)
                             }
                             busy = false
                             stepMessage = ""
@@ -1241,8 +1316,13 @@ fun NativeCloudSyncV2Card(
                             stepMessage = ""
                             statusBanner = outcome.ok to outcome.message
                             if (outcome.ok) {
+                                lastNotifiedInvalidToken = ""
+                                val refreshedTok = withContext(Dispatchers.IO) { NativeStore.getGitHubSyncConfig(context).token }
+                                if (refreshedTok.isNotBlank()) token = refreshedTok
                                 onSnapshotReloaded()
                                 onConfigSaved()
+                            } else {
+                                notifyInvalidOnceIfNeeded(token, outcome.message)
                             }
                             Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
                         }

@@ -968,18 +968,70 @@ object NativeGitHubDirectPublisherEngine {
         userLogin: String? = null,
         userName: String? = null,
         repoName: String? = null,
+        clearExpiryAndRefresh: Boolean = false,
     ) {
         val ed = context.applicationContext.getSharedPreferences(PREFS_GH_DIRECT, Context.MODE_PRIVATE).edit()
         clientId?.let { ed.putString(KEY_CLIENT_ID, it.trim()) }
         token?.let { ed.putString(KEY_ACCESS_TOKEN, normalizeGitHubToken(it)) }
-        refreshToken?.let { ed.putString(KEY_REFRESH_TOKEN, normalizeGitHubToken(it)) }
-        if (expiresInSec > 0) {
-            ed.putLong(KEY_TOKEN_EXPIRES_MS, System.currentTimeMillis() + expiresInSec.toLong() * 1000L)
+        if (clearExpiryAndRefresh) {
+            ed.remove(KEY_REFRESH_TOKEN)
+            ed.remove(KEY_TOKEN_EXPIRES_MS)
+        } else {
+            refreshToken?.let { ed.putString(KEY_REFRESH_TOKEN, normalizeGitHubToken(it)) }
+            if (expiresInSec > 0) {
+                ed.putLong(KEY_TOKEN_EXPIRES_MS, System.currentTimeMillis() + expiresInSec.toLong() * 1000L)
+            }
         }
         userLogin?.let { ed.putString(KEY_USER_LOGIN, it.trim()) }
         userName?.let { ed.putString(KEY_USER_NAME, it.trim()) }
         repoName?.let { ed.putString(KEY_REPO_NAME, it.trim()) }
         ed.apply()
+    }
+
+    fun isSessionTokenExpiringSoon(context: Context, bufferMs: Long = 5L * 60L * 1000L): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_GH_DIRECT, Context.MODE_PRIVATE)
+        val expiresAtMs = prefs.getLong(KEY_TOKEN_EXPIRES_MS, 0L)
+        if (expiresAtMs <= 0L) return false
+        return System.currentTimeMillis() >= expiresAtMs - bufferMs
+    }
+
+    fun hasRefreshCredentials(context: Context, rawToken: String = ""): Boolean {
+        val sess = loadSavedSession(context)
+        val refreshTok = sess["refreshToken"].orEmpty().trim()
+        val cid = sess["clientId"].orEmpty().trim()
+        if (refreshTok.isEmpty() || cid.isEmpty()) return false
+        val target = normalizeGitHubToken(rawToken)
+        val savedTok = normalizeGitHubToken(sess["token"].orEmpty())
+        return target.isEmpty() || savedTok.isEmpty() || target == savedTok
+    }
+
+    fun formatTokenKindLabel(context: Context, rawToken: String = ""): String {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_GH_DIRECT, Context.MODE_PRIVATE)
+        val clean = normalizeGitHubToken(rawToken.ifBlank { prefs.getString(KEY_ACCESS_TOKEN, "").orEmpty() })
+        val refreshTok = prefs.getString(KEY_REFRESH_TOKEN, "")?.trim().orEmpty()
+        val expiresAtMs = prefs.getLong(KEY_TOKEN_EXPIRES_MS, 0L)
+        val isPat = clean.startsWith("ghp_") || clean.startsWith("github_pat_")
+        if (isPat && refreshTok.isEmpty()) return "PAT 长期令牌"
+        if (expiresAtMs > 0L) {
+            val remMs = expiresAtMs - System.currentTimeMillis()
+            val canAutoRenew = refreshTok.isNotEmpty()
+            return when {
+                remMs <= 0L -> if (canAutoRenew) "OAuth 临时令牌 · 待自动续期" else "OAuth 临时令牌已过期"
+                remMs < 60L * 60L * 1000L -> {
+                    val mins = max(1L, remMs / (60L * 1000L))
+                    if (canAutoRenew) "OAuth 临时令牌 · 约 ${mins} 分钟后自动续期" else "OAuth 临时令牌 · 约 ${mins} 分钟后过期"
+                }
+                else -> {
+                    val hrs = max(1L, remMs / (60L * 60L * 1000L))
+                    if (canAutoRenew) "OAuth 临时令牌 · 约 ${hrs} 小时后自动续期" else "OAuth 临时令牌 · 约 ${hrs} 小时后过期"
+                }
+            }
+        }
+        return if (clean.startsWith("ghu_")) {
+            if (refreshTok.isNotEmpty()) "OAuth 临时令牌 · 支持自动续期" else "OAuth 临时令牌"
+        } else {
+            "GitHub 授权令牌已就绪"
+        }
     }
 
     fun clearSessionToken(context: Context) {
@@ -1238,6 +1290,108 @@ object NativeGitHubDirectPublisherEngine {
                 data.optString("error_description", data.optString("error", "轮询授权异常 (HTTP ${rep.code})"))
             )
         }
+    }
+
+    /**
+     * Exchanges a GitHub OAuth / App refresh_token (`ghr_...`) for a fresh access_token (`ghu_...`),
+     * matching Web `src/lib/githubDirectSync.ts#refreshGitHubOAuthToken`.
+     */
+    fun refreshGitHubAccessToken(
+        clientId: String,
+        refreshToken: String,
+        useProxy: Boolean,
+    ): Result<NativeDeviceFlowPollResult.Authorized> {
+        val cleanClientId = clientId.trim()
+        val cleanRefresh = normalizeGitHubToken(refreshToken)
+        if (cleanClientId.isEmpty() || cleanRefresh.isEmpty()) {
+            return Result.failure(IllegalStateException("缺少 refresh_token 或 Client ID，无法自动续期 GitHub 登录"))
+        }
+        val formBody = "client_id=${URLEncoder.encode(cleanClientId, "UTF-8")}" +
+            "&grant_type=refresh_token" +
+            "&refresh_token=${URLEncoder.encode(cleanRefresh, "UTF-8")}"
+        val rep = httpRequest(
+            urlStr = "https://github.com/login/oauth/access_token",
+            method = "POST",
+            headers = mapOf(
+                "Accept" to "application/json",
+                "Content-Type" to "application/x-www-form-urlencoded",
+                "User-Agent" to "CloudStreamSourceForge-Native",
+            ),
+            body = formBody,
+            useProxy = useProxy,
+        )
+        val data = try { JSONObject(rep.body) } catch (_: Throwable) { JSONObject() }
+        val accessToken = data.optString("access_token", "").trim()
+        if (rep.code !in 200..299 || accessToken.isEmpty()) {
+            val errCode = data.optString("error", "")
+            val errDesc = data.optString("error_description", "")
+            val msg = when {
+                errCode == "bad_refresh_token" || errCode == "invalid_grant" || rep.code == 401 ->
+                    "GitHub 续期凭证已失效，请重新获取 8 位授权码或改用 PAT"
+                errDesc.isNotBlank() -> "自动续期失败：$errDesc"
+                errCode.isNotBlank() -> "自动续期失败：$errCode"
+                else -> "自动续期 GitHub 登录失败 (HTTP ${rep.code})"
+            }
+            return Result.failure(IllegalStateException(msg))
+        }
+        val nextRefresh = data.optString("refresh_token", "").trim().ifBlank { cleanRefresh }
+        val expiresIn = data.optInt("expires_in", 0)
+        val user = verifyGitHubToken(accessToken, useProxy).getOrElse {
+            return Result.failure(it)
+        }
+        return Result.success(
+            NativeDeviceFlowPollResult.Authorized(
+                accessToken = accessToken,
+                refreshToken = nextRefresh,
+                expiresInSec = expiresIn,
+                user = user,
+            )
+        )
+    }
+
+    /**
+     * Proactively exchanges `refresh_token` if the saved OAuth access token is expiring soon
+     * (within 5 minutes) or when `forceRefresh == true` after an HTTP 401.
+     * Persists the renewed token into BOTH `PREFS_GH_DIRECT` and `PREFS_META`.
+     */
+    fun ensureFreshSessionToken(
+        context: Context,
+        rawToken: String,
+        useProxy: Boolean,
+        forceRefresh: Boolean = false,
+    ): String {
+        val sess = loadSavedSession(context)
+        val savedTok = normalizeGitHubToken(sess["token"].orEmpty())
+        val requestedTok = normalizeGitHubToken(rawToken).ifBlank { savedTok }
+        val refreshTok = sess["refreshToken"].orEmpty().trim()
+        val clientId = sess["clientId"].orEmpty().trim()
+
+        // Do not override a manually entered different PAT with an old OAuth refresh token
+        if (refreshTok.isEmpty() || clientId.isEmpty()) return requestedTok
+        if (savedTok.isNotEmpty() && requestedTok != savedTok) return requestedTok
+
+        val needsRefresh = forceRefresh || isSessionTokenExpiringSoon(context)
+        if (!needsRefresh) return requestedTok
+
+        val renewed = refreshGitHubAccessToken(clientId, refreshTok, useProxy).getOrNull() ?: return requestedTok
+        saveSession(
+            context = context,
+            clientId = clientId,
+            token = renewed.accessToken,
+            refreshToken = renewed.refreshToken,
+            expiresInSec = renewed.expiresInSec,
+            userLogin = renewed.user.login,
+            userName = renewed.user.name,
+        )
+        val syncCfg = NativeStore.getGitHubSyncConfig(context)
+        val slug = syncCfg.repoSlug.ifBlank { "${renewed.user.login}/cloudstream-forge-cloud-sync" }
+        NativeStore.saveGitHubSyncConfig(
+            context = context,
+            rawToken = renewed.accessToken,
+            rawRepoSlug = slug,
+            rawBranch = syncCfg.branch.ifBlank { "main" },
+        )
+        return renewed.accessToken
     }
 
     private fun safeFolderName(raw: String, fallbackIdx: Int): String {

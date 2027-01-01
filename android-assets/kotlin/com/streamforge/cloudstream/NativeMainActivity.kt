@@ -6787,11 +6787,14 @@ private fun NativeGitHubAndSystemScreen(
     }
 
     var showAdvancedTools by remember { mutableStateOf(false) }
+    val githubScrollState = rememberScrollState()
+    var githubReauthTick by remember { mutableStateOf(0) }
+    var githubInvalidatedTick by remember { mutableStateOf(0) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(githubScrollState)
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -6800,6 +6803,8 @@ private fun NativeGitHubAndSystemScreen(
             useProxy = snapshot.proxyConfig.enabled,
             authTick = cloudSyncTick,
             onAuthStateChanged = onCloudConfigSaved,
+            reauthTriggerTick = githubReauthTick,
+            invalidatedTick = githubInvalidatedTick,
         )
 
         // 2. GitHub Plugin Repo Publisher & .cs3 Build Monitor
@@ -6853,6 +6858,15 @@ private fun NativeGitHubAndSystemScreen(
             cloudSyncTick = cloudSyncTick,
             onSnapshotReloaded = onCloudSnapshotReloaded,
             onConfigSaved = onCloudConfigSaved,
+            onJumpToGithubAuth = {
+                settingsScope.launch {
+                    githubScrollState.animateScrollTo(0)
+                }
+                githubReauthTick++
+            },
+            onAuthInvalidated = {
+                githubInvalidatedTick++
+            },
         )
 
         // 4. App Update & Backup / Shell Switch

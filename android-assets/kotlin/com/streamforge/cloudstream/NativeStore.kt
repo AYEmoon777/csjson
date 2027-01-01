@@ -8031,6 +8031,7 @@ class $className : MainAPI() {
     fun clearGitHubToken(context: Context): NativeGitHubSyncConfig {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
         prefs.edit().remove(KEY_GH_TOKEN).apply()
+        NativeGitHubDirectPublisherEngine.clearSessionToken(context)
         return getGitHubSyncConfig(context)
     }
 
