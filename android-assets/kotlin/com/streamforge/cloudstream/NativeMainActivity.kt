@@ -50,6 +50,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
@@ -66,9 +67,11 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -113,6 +116,28 @@ private enum class NativeTab(val label: String) {
     REPO("仓库"),
     GITHUB("GitHub"),
 }
+
+private data class NativeVodSearchSessionState(
+    val keyword: String = "",
+    val statusOk: Boolean = false,
+    val statusMessage: String = "",
+    val cacheBadgeText: String = "",
+    val resultItems: List<NativeVodSearchItem> = emptyList(),
+    val categories: List<NativeVodCategory> = emptyList(),
+    val searchDirs: List<String> = emptyList(),
+    val selectedTypeId: String = "",
+    val selectedCatalogUrl: String = "",
+    val activeSearchTemplate: String = "",
+    val currentPage: Int = 1,
+    val pageCount: Int = 1,
+    val totalCount: Int = 0,
+    val hasSearched: Boolean = false,
+    val expandedKey: String? = null,
+    val selectedLineIndex: Int = 0,
+    val directStreamOnly: Boolean = false,
+    val scrollIndex: Int = 0,
+    val scrollOffset: Int = 0,
+)
 
 private fun emptySnapshot(): NativeAppSnapshot {
     return NativeAppSnapshot(
@@ -220,7 +245,7 @@ private fun NativeMainShell(
 
     var snapshot by remember { mutableStateOf(NativeStore.getCachedSnapshot() ?: emptySnapshot()) }
     var prefilledQuickUrl by remember { mutableStateOf<Pair<Long, String>?>(null) }
-    var activeTab by remember { mutableStateOf(NativeTab.EXTRACTOR) }
+    var activeTab by rememberSaveable { mutableStateOf(NativeTab.EXTRACTOR) }
     var showProxyDialog by remember { mutableStateOf(false) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
     var showDebugLogsDialog by remember { mutableStateOf(false) }
@@ -238,7 +263,10 @@ private fun NativeMainShell(
     var isProbingUrl by remember { mutableStateOf(false) }
     var probeResult by remember { mutableStateOf<NativeProbeResult?>(null) }
     var vodSearchSite by remember { mutableStateOf<NativeSiteItem?>(null) }
-    var showAggregateSearchDialog by remember { mutableStateOf(false) }
+    var savedVodSearchSiteId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showAggregateSearchDialog by rememberSaveable { mutableStateOf(false) }
+    val vodSearchSessions = remember { mutableStateMapOf<String, NativeVodSearchSessionState>() }
+    var browserReturnTick by remember { mutableIntStateOf(0) }
     var showImportSourcesDialog by remember { mutableStateOf(false) }
     var showBatchProbeDialog by remember { mutableStateOf(false) }
     var showPruneDisabledConfirm by remember { mutableStateOf(false) }
@@ -377,13 +405,40 @@ private fun NativeMainShell(
         }
     }
 
+    // Restore vodSearchSite if Activity was recreated while returning from InAppBrowserActivity or fullscreen player
+    LaunchedEffect(snapshot.workspaces, savedVodSearchSiteId) {
+        val targetId = savedVodSearchSiteId
+        if (vodSearchSite == null && !targetId.isNullOrBlank()) {
+            val restored = snapshot.workspaces.asSequence()
+                .flatMap { it.sites.asSequence() }
+                .firstOrNull { it.id == targetId }
+            if (restored != null) {
+                vodSearchSite = restored
+            }
+        }
+    }
+
     val browserCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val cb = pendingBrowserCaptureCallback
         pendingBrowserCaptureCallback = null
+        val rawData = result.data
+        if (rawData != null) {
+            val exitUrl = rawData.getStringExtra(InAppBrowserActivity.RESULT_URL).orEmpty().trim()
+            val exitCookies = rawData.getStringExtra(InAppBrowserActivity.RESULT_COOKIES).orEmpty().trim()
+            val exitUa = rawData.getStringExtra(InAppBrowserActivity.RESULT_USER_AGENT).orEmpty().trim()
+            if (exitUrl.isNotEmpty() && exitCookies.isNotEmpty()) {
+                NativeStore.saveEphemeralHostSession(
+                    rawUrl = exitUrl,
+                    cookieHeader = exitCookies,
+                    userAgent = exitUa,
+                )
+            }
+        }
+        browserReturnTick++
         val captured = if (result.resultCode == Activity.RESULT_OK) {
-            NativeBrowserCaptureParser.fromActivityResultIntent(result.data)
+            NativeBrowserCaptureParser.fromActivityResultIntent(rawData)
         } else {
             null
         }
@@ -1839,6 +1894,7 @@ private fun NativeMainShell(
                     },
                     onSearchVodModal = { site ->
                         vodSearchSite = site
+                        savedVodSearchSiteId = site.id
                     },
                     onOpenAggregateSearch = {
                         showAggregateSearchDialog = true
@@ -2568,7 +2624,9 @@ private fun NativeMainShell(
         }
     }
 
-    if (showProxyDialog) {
+    val isFullPlayerExpanded = youtubeSession != null && !youtubeSession!!.minimized
+
+    if (!isFullPlayerExpanded && showProxyDialog) {
         NativeProxySettingsDialog(
             initial = snapshot.proxyConfig,
             activeWorkspace = snapshot.activeWorkspace,
@@ -2645,7 +2703,7 @@ private fun NativeMainShell(
     }
 
     val sitePair = editingSitePair
-    if (sitePair != null) {
+    if (!isFullPlayerExpanded && sitePair != null) {
         val (wsId, site) = sitePair
         val otherWorkspaces = snapshot.workspaces.filter { it.id != wsId }
         NativeSiteManageDialog(
@@ -2653,12 +2711,12 @@ private fun NativeMainShell(
             otherWorkspaces = otherWorkspaces,
             onDismiss = { editingSitePair = null },
             onOpenBrowser = {
-                editingSitePair = null
                 launchPlayableInAppBrowser(site.baseUrl)
             },
             onSearchVod = {
                 editingSitePair = null
                 vodSearchSite = site
+                savedVodSearchSiteId = site.id
             },
             onOpenDeepDebug = {
                 editingSitePair = null
@@ -2845,7 +2903,7 @@ private fun NativeMainShell(
         )
     }
 
-    if (editingHistoryItem != null) {
+    if (!isFullPlayerExpanded && editingHistoryItem != null) {
         NativeHistoryManageDialog(
             item = editingHistoryItem,
             tagColorMap = snapshot.tagColorMap,
@@ -2853,17 +2911,14 @@ private fun NativeMainShell(
             onDismiss = { editingHistoryKey = null },
             onResumeContinue = {
                 val target = editingHistoryItem
-                editingHistoryKey = null
                 resumeHistoryItem(target, fromStart = false)
             },
             onReplayFromStart = {
                 val target = editingHistoryItem
-                editingHistoryKey = null
                 resumeHistoryItem(target, fromStart = true)
             },
             onForceRecapture = {
                 val target = editingHistoryItem
-                editingHistoryKey = null
                 recaptureHistoryItemViaBrowser(target)
             },
             onToggleCompleted = {
@@ -2948,7 +3003,6 @@ private fun NativeMainShell(
                 }
             },
             onOpenPage = { url ->
-                editingHistoryKey = null
                 launchPlayableInAppBrowser(url)
             },
             onOpenInWorkbench = {
@@ -3112,7 +3166,7 @@ private fun NativeMainShell(
     }
 
     val probeRes = probeResult
-    if (probeRes != null) {
+    if (!isFullPlayerExpanded && probeRes != null) {
         NativeProbeResultDialog(
             result = probeRes,
             onDismiss = { probeResult = null },
@@ -3132,7 +3186,6 @@ private fun NativeMainShell(
                 }
             },
             onOpenBrowser = { url ->
-                probeResult = null
                 launchPlayableInAppBrowser(url)
             },
             onCopyM3u8 = { m3u8Url ->
@@ -3140,7 +3193,6 @@ private fun NativeMainShell(
             },
             onPlayM3u8 = { m3u8Url, title ->
                 val srcUrl = probeRes.finalUrl.ifBlank { probeRes.url }
-                probeResult = null
                 launchPlayerWithHistory(
                     title.ifBlank { "探测流预览" },
                     "",
@@ -3167,16 +3219,42 @@ private fun NativeMainShell(
         )
     }
 
-    val searchTargetSite = vodSearchSite
     val activeWsForSearch = snapshot.activeWorkspace
-    if (searchTargetSite != null || (showAggregateSearchDialog && activeWsForSearch != null)) {
+    val searchTargetSite = vodSearchSite?.let { cur ->
+        activeWsForSearch?.sites?.firstOrNull { it.id == cur.id } ?: cur
+    }
+    if (!isFullPlayerExpanded && (searchTargetSite != null || (showAggregateSearchDialog && activeWsForSearch != null))) {
         val isAggregateMode = searchTargetSite == null
         val targetWsId = activeWsForSearch?.id ?: ""
+        val vodSessionKey = searchTargetSite?.id ?: "__aggregate__"
         NativeVodSearchDialog(
             site = searchTargetSite,
             sites = activeWsForSearch?.sites ?: emptyList(),
             globalProxyEnabled = snapshot.proxyConfig.enabled,
             favoriteKeySet = favoriteKeySet,
+            browserReturnTick = browserReturnTick,
+            preservedState = vodSearchSessions[vodSessionKey],
+            onStateChanged = { nextState -> vodSearchSessions[vodSessionKey] = nextState },
+            onPersistDiscoveredCatalogs = { siteId, discoveredCats, discoveredDirs, activeTpl ->
+                if (targetWsId.isNotBlank() && siteId.isNotBlank()) {
+                    scope.launch {
+                        val latest = withContext(Dispatchers.IO) {
+                            NativeStore.persistSiteDiscoveredCatalogs(
+                                context = context,
+                                workspaceId = targetWsId,
+                                siteId = siteId,
+                                catalogs = discoveredCats,
+                                searchTemplates = discoveredDirs,
+                                activeSearchTemplate = activeTpl,
+                            )
+                        }
+                        snapshot = latest
+                        latest.workspaces.firstOrNull { it.id == targetWsId }
+                            ?.sites?.firstOrNull { it.id == siteId }
+                            ?.let { refreshed -> vodSearchSite = refreshed }
+                    }
+                }
+            },
             onOpenPosterCodecSettings = { showPosterCodecDialog = true },
             onToggleFavorite = { vodItem, lineEpisodes, useProxy ->
                 scope.launch {
@@ -3188,12 +3266,12 @@ private fun NativeMainShell(
                 }
             },
             onDismiss = {
+                vodSearchSessions.remove(vodSessionKey)
                 vodSearchSite = null
+                savedVodSearchSiteId = null
                 showAggregateSearchDialog = false
             },
             onOpenBrowser = { url ->
-                vodSearchSite = null
-                showAggregateSearchDialog = false
                 launchPlayableInAppBrowser(url)
             },
             onVerifyAndRetry = { url, onVerified ->
@@ -3236,15 +3314,13 @@ private fun NativeMainShell(
                 } else {
                     searchTargetSite?.useProxy == true || snapshot.proxyConfig.enabled
                 }
-                vodSearchSite = null
-                showAggregateSearchDialog = false
                 playVodEpisodeInYoutube(item, episode, lineEpisodes, epIndex, proxyForPlay)
             },
         )
     }
 
     val detailTarget = detailVodPair
-    if (detailTarget != null) {
+    if (!isFullPlayerExpanded && detailTarget != null) {
         val (detailItem, detailUseProxy) = detailTarget
         NativeVodDetailDialog(
             initialItem = detailItem,
@@ -3268,21 +3344,15 @@ private fun NativeMainShell(
                 copyPlainText(context, "播放流链接", url)
             },
             onOpenBrowser = { url ->
-                detailVodPair = null
-                vodSearchSite = null
-                showAggregateSearchDialog = false
                 launchPlayableInAppBrowser(url)
             },
             onPlayEpisode = { latestItem, episode, lineEpisodes, epIndex ->
-                detailVodPair = null
-                vodSearchSite = null
-                showAggregateSearchDialog = false
                 playVodEpisodeInYoutube(latestItem, episode, lineEpisodes, epIndex, detailUseProxy)
             },
         )
     }
 
-    if (showVerifyQueueDialog && activeWsForSearch != null) {
+    if (!isFullPlayerExpanded && showVerifyQueueDialog && activeWsForSearch != null) {
         val targetWs = activeWsForSearch
         NativeVerifyQueueDialog(
             workspaceId = targetWs.id,
@@ -3297,7 +3367,6 @@ private fun NativeMainShell(
                 statusBanner = "真播校验完成：${summary.playableCount}/${summary.totalSites} 站实测可播（CMS ${summary.cmsCount} · SSR/HTML ${summary.htmlSsrCount}）"
             },
             onPlaySampleStream = { item ->
-                showVerifyQueueDialog = false
                 launchPlayerWithHistory(
                     item.sampleTitle.ifBlank { item.siteName },
                     item.siteName,
@@ -3335,12 +3404,11 @@ private fun NativeMainShell(
         )
     }
 
-    if (showSilentSniffDialog) {
+    if (!isFullPlayerExpanded && showSilentSniffDialog) {
         NativeSilentSniffAndAdblockDialog(
             initialUrl = prefilledQuickUrl?.second.orEmpty(),
             globalProxyEnabled = snapshot.proxyConfig.enabled,
             onPlayStream = { streamUrl, streamTitle, referer, _, isHls, useProxy ->
-                showSilentSniffDialog = false
                 val hostLabel = try {
                     java.net.URL(referer.ifBlank { streamUrl }).host.orEmpty().ifBlank { "静默嗅探" }
                 } catch (_: Throwable) {
@@ -3358,14 +3426,13 @@ private fun NativeMainShell(
                 )
             },
             onOpenInAppBrowser = { url ->
-                showSilentSniffDialog = false
                 launchPlayableInAppBrowser(url)
             },
             onDismiss = { showSilentSniffDialog = false },
         )
     }
 
-    if (showBatchProbeDialog && activeWsForSearch != null) {
+    if (!isFullPlayerExpanded && showBatchProbeDialog && activeWsForSearch != null) {
         val targetWs = activeWsForSearch
         NativeBatchProbeDialog(
             workspaceLabel = targetWs.label,
@@ -3388,7 +3455,6 @@ private fun NativeMainShell(
                 }
             },
             onPlaySampleM3u8 = { item ->
-                showBatchProbeDialog = false
                 launchPlayerWithHistory(
                     item.siteName,
                     item.siteName,
@@ -3405,6 +3471,7 @@ private fun NativeMainShell(
                 if (found != null) {
                     showBatchProbeDialog = false
                     vodSearchSite = found
+                    savedVodSearchSiteId = found.id
                 }
             },
         )
@@ -3576,7 +3643,7 @@ private fun NativeMainShell(
     }
 
     val activeDeepPair = deepDebugPair
-    if (activeDeepPair != null) {
+    if (!isFullPlayerExpanded && activeDeepPair != null) {
         val (debugWsId, debugSite) = activeDeepPair
         val wsSites = snapshot.workspaces.firstOrNull { it.id == debugWsId }?.sites ?: listOf(debugSite)
         NativeDeepExtractorWorkbenchDialog(
@@ -3595,7 +3662,6 @@ private fun NativeMainShell(
                 }
             },
             onPlayDirectStream = { streamUrl, title, referer, useProxy ->
-                deepDebugPair = null
                 launchPlayerWithHistory(
                     title.ifBlank { debugSite.name },
                     debugSite.name,
@@ -3611,7 +3677,7 @@ private fun NativeMainShell(
         )
     }
 
-    if (showAutoPipelineDialog) {
+    if (!isFullPlayerExpanded && showAutoPipelineDialog) {
         val activeWsForPipeline = snapshot.activeWorkspace
         NativeAutoPipelineFullDialog(
             initialUrl = autoPipelineInitialUrl,
@@ -3634,7 +3700,6 @@ private fun NativeMainShell(
                 statusBanner = "自动流水线完成：提取 ${summary.extractedCount}/${summary.totalUrls} · 入库 ${summary.addedToWorkspaceCount} · 记忆 ${summary.memorySavedCount}"
             },
             onPlayDetectedStream = { streamUrl, title, pageUrl ->
-                showAutoPipelineDialog = false
                 launchPlayerWithHistory(
                     title.ifBlank { "自动提取流" },
                     "",
@@ -3716,13 +3781,12 @@ private fun NativeMainShell(
         )
     }
 
-    if (showManualExtractorLab) {
+    if (!isFullPlayerExpanded && showManualExtractorLab) {
         val targetWsId = snapshot.activeWorkspace?.id ?: snapshot.workspaces.firstOrNull()?.id.orEmpty()
         NativeManualExtractorLabDialog(
             workspaceId = targetWsId,
             useProxy = snapshot.proxyConfig.enabled,
             onOpenInAppBrowser = { url ->
-                showManualExtractorLab = false
                 launchPlayableInAppBrowser(url)
             },
             onWorkspaceUpdated = { updatedSnap, msg ->
@@ -11029,6 +11093,10 @@ private fun NativeVodSearchDialog(
     sites: List<NativeSiteItem>,
     globalProxyEnabled: Boolean,
     favoriteKeySet: Set<String> = emptySet(),
+    browserReturnTick: Int = 0,
+    preservedState: NativeVodSearchSessionState? = null,
+    onStateChanged: (NativeVodSearchSessionState) -> Unit = {},
+    onPersistDiscoveredCatalogs: (String, List<NativeVodCategory>, List<String>, String) -> Unit = { _, _, _, _ -> },
     onOpenPosterCodecSettings: () -> Unit = {},
     onToggleFavorite: (NativeVodSearchItem, List<NativeVodEpisode>, Boolean) -> Unit = { _, _, _ -> },
     onDismiss: () -> Unit,
@@ -11045,37 +11113,150 @@ private fun NativeVodSearchDialog(
     val proxyByBaseUrl = remember(sites) {
         sites.associate { it.baseUrl to it.useProxy }
     }
+    val initialSiteCatalogsPair = remember(site?.id, site?.searchUrlTemplate, site?.rawJson) {
+        if (site != null) NativeStore.readSiteSwitchableCatalogsAndSearchDirs(site)
+        else emptyList<NativeVodCategory>() to emptyList()
+    }
 
-    var keyword by remember(sessionKey) { mutableStateOf("") }
+    fun mergeCategories(existing: List<NativeVodCategory>, incoming: List<NativeVodCategory>): List<NativeVodCategory> {
+        if (incoming.isEmpty()) return existing
+        val out = ArrayList<NativeVodCategory>(existing.size + incoming.size)
+        val seen = HashSet<String>()
+        for (c in (existing + incoming)) {
+            val key = if (c.url.isNotBlank()) c.url.trim().lowercase(Locale.US) else "${c.kind}:${c.id.ifBlank { c.name.lowercase(Locale.US) }}"
+            if (seen.add(key)) out.add(c)
+        }
+        return out.take(32)
+    }
+
+    fun mergeSearchDirs(existing: List<String>, incoming: List<String>): List<String> {
+        if (incoming.isEmpty()) return existing
+        val out = ArrayList<String>(existing.size + incoming.size)
+        val seen = HashSet<String>()
+        for (raw in (existing + incoming)) {
+            val clean = raw.trim()
+            if (clean.isEmpty() || clean.contains("{slug}")) continue
+            val key = clean.lowercase(Locale.US)
+            if (seen.add(key)) out.add(clean)
+        }
+        return out.take(12)
+    }
+
+    fun formatSearchDirChipLabel(rawTpl: String): String {
+        val noOrigin = rawTpl.trim().replace(Regex("^https?://[^/]+", RegexOption.IGNORE_CASE), "")
+        val compact = noOrigin.ifBlank { rawTpl.trim() }
+            .replace("{query}", "{q}")
+            .replace("-------------", "…")
+        return if (compact.length > 24) compact.take(23) + "…" else compact
+    }
+
+    var keyword by remember(sessionKey) { mutableStateOf(preservedState?.keyword ?: "") }
     var isSearching by remember(sessionKey) { mutableStateOf(false) }
     var isSyncingBg by remember(sessionKey) { mutableStateOf(false) }
-    var statusOk by remember(sessionKey) { mutableStateOf(false) }
-    var statusMessage by remember(sessionKey) { mutableStateOf("") }
-    var cacheBadgeText by remember(sessionKey) { mutableStateOf("") }
-    var resultItems by remember(sessionKey) { mutableStateOf<List<NativeVodSearchItem>>(emptyList()) }
-    var categories by remember(sessionKey) { mutableStateOf<List<NativeVodCategory>>(emptyList()) }
-    var selectedTypeId by remember(sessionKey) { mutableStateOf("") }
-    var currentPage by remember(sessionKey) { mutableStateOf(1) }
-    var pageCount by remember(sessionKey) { mutableStateOf(1) }
-    var totalCount by remember(sessionKey) { mutableStateOf(0) }
-    var hasSearched by remember(sessionKey) { mutableStateOf(false) }
-    var expandedKey by remember(sessionKey) { mutableStateOf<String?>(null) }
-    var selectedLineIndex by remember(sessionKey) { mutableStateOf(0) }
+    var isSniffingDirs by remember(sessionKey) { mutableStateOf(false) }
+    var statusOk by remember(sessionKey) { mutableStateOf(preservedState?.statusOk ?: false) }
+    var statusMessage by remember(sessionKey) { mutableStateOf(preservedState?.statusMessage ?: "") }
+    var cacheBadgeText by remember(sessionKey) { mutableStateOf(preservedState?.cacheBadgeText ?: "") }
+    var resultItems by remember(sessionKey) { mutableStateOf(preservedState?.resultItems ?: emptyList()) }
+    var categories by remember(sessionKey) {
+        mutableStateOf(mergeCategories(preservedState?.categories ?: emptyList(), initialSiteCatalogsPair.first))
+    }
+    var searchDirs by remember(sessionKey) {
+        mutableStateOf(mergeSearchDirs(preservedState?.searchDirs ?: emptyList(), initialSiteCatalogsPair.second))
+    }
+    var selectedTypeId by remember(sessionKey) { mutableStateOf(preservedState?.selectedTypeId ?: "") }
+    var selectedCatalogUrl by remember(sessionKey) { mutableStateOf(preservedState?.selectedCatalogUrl ?: "") }
+    var activeSearchTemplate by remember(sessionKey) {
+        mutableStateOf(
+            preservedState?.activeSearchTemplate?.takeIf { it.isNotBlank() }
+                ?: initialSiteCatalogsPair.second.firstOrNull().orEmpty()
+                .ifBlank { site?.searchUrlTemplate.orEmpty() }
+        )
+    }
+    var catalogsExpanded by remember(sessionKey) { mutableStateOf(false) }
+    var currentPage by remember(sessionKey) { mutableStateOf(preservedState?.currentPage ?: 1) }
+    var pageCount by remember(sessionKey) { mutableStateOf(preservedState?.pageCount ?: 1) }
+    var totalCount by remember(sessionKey) { mutableStateOf(preservedState?.totalCount ?: 0) }
+    var hasSearched by remember(sessionKey) { mutableStateOf(preservedState?.hasSearched ?: false) }
+    var expandedKey by remember(sessionKey) { mutableStateOf(preservedState?.expandedKey) }
+    var selectedLineIndex by remember(sessionKey) { mutableStateOf(preservedState?.selectedLineIndex ?: 0) }
     var showAllEpisodesForKey by remember(sessionKey) { mutableStateOf<String?>(null) }
-    var directStreamOnly by remember(sessionKey) { mutableStateOf(false) }
+    var directStreamOnly by remember(sessionKey) { mutableStateOf(preservedState?.directStreamOnly ?: false) }
     var searchPageSize by remember { mutableIntStateOf(NativeStore.getSearchPageSize(context)) }
     var layoutMode by remember { mutableStateOf(NativeStore.getVodLayoutMode(context)) }
     var recentKeywords by remember(sessionKey) { mutableStateOf<List<String>>(emptyList()) }
     var suggestBatchIndex by remember(sessionKey) { mutableStateOf(0) }
+    var lastObservedBrowserTick by remember(sessionKey) { mutableIntStateOf(browserReturnTick) }
     var cookieStatus by remember(sessionKey) {
         mutableStateOf(
             site?.baseUrl?.takeIf { it.isNotBlank() }?.let { NativeStore.getEphemeralHostSessionStatus(it) }
                 ?: NativeStore.NativeSessionCookieStatus(active = false)
         )
     }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = preservedState?.scrollIndex ?: 0,
+        initialFirstVisibleItemScrollOffset = preservedState?.scrollOffset ?: 0,
+    )
 
-    LaunchedEffect(site?.baseUrl, isSearching, isSyncingBg) {
+    LaunchedEffect(initialSiteCatalogsPair) {
+        if (initialSiteCatalogsPair.first.isNotEmpty()) {
+            categories = mergeCategories(categories, initialSiteCatalogsPair.first)
+        }
+        if (initialSiteCatalogsPair.second.isNotEmpty()) {
+            searchDirs = mergeSearchDirs(searchDirs, initialSiteCatalogsPair.second)
+            if (activeSearchTemplate.isBlank()) {
+                activeSearchTemplate = initialSiteCatalogsPair.second.first()
+            }
+        }
+    }
+
+    LaunchedEffect(
+        sessionKey,
+        keyword,
+        statusOk,
+        statusMessage,
+        cacheBadgeText,
+        resultItems,
+        categories,
+        searchDirs,
+        selectedTypeId,
+        selectedCatalogUrl,
+        activeSearchTemplate,
+        currentPage,
+        pageCount,
+        totalCount,
+        hasSearched,
+        expandedKey,
+        selectedLineIndex,
+        directStreamOnly,
+        listState.firstVisibleItemIndex,
+    ) {
+        onStateChanged(
+            NativeVodSearchSessionState(
+                keyword = keyword,
+                statusOk = statusOk,
+                statusMessage = statusMessage,
+                cacheBadgeText = cacheBadgeText,
+                resultItems = resultItems,
+                categories = categories,
+                searchDirs = searchDirs,
+                selectedTypeId = selectedTypeId,
+                selectedCatalogUrl = selectedCatalogUrl,
+                activeSearchTemplate = activeSearchTemplate,
+                currentPage = currentPage,
+                pageCount = pageCount,
+                totalCount = totalCount,
+                hasSearched = hasSearched,
+                expandedKey = expandedKey,
+                selectedLineIndex = selectedLineIndex,
+                directStreamOnly = directStreamOnly,
+                scrollIndex = listState.firstVisibleItemIndex,
+                scrollOffset = listState.firstVisibleItemScrollOffset,
+            )
+        )
+    }
+
+    LaunchedEffect(site?.baseUrl, isSearching, isSyncingBg, browserReturnTick) {
         val targetBase = site?.baseUrl?.trim().orEmpty()
         if (targetBase.isEmpty()) {
             cookieStatus = NativeStore.NativeSessionCookieStatus(active = false)
@@ -11175,227 +11356,347 @@ private fun NativeVodSearchDialog(
             }
     }
 
-    val executeQuery: (String, Int, String, Boolean, Boolean) -> Unit = { rawQ, targetPage, targetTypeId, recordRecent, forceRefresh ->
-        if (!isSearching) {
-            val q = rawQ.trim()
-            val safePage = targetPage.coerceAtLeast(1)
-            val cacheScope = site?.baseUrl?.trim().orEmpty().ifBlank { "__aggregate__" }
-            keyword = q
-            selectedTypeId = targetTypeId
-            isSearching = true
-            scope.launch {
-                try {
-                    if (recordRecent && q.isNotEmpty()) {
-                        val nextRecent = withContext(Dispatchers.IO) {
-                            NativeStore.addRecentVodSearch(context, q)
-                        }
-                        recentKeywords = nextRecent
+    fun executeQuery(
+        rawQ: String,
+        targetPage: Int,
+        targetTypeId: String,
+        recordRecent: Boolean,
+        forceRefresh: Boolean,
+        targetCatalogUrl: String = selectedCatalogUrl,
+        overrideSearchTemplate: String = activeSearchTemplate,
+    ) {
+        if (isSearching) return
+        val q = rawQ.trim()
+        val safePage = targetPage.coerceAtLeast(1)
+        val cleanCatUrl = if (q.isNotEmpty()) "" else targetCatalogUrl.trim()
+        val effectiveTypeId = if (q.isNotEmpty()) "" else targetTypeId
+        val cacheScope = site?.baseUrl?.trim().orEmpty().ifBlank { "__aggregate__" }
+        val cacheTypeKey = if (cleanCatUrl.isNotEmpty()) "url:$cleanCatUrl" else effectiveTypeId
+        val effectiveSearchTpl = overrideSearchTemplate.trim().ifBlank { site?.searchUrlTemplate.orEmpty() }
+        keyword = q
+        selectedTypeId = effectiveTypeId
+        selectedCatalogUrl = cleanCatUrl
+        if (effectiveSearchTpl.isNotBlank()) activeSearchTemplate = effectiveSearchTpl
+        isSearching = true
+        scope.launch {
+            try {
+                if (recordRecent && q.isNotEmpty()) {
+                    val nextRecent = withContext(Dispatchers.IO) {
+                        NativeStore.addRecentVodSearch(context, q)
                     }
+                    recentKeywords = nextRecent
+                }
 
-                    // 1) Instant frame-1 load from persistent local catalog cache!
-                    val cached = if (!forceRefresh) {
-                        withContext(Dispatchers.IO) {
-                            NativeCatalogCache.loadCachedQuery(
+                // 1) Instant frame-1 load from persistent local catalog cache!
+                val cached = if (!forceRefresh) {
+                    withContext(Dispatchers.IO) {
+                        NativeCatalogCache.loadCachedQuery(
+                            context = context,
+                            scopeKey = cacheScope,
+                            keyword = q,
+                            typeId = cacheTypeKey,
+                            page = safePage,
+                            pageSize = searchPageSize,
+                        )
+                    }
+                } else null
+
+                if (cached != null && cached.items.isNotEmpty()) {
+                    hasSearched = true
+                    statusOk = true
+                    statusMessage = cached.message.ifBlank { "已秒开 ${cached.items.size} 部" }
+                    cacheBadgeText = "本地秒开 · ${NativeStore.formatRelativeTime(cached.savedAtMs)}"
+                    resultItems = cached.items
+                    currentPage = cached.page
+                    pageCount = cached.pageCount
+                    totalCount = cached.total
+                    if (cached.categories.isNotEmpty()) {
+                        categories = mergeCategories(categories, cached.categories)
+                    }
+                    expandedKey = null
+                    selectedLineIndex = 0
+                    isSearching = false
+                    // Immediately warm visible + lookahead covers from persistent JXL cache
+                    val warmCount = NativePosterLoader.getCodecPrefs(context).preloadCount.coerceAtLeast(8)
+                    val cachedWarm = cached.items.take(warmCount).mapNotNull { vod ->
+                        val vodProxy = globalProxyEnabled || (site?.useProxy ?: (proxyByBaseUrl[vod.sourceBaseUrl] == true))
+                        vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, vodProxy) }
+                    }
+                    if (cachedWarm.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            NativePosterLoader.prefetch(context, cachedWarm, maxDimPx = decodeDimForLayout)
+                        }
+                    }
+                    return@launch
+                }
+
+                if (forceRefresh && resultItems.isNotEmpty()) {
+                    isSyncingBg = true
+                } else {
+                    cacheBadgeText = ""
+                }
+
+                if (site != null) {
+                    val useProxy = site.useProxy || globalProxyEnabled
+                    val res = withContext(Dispatchers.IO) {
+                        NativeStore.searchVodCatalog(
+                            siteName = site.name,
+                            rawBaseUrl = site.baseUrl,
+                            keyword = q,
+                            useProxy = useProxy,
+                            cachedCmsApiUrl = site.cmsApiUrl,
+                            page = safePage,
+                            typeId = effectiveTypeId,
+                            customSearchTemplate = effectiveSearchTpl,
+                            homePageUrl = site.homePageUrl,
+                            searchTemplateLocked = site.searchTemplateLocked && effectiveSearchTpl == site.searchUrlTemplate,
+                            dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
+                            maxItems = searchPageSize,
+                            browseCatalogUrl = cleanCatUrl,
+                        )
+                    }
+                    hasSearched = true
+                    statusOk = res.ok
+                    statusMessage = res.message
+                    cacheBadgeText = ""
+                    val nextMergedCats = mergeCategories(categories, res.categories)
+                    val incomingDirs = ArrayList<String>().apply {
+                        if (res.searchTemplateUrl.isNotBlank()) add(res.searchTemplateUrl)
+                        addAll(res.discoveredSearchTemplates)
+                    }
+                    val nextMergedDirs = mergeSearchDirs(searchDirs, incomingDirs)
+                    if (nextMergedCats != categories) categories = nextMergedCats
+                    if (nextMergedDirs != searchDirs) searchDirs = nextMergedDirs
+                    if (res.searchTemplateUrl.isNotBlank() && res.ok) {
+                        activeSearchTemplate = res.searchTemplateUrl
+                    }
+                    if (res.categories.isNotEmpty() || incomingDirs.isNotEmpty()) {
+                        onPersistDiscoveredCatalogs(
+                            site.id,
+                            nextMergedCats,
+                            nextMergedDirs,
+                            if (res.ok && res.searchTemplateUrl.isNotBlank()) res.searchTemplateUrl else "",
+                        )
+                    }
+                    if (res.ok || !forceRefresh) {
+                        resultItems = res.items
+                        currentPage = res.page
+                        pageCount = res.pageCount
+                        totalCount = res.total
+                        expandedKey = null
+                        selectedLineIndex = 0
+                    }
+                    if (res.ok && res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
+                        onDiscoveredEndpoints(mapOf(site.id to res.endpointUrl))
+                    }
+                    if (res.ok && res.items.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            NativeCatalogCache.saveQueryResult(
                                 context = context,
                                 scopeKey = cacheScope,
                                 keyword = q,
-                                typeId = targetTypeId,
-                                page = safePage,
+                                typeId = cacheTypeKey,
+                                page = res.page,
                                 pageSize = searchPageSize,
+                                endpointUrl = res.endpointUrl,
+                                message = res.message,
+                                pageCount = res.pageCount,
+                                total = res.total,
+                                categories = nextMergedCats,
+                                items = res.items,
                             )
                         }
-                    } else null
-
-                    if (cached != null && cached.items.isNotEmpty()) {
-                        hasSearched = true
-                        statusOk = true
-                        statusMessage = cached.message.ifBlank { "已秒开 ${cached.items.size} 部" }
-                        cacheBadgeText = "本地秒开 · ${NativeStore.formatRelativeTime(cached.savedAtMs)}"
-                        resultItems = cached.items
-                        currentPage = cached.page
-                        pageCount = cached.pageCount
-                        totalCount = cached.total
-                        if (cached.categories.isNotEmpty()) categories = cached.categories
+                    }
+                    if (res.ok && nextMergedCats.isEmpty()) {
+                        val discoveredApi = res.endpointUrl.ifBlank { site.cmsApiUrl }
+                        scope.launch {
+                            val cats = withContext(Dispatchers.IO) {
+                                NativeStore.fetchVodCategories(
+                                    rawBaseUrl = site.baseUrl,
+                                    useProxy = useProxy,
+                                    cachedCmsApiUrl = discoveredApi,
+                                )
+                            }
+                            if (cats.isNotEmpty()) categories = mergeCategories(categories, cats)
+                        }
+                    }
+                    if (res.ok && res.items.isNotEmpty()) {
+                        val warmCount = NativePosterLoader.getCodecPrefs(context).preloadCount.coerceAtLeast(8)
+                        val posterItems = res.items.take(warmCount).mapNotNull { vod ->
+                            vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, useProxy) }
+                        }
+                        if (posterItems.isNotEmpty()) {
+                            scope.launch(Dispatchers.IO) {
+                                NativePosterLoader.prefetch(
+                                    context = context,
+                                    items = posterItems,
+                                    maxDimPx = decodeDimForLayout,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    val agg = withContext(Dispatchers.IO) {
+                        NativeStore.searchVodAcrossSites(
+                            sites = sites,
+                            keyword = q,
+                            globalProxyEnabled = globalProxyEnabled,
+                        )
+                    }
+                    hasSearched = true
+                    statusOk = agg.ok
+                    statusMessage = agg.message
+                    cacheBadgeText = ""
+                    if (agg.ok || !forceRefresh) {
+                        resultItems = agg.items
+                        currentPage = 1
+                        pageCount = 1
+                        totalCount = agg.items.size
                         expandedKey = null
                         selectedLineIndex = 0
-                        isSearching = false
-                        // Immediately warm visible + lookahead covers from persistent JXL cache
+                    }
+                    if (agg.discoveredEndpoints.isNotEmpty()) {
+                        onDiscoveredEndpoints(agg.discoveredEndpoints)
+                    }
+                    if (agg.ok && agg.items.isNotEmpty()) {
+                        scope.launch(Dispatchers.IO) {
+                            NativeCatalogCache.saveQueryResult(
+                                context = context,
+                                scopeKey = cacheScope,
+                                keyword = q,
+                                typeId = "",
+                                page = 1,
+                                pageSize = searchPageSize,
+                                endpointUrl = "",
+                                message = agg.message,
+                                pageCount = 1,
+                                total = agg.items.size,
+                                categories = emptyList(),
+                                items = agg.items,
+                            )
+                        }
                         val warmCount = NativePosterLoader.getCodecPrefs(context).preloadCount.coerceAtLeast(8)
-                        val cachedWarm = cached.items.take(warmCount).mapNotNull { vod ->
-                            val vodProxy = globalProxyEnabled || (site?.useProxy ?: (proxyByBaseUrl[vod.sourceBaseUrl] == true))
+                        val posterItems = agg.items.take(warmCount).mapNotNull { vod ->
+                            val vodProxy = globalProxyEnabled || (proxyByBaseUrl[vod.sourceBaseUrl] == true)
                             vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, vodProxy) }
                         }
-                        if (cachedWarm.isNotEmpty()) {
+                        if (posterItems.isNotEmpty()) {
                             scope.launch(Dispatchers.IO) {
-                                NativePosterLoader.prefetch(context, cachedWarm, maxDimPx = decodeDimForLayout)
-                            }
-                        }
-                        // Do not auto-hit network when instant local cache hits; user taps refresh button for latest!
-                        return@launch
-                    }
-
-                    if (forceRefresh && resultItems.isNotEmpty()) {
-                        isSyncingBg = true
-                    } else {
-                        cacheBadgeText = ""
-                    }
-
-                    if (site != null) {
-                        val useProxy = site.useProxy || globalProxyEnabled
-                        val res = withContext(Dispatchers.IO) {
-                            NativeStore.searchVodCatalog(
-                                siteName = site.name,
-                                rawBaseUrl = site.baseUrl,
-                                keyword = q,
-                                useProxy = useProxy,
-                                cachedCmsApiUrl = site.cmsApiUrl,
-                                page = safePage,
-                                typeId = targetTypeId,
-                                customSearchTemplate = site.searchUrlTemplate,
-                                homePageUrl = site.homePageUrl,
-                                searchTemplateLocked = site.searchTemplateLocked,
-                                dynamicPlayerEndpoint = site.dynamicPlayerEndpoint,
-                                maxItems = searchPageSize,
-                            )
-                        }
-                        hasSearched = true
-                        statusOk = res.ok
-                        statusMessage = res.message
-                        cacheBadgeText = ""
-                        if (res.ok || !forceRefresh) {
-                            resultItems = res.items
-                            currentPage = res.page
-                            pageCount = res.pageCount
-                            totalCount = res.total
-                            if (res.categories.isNotEmpty()) {
-                                categories = res.categories
-                            }
-                            expandedKey = null
-                            selectedLineIndex = 0
-                        }
-                        if (res.ok && res.endpointUrl.isNotBlank() && res.endpointUrl != site.cmsApiUrl) {
-                            onDiscoveredEndpoints(mapOf(site.id to res.endpointUrl))
-                        }
-                        if (res.ok && res.items.isNotEmpty()) {
-                            scope.launch(Dispatchers.IO) {
-                                NativeCatalogCache.saveQueryResult(
+                                NativePosterLoader.prefetch(
                                     context = context,
-                                    scopeKey = cacheScope,
-                                    keyword = q,
-                                    typeId = targetTypeId,
-                                    page = res.page,
-                                    pageSize = searchPageSize,
-                                    endpointUrl = res.endpointUrl,
-                                    message = res.message,
-                                    pageCount = res.pageCount,
-                                    total = res.total,
-                                    categories = res.categories.ifEmpty { categories },
-                                    items = res.items,
+                                    items = posterItems,
+                                    maxDimPx = decodeDimForLayout,
                                 )
                             }
                         }
-                        if (res.ok && categories.isEmpty()) {
-                            val discoveredApi = res.endpointUrl.ifBlank { site.cmsApiUrl }
-                            scope.launch {
-                                val cats = withContext(Dispatchers.IO) {
-                                    NativeStore.fetchVodCategories(
-                                        rawBaseUrl = site.baseUrl,
-                                        useProxy = useProxy,
-                                        cachedCmsApiUrl = discoveredApi,
-                                    )
-                                }
-                                if (cats.isNotEmpty()) categories = cats
-                            }
-                        }
-                        if (res.ok && res.items.isNotEmpty()) {
-                            val warmCount = NativePosterLoader.getCodecPrefs(context).preloadCount.coerceAtLeast(8)
-                            val posterItems = res.items.take(warmCount).mapNotNull { vod ->
-                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, useProxy) }
-                            }
-                            if (posterItems.isNotEmpty()) {
-                                scope.launch(Dispatchers.IO) {
-                                    NativePosterLoader.prefetch(
-                                        context = context,
-                                        items = posterItems,
-                                        maxDimPx = decodeDimForLayout,
-                                    )
-                                }
-                            }
-                        }
-                    } else {
-                        val agg = withContext(Dispatchers.IO) {
-                            NativeStore.searchVodAcrossSites(
-                                sites = sites,
-                                keyword = q,
-                                globalProxyEnabled = globalProxyEnabled,
-                            )
-                        }
-                        hasSearched = true
-                        statusOk = agg.ok
-                        statusMessage = agg.message
-                        cacheBadgeText = ""
-                        if (agg.ok || !forceRefresh) {
-                            resultItems = agg.items
-                            currentPage = 1
-                            pageCount = 1
-                            totalCount = agg.items.size
-                            expandedKey = null
-                            selectedLineIndex = 0
-                        }
-                        if (agg.discoveredEndpoints.isNotEmpty()) {
-                            onDiscoveredEndpoints(agg.discoveredEndpoints)
-                        }
-                        if (agg.ok && agg.items.isNotEmpty()) {
-                            scope.launch(Dispatchers.IO) {
-                                NativeCatalogCache.saveQueryResult(
-                                    context = context,
-                                    scopeKey = cacheScope,
-                                    keyword = q,
-                                    typeId = "",
-                                    page = 1,
-                                    pageSize = searchPageSize,
-                                    endpointUrl = "",
-                                    message = agg.message,
-                                    pageCount = 1,
-                                    total = agg.items.size,
-                                    categories = emptyList(),
-                                    items = agg.items,
-                                )
-                            }
-                            val warmCount = NativePosterLoader.getCodecPrefs(context).preloadCount.coerceAtLeast(8)
-                            val posterItems = agg.items.take(warmCount).mapNotNull { vod ->
-                                val vodProxy = globalProxyEnabled || (proxyByBaseUrl[vod.sourceBaseUrl] == true)
-                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, vodProxy) }
-                            }
-                            if (posterItems.isNotEmpty()) {
-                                scope.launch(Dispatchers.IO) {
-                                    NativePosterLoader.prefetch(
-                                        context = context,
-                                        items = posterItems,
-                                        maxDimPx = decodeDimForLayout,
-                                    )
-                                }
-                            }
-                        }
                     }
-                } finally {
-                    isSearching = false
-                    isSyncingBg = false
                 }
+            } finally {
+                isSearching = false
+                isSyncingBg = false
+            }
+        }
+    }
+
+    fun sniffSiteDirectories() {
+        val targetSite = site ?: return
+        if (isSniffingDirs) return
+        isSniffingDirs = true
+        scope.launch {
+            try {
+                val useProxy = targetSite.useProxy || globalProxyEnabled
+                val res = withContext(Dispatchers.IO) {
+                    NativeStore.sniffSearchDirectories(
+                        siteName = targetSite.name,
+                        rawBaseUrl = targetSite.baseUrl,
+                        keyword = keyword,
+                        useProxy = useProxy,
+                        cachedCmsApiUrl = targetSite.cmsApiUrl,
+                        customSearchTemplate = activeSearchTemplate.ifBlank { targetSite.searchUrlTemplate },
+                        homePageUrl = targetSite.homePageUrl,
+                        searchTemplateLocked = false,
+                        maxItems = searchPageSize,
+                    )
+                }
+                val newCats = mergeCategories(categories, res.discoveredCatalogs)
+                val candTemplates = buildList {
+                    if (res.bestSearchTemplate.isNotBlank()) add(res.bestSearchTemplate)
+                    res.candidates.forEach { c ->
+                        if (c.template.isNotBlank()) add(c.template)
+                    }
+                }
+                val newDirs = mergeSearchDirs(searchDirs, candTemplates)
+                categories = newCats
+                searchDirs = newDirs
+                val bestTpl = res.bestSearchTemplate.ifBlank { newDirs.firstOrNull().orEmpty() }
+                if (bestTpl.isNotBlank()) activeSearchTemplate = bestTpl
+                if (res.bestCmsApiUrl.isNotBlank() && res.bestCmsApiUrl != targetSite.cmsApiUrl) {
+                    onDiscoveredEndpoints(mapOf(targetSite.id to res.bestCmsApiUrl))
+                }
+                if (newCats.isNotEmpty() || newDirs.isNotEmpty()) {
+                    onPersistDiscoveredCatalogs(targetSite.id, newCats, newDirs, res.bestSearchTemplate)
+                }
+                if (res.ok && res.items.isNotEmpty() && resultItems.isEmpty()) {
+                    resultItems = res.items
+                    hasSearched = true
+                    statusOk = true
+                    statusMessage = "嗅探命中 · ${res.message}"
+                }
+                val summary = when {
+                    newCats.isNotEmpty() || newDirs.isNotEmpty() ->
+                        "已嗅探 ${newCats.size} 个浏览目录 · ${newDirs.size} 个搜片目录"
+                    res.needsBrowserAuth -> "站点触发验证，请先点「浏览器嗅探」过验证"
+                    else -> res.message.ifBlank { "暂未发现新目录" }
+                }
+                Toast.makeText(context, summary, Toast.LENGTH_SHORT).show()
+            } finally {
+                isSniffingDirs = false
             }
         }
     }
 
     val triggerSearch: (String) -> Unit = { rawQ ->
-        executeQuery(rawQ, 1, if (rawQ.trim().isNotEmpty()) "" else selectedTypeId, true, false)
+        val clean = rawQ.trim()
+        executeQuery(
+            rawQ = clean,
+            targetPage = 1,
+            targetTypeId = if (clean.isNotEmpty()) "" else selectedTypeId,
+            recordRecent = true,
+            forceRefresh = false,
+            targetCatalogUrl = if (clean.isNotEmpty()) "" else selectedCatalogUrl,
+            overrideSearchTemplate = activeSearchTemplate,
+        )
+    }
+
+    LaunchedEffect(browserReturnTick) {
+        if (browserReturnTick != lastObservedBrowserTick) {
+            lastObservedBrowserTick = browserReturnTick
+            if (site != null) {
+                val refreshed = withContext(Dispatchers.IO) {
+                    NativeStore.getEphemeralHostSessionStatus(site.baseUrl)
+                }
+                cookieStatus = refreshed
+                if (hasSearched && !statusOk && !isSearching) {
+                    executeQuery(
+                        rawQ = keyword,
+                        targetPage = currentPage,
+                        targetTypeId = selectedTypeId,
+                        recordRecent = false,
+                        forceRefresh = true,
+                        targetCatalogUrl = selectedCatalogUrl,
+                        overrideSearchTemplate = activeSearchTemplate,
+                    )
+                }
+            }
+        }
     }
 
     LaunchedEffect(sessionKey) {
         recentKeywords = withContext(Dispatchers.IO) {
             NativeStore.getRecentVodSearches(context)
         }
-        if (site != null) {
-            executeQuery("", 1, "", false, false)
+        if (site != null && !hasSearched) {
+            executeQuery("", 1, "", false, false, "")
         }
     }
 
@@ -11417,7 +11718,7 @@ private fun NativeVodSearchDialog(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // Header row with Refresh, JXL Settings, and Close icons
+                // Header row with Sniff Dirs, Refresh, and JXL Settings
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -11435,11 +11736,18 @@ private fun NativeVodSearchDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val activeCatName = remember(categories, selectedTypeId, selectedCatalogUrl) {
+                            categories.firstOrNull {
+                                (selectedCatalogUrl.isNotBlank() && it.url == selectedCatalogUrl) ||
+                                    (selectedTypeId.isNotBlank() && it.id == selectedTypeId)
+                            }?.name.orEmpty()
+                        }
                         Text(
                             text = if (site != null) {
                                 when {
+                                    activeCatName.isNotBlank() -> "当前目录：$activeCatName · 留空浏览 / 输入搜索"
                                     site.cmsApiUrl.isNotBlank() -> "CMS 接口 · 持久片单秒开"
-                                    site.searchUrlTemplate.isNotBlank() -> "目录 ${site.searchUrlTemplate.take(28)} · 留空拉最新"
+                                    activeSearchTemplate.isNotBlank() -> "搜片 ${formatSearchDirChipLabel(activeSearchTemplate)} · 留空拉最新"
                                     else -> "自动嗅探目录 · JXL 封面持久缓存"
                                 }
                             } else {
@@ -11451,7 +11759,44 @@ private fun NativeVodSearchDialog(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (site != null) {
+                            Surface(
+                                color = if (isSniffingDirs) StreamForgeLightColors.Blue100 else StreamForgeLightColors.Slate100,
+                                border = BorderStroke(1.dp, if (isSniffingDirs) StreamForgeLightColors.Blue200 else StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clickable(enabled = !isSniffingDirs) { sniffSiteDirectories() },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (isSniffingDirs) {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.6.dp,
+                                            color = StreamForgeLightColors.Blue600,
+                                            modifier = Modifier.size(11.dp),
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = StreamForgeIcons.Globe,
+                                            contentDescription = "嗅探目录",
+                                            tint = StreamForgeLightColors.Slate700,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isSniffingDirs) "嗅探中" else "嗅探目录",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (isSniffingDirs) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate700,
+                                    )
+                                }
+                            }
+                        }
                         Surface(
                             color = StreamForgeLightColors.Slate100,
                             border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
@@ -11459,7 +11804,7 @@ private fun NativeVodSearchDialog(
                             modifier = Modifier
                                 .size(30.dp)
                                 .clickable(enabled = !isSearching) {
-                                    executeQuery(keyword, currentPage, selectedTypeId, false, true)
+                                    executeQuery(keyword, currentPage, selectedTypeId, false, true, selectedCatalogUrl)
                                 },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
@@ -11585,25 +11930,152 @@ private fun NativeVodSearchDialog(
                     }
                 }
 
-                if (site != null && categories.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                // Compact wrapped switchable catalogs & sniffed search directories
+                if (site != null && (categories.isNotEmpty() || searchDirs.isNotEmpty())) {
+                    Surface(
+                        color = StreamForgeLightColors.Slate50,
+                        border = BorderStroke(0.8.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(9.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        FilterChipPill(
-                            label = "全部分类",
-                            active = selectedTypeId.isEmpty() && keyword.isBlank(),
-                            onClick = { executeQuery("", 1, "", false, false) },
-                        )
-                        categories.forEach { cat ->
-                            FilterChipPill(
-                                label = cat.name,
-                                active = selectedTypeId == cat.id,
-                                onClick = { executeQuery("", 1, cat.id, false, false) },
-                            )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            if (categories.isNotEmpty()) {
+                                val maxCollapsed = 10
+                                val shownCats = if (catalogsExpanded || categories.size <= maxCollapsed) {
+                                    categories
+                                } else {
+                                    categories.take(maxCollapsed)
+                                }
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    val isHomeActive = selectedTypeId.isEmpty() && selectedCatalogUrl.isEmpty() && keyword.isBlank()
+                                    Surface(
+                                        color = if (isHomeActive) StreamForgeLightColors.Slate900 else StreamForgeLightColors.White,
+                                        border = BorderStroke(
+                                            0.8.dp,
+                                            if (isHomeActive) StreamForgeLightColors.Slate900 else StreamForgeLightColors.Slate200,
+                                        ),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.clickable(enabled = !isSearching) {
+                                            executeQuery("", 1, "", false, false, "")
+                                        },
+                                    ) {
+                                        Text(
+                                            text = "全部/最新",
+                                            fontSize = 10.sp,
+                                            fontWeight = if (isHomeActive) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (isHomeActive) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                    shownCats.forEach { cat ->
+                                        val isCatActive = (cat.url.isNotBlank() && selectedCatalogUrl == cat.url) ||
+                                            (cat.url.isBlank() && selectedTypeId == cat.id)
+                                        Surface(
+                                            color = if (isCatActive) StreamForgeLightColors.Blue600 else StreamForgeLightColors.White,
+                                            border = BorderStroke(
+                                                0.8.dp,
+                                                if (isCatActive) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                                            ),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable(enabled = !isSearching) {
+                                                val targetUrl = if (cat.kind == "html_cat") cat.url else ""
+                                                executeQuery("", 1, cat.id, false, false, targetUrl)
+                                            },
+                                        ) {
+                                            Text(
+                                                text = cat.name,
+                                                fontSize = 10.sp,
+                                                fontWeight = if (isCatActive) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (isCatActive) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                    if (categories.size > maxCollapsed) {
+                                        Surface(
+                                            color = StreamForgeLightColors.Blue50,
+                                            border = BorderStroke(0.8.dp, StreamForgeLightColors.Blue200),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable { catalogsExpanded = !catalogsExpanded },
+                                        ) {
+                                            Text(
+                                                text = if (catalogsExpanded) "收起" else "展开 +${categories.size - maxCollapsed}",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Blue700,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (searchDirs.isNotEmpty()) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "搜片目录",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = StreamForgeLightColors.Slate500,
+                                        modifier = Modifier.padding(end = 2.dp, top = 3.dp),
+                                    )
+                                    searchDirs.forEach { dirTpl ->
+                                        val isDirActive = activeSearchTemplate.equals(dirTpl, ignoreCase = true)
+                                        Surface(
+                                            color = if (isDirActive) StreamForgeLightColors.Blue50 else StreamForgeLightColors.White,
+                                            border = BorderStroke(
+                                                0.8.dp,
+                                                if (isDirActive) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                                            ),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable(enabled = !isSearching) {
+                                                activeSearchTemplate = dirTpl
+                                                onPersistDiscoveredCatalogs(site.id, categories, searchDirs, dirTpl)
+                                                if (keyword.isNotBlank()) {
+                                                    executeQuery(
+                                                        rawQ = keyword,
+                                                        targetPage = 1,
+                                                        targetTypeId = "",
+                                                        recordRecent = false,
+                                                        forceRefresh = true,
+                                                        targetCatalogUrl = "",
+                                                        overrideSearchTemplate = dirTpl,
+                                                    )
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        "已切换搜片目录：${formatSearchDirChipLabel(dirTpl)}",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                            },
+                                        ) {
+                                            Text(
+                                                text = formatSearchDirChipLabel(dirTpl),
+                                                fontSize = 9.5.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (isDirActive) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (isDirActive) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate600,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -11721,8 +12193,8 @@ private fun NativeVodSearchDialog(
                                 border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
                                 shape = RoundedCornerShape(6.dp),
                                 modifier = Modifier.clickable {
-                                    onVerifyAndRetry(site.baseUrl) {
-                                        executeQuery(keyword, 1, selectedTypeId, false, true)
+                                    onVerifyAndRetry(selectedCatalogUrl.ifBlank { site.baseUrl }) {
+                                        executeQuery(keyword, 1, selectedTypeId, false, true, selectedCatalogUrl)
                                     }
                                 },
                             ) {
@@ -11764,7 +12236,7 @@ private fun NativeVodSearchDialog(
                                     if (searchPageSize != sz) {
                                         searchPageSize = NativeStore.saveSearchPageSize(context, sz)
                                         if (hasSearched && site != null) {
-                                            executeQuery(keyword, 1, selectedTypeId, false, false)
+                                            executeQuery(keyword, 1, selectedTypeId, false, false, selectedCatalogUrl)
                                         }
                                     }
                                 },
@@ -11932,6 +12404,33 @@ private fun NativeVodSearchDialog(
                                 }
                             }
                         }
+                    } else if (isSearching) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(vertical = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.2.dp,
+                                color = StreamForgeLightColors.Blue600,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "正在拉取片单与解析可切换目录...",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Slate700,
+                            )
+                            Text(
+                                text = "如站点依赖前端渲染或会话 Cookie，将自动切换 WebView 内核解析",
+                                fontSize = 10.sp,
+                                color = StreamForgeLightColors.Slate500,
+                                modifier = Modifier.padding(top = 3.dp),
+                            )
+                        }
                     } else if (!hasSearched) {
                         Text(
                             text = if (site != null) {
@@ -11944,6 +12443,89 @@ private fun NativeVodSearchDialog(
                             color = StreamForgeLightColors.Slate500,
                             modifier = Modifier.padding(top = 8.dp),
                         )
+                    } else {
+                        Surface(
+                            color = StreamForgeLightColors.Slate50,
+                            border = BorderStroke(0.8.dp, StreamForgeLightColors.Slate200),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = if (statusOk) "当前筛选下暂无影片" else "暂未获取到片单卡片",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StreamForgeLightColors.Slate800,
+                                )
+                                Text(
+                                    text = if (site != null) {
+                                        "可点击下方「强制重试」重新启用 WebView 渲染抓取，或「嗅探目录」切换其他目录，也可在「浏览器嗅探」浏览后直接返回自动刷新。"
+                                    } else {
+                                        "可更换更短的关键词重新搜索，或检查网络与代理设置。"
+                                    },
+                                    fontSize = 10.5.sp,
+                                    lineHeight = 15.sp,
+                                    color = StreamForgeLightColors.Slate500,
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Surface(
+                                        color = StreamForgeLightColors.Blue600,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.clickable {
+                                            executeQuery(keyword, 1, selectedTypeId, false, true, selectedCatalogUrl)
+                                        },
+                                    ) {
+                                        Text(
+                                            text = "强制重试",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = StreamForgeLightColors.White,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        )
+                                    }
+                                    if (site != null) {
+                                        Surface(
+                                            color = StreamForgeLightColors.White,
+                                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable(enabled = !isSniffingDirs) { sniffSiteDirectories() },
+                                        ) {
+                                            Text(
+                                                text = if (isSniffingDirs) "嗅探中..." else "嗅探目录",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Slate700,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                        Surface(
+                                            color = StreamForgeLightColors.Blue50,
+                                            border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable {
+                                                onOpenBrowser(selectedCatalogUrl.ifBlank { site.baseUrl })
+                                            },
+                                        ) {
+                                            Text(
+                                                text = "浏览器打开",
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = StreamForgeLightColors.Blue700,
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -11955,7 +12537,7 @@ private fun NativeVodSearchDialog(
                     ) {
                         OutlinedButton(
                             enabled = !isSearching && currentPage > 1,
-                            onClick = { executeQuery(keyword, currentPage - 1, selectedTypeId, false, false) },
+                            onClick = { executeQuery(keyword, currentPage - 1, selectedTypeId, false, false, selectedCatalogUrl) },
                             modifier = Modifier.height(30.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             shape = RoundedCornerShape(7.dp),
@@ -11970,7 +12552,7 @@ private fun NativeVodSearchDialog(
                         )
                         OutlinedButton(
                             enabled = !isSearching && currentPage < pageCount,
-                            onClick = { executeQuery(keyword, currentPage + 1, selectedTypeId, false, false) },
+                            onClick = { executeQuery(keyword, currentPage + 1, selectedTypeId, false, false, selectedCatalogUrl) },
                             modifier = Modifier.height(30.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             shape = RoundedCornerShape(7.dp),
@@ -11992,7 +12574,7 @@ private fun NativeVodSearchDialog(
                     if (site != null) {
                         Spacer(Modifier.width(6.dp))
                         OutlinedButton(
-                            onClick = { onOpenBrowser(site.baseUrl) },
+                            onClick = { onOpenBrowser(selectedCatalogUrl.ifBlank { site.baseUrl }) },
                             border = BorderStroke(1.dp, StreamForgeLightColors.Slate300),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),

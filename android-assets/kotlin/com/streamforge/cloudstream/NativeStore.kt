@@ -243,6 +243,8 @@ data class NativeVodSearchItem(
 data class NativeVodCategory(
     val id: String,
     val name: String,
+    val url: String = "",
+    val kind: String = "cms",
 )
 
 data class NativeDebugLogEntry(
@@ -264,6 +266,7 @@ data class NativeVodSearchResult(
     val pageCount: Int = 1,
     val total: Int = 0,
     val searchTemplateUrl: String = "",
+    val discoveredSearchTemplates: List<String> = emptyList(),
 )
 
 data class NativeSearchDirCandidate(
@@ -294,6 +297,7 @@ data class NativeSniffDirectoryResult(
     val homepageHttpCode: Int = 0,
     val needsBrowserAuth: Boolean = false,
     val trace: List<String> = emptyList(),
+    val discoveredCatalogs: List<NativeVodCategory> = emptyList(),
 )
 
 data class NativePlayerPrefs(
@@ -3351,6 +3355,36 @@ object NativeStore {
             Triple(res.status, bodyStr, finalUrl)
         } catch (t: Throwable) {
             appendLog("WARN", "WV_RELAY", "${extractHost(targetUrl)} relay fail: ${t.message?.take(50)}")
+            null
+        }
+    }
+
+    /**
+     * Loads targetUrl inside a headless Chromium WebView with full JavaScript/DOM execution
+     * (sharing CookieManager & User-Agent) so SPA/Nuxt/React/Vue/Cloudflare-gated sites return
+     * their fully rendered video cards and navigation catalogs.
+     */
+    fun fetchRenderedHtmlViaWebViewRelay(
+        targetUrl: String,
+        timeoutMs: Int = 11_000,
+    ): Triple<Int, String, String>? {
+        val ctx = appContextRef ?: return null
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null
+        return try {
+            val relay = synchronized(searchRelayLock) {
+                searchWebViewRelay ?: WebViewStreamRelay(ctx).also { searchWebViewRelay = it }
+            }
+            val ua = getEphemeralHostSessionUserAgent(targetUrl)
+            val res = relay.fetchRenderedHtml(targetUrl, ua, timeoutMs)
+            if (res.error.isNotBlank() && res.status == 0) {
+                appendLog("WARN", "WV_RENDER", "${extractHost(targetUrl)} render error: ${res.error.take(60)}")
+                return null
+            }
+            val bodyStr = if (res.body.isNotEmpty()) String(res.body, Charsets.UTF_8) else ""
+            val finalUrl = res.finalUrl.ifBlank { targetUrl }
+            Triple(res.status, bodyStr, finalUrl)
+        } catch (t: Throwable) {
+            appendLog("WARN", "WV_RENDER", "${extractHost(targetUrl)} render fail: ${t.message?.take(50)}")
             null
         }
     }
@@ -7163,6 +7197,38 @@ class $className : MainAPI() {
             }
         }
 
+        // Step 1b: If Java HTTP got blocked/empty or had very few links (JS-rendered / Cloudflare session), try WebView relay
+        if ((homeHtml.isEmpty() || needsBrowserAuth || homeHtml.length < 3000) && System.currentTimeMillis() < deadlineMs - 2_000L) {
+            val wvFast = fetchHtmlViaWebViewRelay(effectiveHome, timeoutMs = 4_500)
+            val wvFastBody = wvFast?.body.orEmpty()
+            if (wvFast != null && wvFastBody.length >= 600 && !looksLikeAntiBotBody(wvFastBody, wvFast.status)) {
+                homeHtml = wvFastBody
+                homeReachable = true
+                homeHttpCode = wvFast.status
+                needsBrowserAuth = false
+                trace.add("WebView 会话拉取首页成功 (${wvFastBody.length / 1024}KB)")
+            } else {
+                val wvRendered = fetchRenderedHtmlViaWebViewRelay(effectiveHome, timeoutMs = 6_500)
+                val wvDomBody = wvRendered?.body.orEmpty()
+                if (wvRendered != null && wvDomBody.length >= 600 && !looksLikeAntiBotBody(wvDomBody, wvRendered.status)) {
+                    homeHtml = wvDomBody
+                    homeReachable = true
+                    homeHttpCode = wvRendered.status
+                    needsBrowserAuth = false
+                    trace.add("WebView DOM 渲染首页成功 (${wvDomBody.length / 1024}KB)")
+                }
+            }
+        }
+
+        val discoveredCatalogs = if (homeHtml.isNotEmpty()) {
+            extractHtmlNavigationCatalogs(homeHtml, effectiveHome, siteName)
+        } else {
+            emptyList()
+        }
+        if (discoveredCatalogs.isNotEmpty()) {
+            trace.add("解析出 ${discoveredCatalogs.size} 个可切换浏览目录")
+        }
+
         // Step 2: Sniff <form>, <a>, inline <script>, and up to 2 external theme/search JS bundles
         val (htmlSpecs, scriptUrls) = if (homeHtml.isNotEmpty()) {
             extractHtmlSearchCandidatesWithScripts(homeHtml, effectiveHome)
@@ -7236,7 +7302,7 @@ class $className : MainAPI() {
         if (cleanCachedCms.isNotEmpty()) {
             addSpec(SearchDirSpec("$cleanCachedCms?ac=detail&pg=1&wd={query}", "GET", "cms", "wd", "已存CMS接口", "cached"))
         }
-        val cleanCustomTpl = customSearchTemplate.trim()
+        val cleanCustomTpl = normalizeCustomSearchTemplate(customSearchTemplate)
         if (cleanCustomTpl.isNotEmpty()) {
             addSpec(SearchDirSpec(cleanCustomTpl, "GET", "html", "wd", if (searchTemplateLocked) "已锁定目录" else "已存搜索目录", "cached"))
         }
@@ -7246,6 +7312,7 @@ class $className : MainAPI() {
             addSpec(SearchDirSpec("$origin$suffix?ac=detail&pg=1&wd={query}", "GET", "cms", "wd", "标准CMS·$suffix", "cms"))
         }
         // High-coverage non-CMS VOD search templates (matches Web buildSearchCandidates)
+        addSpec(SearchDirSpec("/search/{query}", "GET", "html", "q", "路径/search/{q}", "preset"))
         addSpec(SearchDirSpec("/vodsearch/{query}-------------.html", "GET", "html", "wd", "MacCMS伪静态", "preset"))
         addSpec(SearchDirSpec("/index.php/vod/search.html?wd={query}", "GET", "html", "wd", "MacCMS动态", "preset"))
         addSpec(SearchDirSpec("/search.html?wd={query}", "GET", "html", "wd", "通用search.html", "preset"))
@@ -7453,6 +7520,7 @@ class $className : MainAPI() {
                 homepageHttpCode = homeHttpCode,
                 needsBrowserAuth = needsBrowserAuth,
                 trace = trace,
+                discoveredCatalogs = discoveredCatalogs,
             )
         }
 
@@ -7489,6 +7557,7 @@ class $className : MainAPI() {
             homepageHttpCode = homeHttpCode,
             needsBrowserAuth = needsBrowserAuth,
             trace = trace,
+            discoveredCatalogs = discoveredCatalogs,
         )
     }
 
@@ -7510,32 +7579,64 @@ class $className : MainAPI() {
         searchTemplateLocked: Boolean = false,
         dynamicPlayerEndpoint: String? = null,
         maxItems: Int = 40,
+        browseCatalogUrl: String = "",
     ): NativeVodSearchResult {
         val safePage = page.coerceAtLeast(1)
         val safeLimit = maxItems.coerceIn(6, 48)
         val t0 = System.currentTimeMillis()
-        val deadlineMs = t0 + 12_500L
+        val deadlineMs = t0 + 18_000L
         val origin = safeOriginOf(normalizeHttpUrlInput(rawBaseUrl))
         val effectiveReferer = normalizeHomePageUrl(homePageUrl, origin).ifBlank { "$origin/" }
 
-        // Fast path: if site already sniffed a non-CMS HTML/SSR search template and has NO CMS endpoint, go straight to it!
-        val hasDirectHtmlTemplate = cachedCmsApiUrl.isBlank() &&
-            (customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{query}") || customSearchTemplate.contains("{keyword}"))
-        var fastHtmlErr = ""
-        if (hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank()) {
-            val fastHtml = searchVodHtmlOrSsrFallback(
+        val cleanBrowseUrl = browseCatalogUrl.trim()
+        if (cleanBrowseUrl.isNotEmpty()) {
+            val catRes = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
                 rawBaseUrl = rawBaseUrl,
-                keyword = keyword,
+                keyword = "",
                 useProxy = useProxy,
                 customSearchTemplate = customSearchTemplate,
                 homePageUrl = homePageUrl,
                 searchTemplateLocked = searchTemplateLocked,
                 dynamicPlayerEndpoint = dynamicPlayerEndpoint,
                 deadlineMs = deadlineMs,
+                browseCatalogUrl = cleanBrowseUrl,
+                page = safePage,
+            )
+            if (catRes.ok) return catRes
+            return NativeVodSearchResult(
+                ok = false,
+                message = "目录加载失败：${catRes.message}",
+                latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                categories = catRes.categories,
+                discoveredSearchTemplates = catRes.discoveredSearchTemplates,
+            )
+        }
+
+        val normCustomTpl = normalizeCustomSearchTemplate(customSearchTemplate)
+        // Fast path: if site already sniffed a non-CMS HTML/SSR search template and has NO CMS endpoint, go straight to it!
+        val hasDirectHtmlTemplate = cachedCmsApiUrl.isBlank() &&
+            (normCustomTpl.contains("{q}") || normCustomTpl.contains("{query}") || normCustomTpl.contains("{keyword}"))
+        var fastHtmlErr = ""
+        var fastHtmlCats: List<NativeVodCategory> = emptyList()
+        var fastHtmlDirs: List<String> = emptyList()
+        if (hasDirectHtmlTemplate && typeId.isBlank()) {
+            val fastHtml = searchVodHtmlOrSsrFallback(
+                siteName = siteName,
+                rawBaseUrl = rawBaseUrl,
+                keyword = keyword,
+                useProxy = useProxy,
+                customSearchTemplate = normCustomTpl,
+                homePageUrl = homePageUrl,
+                searchTemplateLocked = searchTemplateLocked,
+                dynamicPlayerEndpoint = dynamicPlayerEndpoint,
+                deadlineMs = deadlineMs,
+                page = safePage,
             )
             if (fastHtml.ok) return fastHtml
             fastHtmlErr = fastHtml.message
+            fastHtmlCats = fastHtml.categories
+            fastHtmlDirs = fastHtml.discoveredSearchTemplates
             // Respect locked non-CMS search template: do not overwrite with misleading CMS HTTP 404
             if (searchTemplateLocked && fastHtmlErr.isNotBlank()) {
                 appendLog("WARN", "HTML_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$fastHtmlErr")
@@ -7543,6 +7644,8 @@ class $className : MainAPI() {
                     ok = false,
                     message = "搜片失败：$fastHtmlErr",
                     latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+                    categories = fastHtmlCats,
+                    discoveredSearchTemplates = fastHtmlDirs,
                 )
             }
         }
@@ -7706,24 +7809,29 @@ class $className : MainAPI() {
             if (hit != null) return hit
         }
 
-        // Fallback: Non-CMS SSR Hydration & HTML rule search engine (parallel + homepage form sniff)
+        // Fallback: Non-CMS SSR Hydration & HTML rule search engine (parallel + homepage form sniff + WebView render)
         var fallbackMsg = fastHtmlErr
-        if (!hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
+        var fallbackCats = fastHtmlCats
+        var fallbackDirs = fastHtmlDirs
+        if (!hasDirectHtmlTemplate && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
             val htmlFallback = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
                 rawBaseUrl = rawBaseUrl,
                 keyword = keyword,
                 useProxy = useProxy,
-                customSearchTemplate = customSearchTemplate,
+                customSearchTemplate = normCustomTpl,
                 homePageUrl = homePageUrl,
                 searchTemplateLocked = searchTemplateLocked,
                 dynamicPlayerEndpoint = dynamicPlayerEndpoint,
                 deadlineMs = deadlineMs,
+                page = safePage,
             )
             if (htmlFallback.ok && (htmlFallback.items.isNotEmpty() || htmlFallback.searchTemplateUrl.isNotBlank() || htmlFallback.endpointUrl.isNotBlank())) {
                 return htmlFallback
             }
             fallbackMsg = htmlFallback.message
+            if (htmlFallback.categories.isNotEmpty()) fallbackCats = htmlFallback.categories
+            if (htmlFallback.discoveredSearchTemplates.isNotEmpty()) fallbackDirs = htmlFallback.discoveredSearchTemplates
         }
         val finalReason = fallbackMsg.ifBlank { lastErr }
         appendLog("WARN", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$finalReason")
@@ -7731,6 +7839,8 @@ class $className : MainAPI() {
             ok = false,
             message = "搜片失败：$finalReason",
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
+            categories = fallbackCats,
+            discoveredSearchTemplates = fallbackDirs,
         )
     }
 
@@ -9367,9 +9477,9 @@ class $className : MainAPI() {
     private val NEXT_DATA_REGEX = Regex("<script[^>]+id\\s*=\\s*['\"]__NEXT_DATA__['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
     private val LD_JSON_REGEX = Regex("<script[^>]+type\\s*=\\s*['\"]application/ld\\+json['\"][^>]*>([\\s\\S]*?)</script>", RegexOption.IGNORE_CASE)
     private val WINDOW_STATE_REGEX = Regex("window\\.(?:__INITIAL_STATE__|__NUXT_DATA__|__PRELOADED_STATE__)\\s*=\\s*(\\{[\\s\\S]{20,200000}?\\})\\s*;?\\s*</script>", RegexOption.IGNORE_CASE)
-    private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{4,600})>([\\s\\S]{0,1600}?)</a>", RegexOption.IGNORE_CASE)
+    private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{2,1400})>([\\s\\S]{0,4200}?)</a>", RegexOption.IGNORE_CASE)
     private val ATTR_HREF_REGEX = Regex("\\bhref\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
-    private val ATTR_TITLE_REGEX = Regex("\\b(?:title|alt)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val ATTR_TITLE_REGEX = Regex("\\b(?:title|alt|aria-label)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val ATTR_IMG_SRC_REGEX = Regex("\\b(?:data-original|data-src|data-lazy-src|data-lazy|data-echo|data-thumb|data-bg|data-poster|src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val CARD_IMG_ATTR_PRIORITY = listOf(
         Regex("\\bdata-original\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
@@ -11640,7 +11750,7 @@ class $className : MainAPI() {
         RegexOption.IGNORE_CASE,
     )
     private val DYNAMIC_CODE_SLUG_RE = Regex(
-        """^/(?:[a-z0-9]{1,8}/){0,3}[a-z]{2,8}-\d{2,6}(?:-[a-z0-9-]+)?(?:\.html?)?/?$""",
+        """^/(?:[a-z0-9]{1,10}/){0,3}(?:fc2-?ppv-?\d{5,8}|[a-z]{2,8}-\d{2,6}|\d{6}[-_]\d{2,4})(?:-[a-z0-9-]+)?(?:\.html?)?/?$""",
         RegexOption.IGNORE_CASE,
     )
     private val ACTION_TITLE_NOISE_RE = Regex(
@@ -12025,6 +12135,236 @@ class $className : MainAPI() {
         return pickSuggestedKeywords(pool, seedKey = extractHost(baseUrl), count = minOf(5, maxOf(1, pool.size)))
     }
 
+    /**
+     * Normalizes bare query-string templates such as `https://site/search?wd=` or `/search?q=`
+     * into explicit `{query}` templates so both saved and user-edited templates work consistently.
+     */
+    fun normalizeCustomSearchTemplate(rawTemplate: String): String {
+        val clean = rawTemplate.trim()
+        if (clean.isEmpty()) return ""
+        if (clean.contains("{query}") || clean.contains("{q}") || clean.contains("{keyword}") || clean.contains("{slug}")) {
+            return clean
+        }
+        if (clean.endsWith("=")) return "$clean{query}"
+        if (Regex("""/search/?$""", RegexOption.IGNORE_CASE).containsMatchIn(clean)) {
+            return "${clean.trimEnd('/')}/{query}"
+        }
+        return clean
+    }
+
+    /**
+     * Extracts switchable site browse directories / categories from `<nav>`, `<header>`, menu lists,
+     * and category-pattern links on the same origin.
+     */
+    fun extractHtmlNavigationCatalogs(
+        html: String,
+        baseUrl: String,
+        siteName: String = "",
+    ): List<NativeVodCategory> {
+        if (html.isBlank()) return emptyList()
+        val origin = safeOriginOf(normalizeHttpUrlInput(baseUrl))
+        if (origin.isBlank()) return emptyList()
+        val safeHtml = HTML_SCRIPT_STYLE_COMMENT_RE.replace(html, " ")
+        val normalizedRoot = origin.trimEnd('/').lowercase(Locale.US)
+        val cleanSiteName = siteName.trim().lowercase(Locale.US)
+
+        val navBlockRe = Regex("""<(?:nav|header)\b[^>]*>([\s\S]{10,40000}?)</(?:nav|header)>""", RegexOption.IGNORE_CASE)
+        val categoryPathRe = Regex(
+            """^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:vodtype|vodshow|type|show|cat|category|categories|channel|channels|genre|genres|tag|tags|list|sort|rank|ranking|top|new|latest|recent|hot|popular|trending|most-?viewed|most-?liked|uncensored|censored|chinese|sub|subtitle|subtitles|amateur|mosaic|movies?|movie|tv|series|drama|anime|bangumi|variety|documentary|makers?|studios?|labels?|fc2|jav|av|shorts?|4k|hd)(?:/[^?#]*)?(?:\?[^#]*)?$""",
+            RegexOption.IGNORE_CASE,
+        )
+        val skipPathRe = Regex(
+            """/(?:login|signin|signup|register|logout|account|member|user|profile|settings|search|vodsearch|vsearch|privacy|terms|policy|dmca|about|contact|help|faq|support|feedback|advertise|sponsor|affiliate|vip|pricing|donate|download|app|rss|feed|sitemap|cdn-cgi|static|assets)(?:/|$|\?|[-_.])""",
+            RegexOption.IGNORE_CASE,
+        )
+        val skipLabelRe = Regex(
+            """^(?:home|首页|主页|返回首页|登录|登入|注册|退出|搜索|搜片|search|login|sign\s*in|sign\s*up|register|menu|菜单|更多|more|all|全部|language|语言|english|日本語|中文|简体中文|繁體中文|한국어|app|下载|vip|客服|联系|关于|声明|隐私|条款|dmca|广告|收藏|历史|观看历史|上一页|下一页|prev|next|\d+)$""",
+            RegexOption.IGNORE_CASE,
+        )
+        val detailLikeRe = Regex(
+            """/(?:voddetail|detail|video|videos|play|vodplay|watch|episode|ep|v)/""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        val out = ArrayList<NativeVodCategory>(18)
+        val seenUrl = HashSet<String>()
+        val seenName = HashSet<String>()
+
+        fun absorbAnchors(chunk: String, requireCategoryPath: Boolean) {
+            for (m in HTML_ANCHOR_REGEX.findAll(chunk)) {
+                if (out.size >= 18) break
+                val attrs = m.groupValues[1]
+                val inner = m.groupValues[2]
+                val rawHref = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: continue
+                if (rawHref.isEmpty() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", true)) continue
+                val absUrl = resolveRelativeHttpUrl(baseUrl, rawHref)
+                if (absUrl.isEmpty() || !absUrl.startsWith(origin, ignoreCase = true)) continue
+                val normAbs = absUrl.substringBefore('#').trimEnd('/')
+                if (normAbs.lowercase(Locale.US) == normalizedRoot) continue
+                val pathAndQuery = try {
+                    val u = URL(absUrl)
+                    val q = u.query?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+                    "${u.path.ifBlank { "/" }}$q"
+                } catch (_: Throwable) {
+                    continue
+                }
+                val pathOnly = pathAndQuery.substringBefore('?')
+                if (skipPathRe.containsMatchIn(pathOnly) || isNonVideoCardUrl(absUrl)) continue
+                if (detailLikeRe.containsMatchIn(pathOnly) || isDynamicCodeSlugHref(pathOnly)) continue
+                val isCatPath = categoryPathRe.containsMatchIn(pathAndQuery)
+                if (requireCategoryPath && !isCatPath) continue
+                if (!requireCategoryPath && pathOnly.count { it == '/' } > 4) continue
+
+                val rawLabel = stripHtmlTagsCompact(inner, 28)
+                    .ifBlank { ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty() }
+                val label = stripHtmlTagsCompact(rawLabel, 24)
+                if (label.length !in 2..18) continue
+                if (skipLabelRe.matches(label) || isAdOrNoiseTitle(label) || looksLikeCodeOrMarkupTitle(label)) continue
+                if (cleanSiteName.length >= 2 && label.equals(cleanSiteName, ignoreCase = true)) continue
+                if (Regex("""^\d{1,2}:\d{2}""").containsMatchIn(label)) continue
+
+                val urlKey = normAbs.lowercase(Locale.US)
+                val nameKey = label.lowercase(Locale.US)
+                if (seenUrl.add(urlKey) && seenName.add(nameKey)) {
+                    out.add(
+                        NativeVodCategory(
+                            id = "cat_${kotlin.math.abs(urlKey.hashCode())}",
+                            name = label,
+                            url = normAbs,
+                            kind = "html_cat",
+                        )
+                    )
+                }
+            }
+        }
+
+        // Priority 1: Navigation / Header blocks (clean top-level site channels & categories)
+        navBlockRe.findAll(safeHtml).take(6).forEach { nm ->
+            absorbAnchors(nm.groupValues[1], requireCategoryPath = false)
+        }
+        // Priority 2: Explicit category-pattern links anywhere in document
+        if (out.size < 14) {
+            absorbAnchors(safeHtml, requireCategoryPath = true)
+        }
+        return out
+    }
+
+    /**
+     * Reads saved switchable browse catalogs (from `categories` / `discoveredCatalogs`) and
+     * sniffed search directory templates (from `searchUrlTemplate` / `rules` / `discoveredSearchTemplates`)
+     * directly from a site's stored JSON so NativeVodSearchDialog can show them immediately.
+     */
+    fun readSiteSwitchableCatalogsAndSearchDirs(site: NativeSiteItem): Pair<List<NativeVodCategory>, List<String>> {
+        val origin = safeOriginOf(normalizeHttpUrlInput(site.baseUrl))
+        val cats = ArrayList<NativeVodCategory>()
+        val seenCatKeys = HashSet<String>()
+        fun addCat(name: String, rawPath: String, idHint: String = "", kind: String = "html_cat") {
+            val cleanName = name.trim()
+            val cleanPath = rawPath.trim()
+            if (cleanName.isEmpty() || cleanPath.isEmpty()) return
+            val resolvedUrl = if (kind == "cms") "" else resolveRelativeHttpUrl(origin.ifBlank { site.baseUrl }, cleanPath)
+            val key = if (resolvedUrl.isNotEmpty()) resolvedUrl.lowercase(Locale.US) else "${kind}:${idHint.ifBlank { cleanName.lowercase(Locale.US) }}"
+            if (seenCatKeys.add(key)) {
+                cats.add(
+                    NativeVodCategory(
+                        id = idHint.ifBlank { "cat_${kotlin.math.abs(key.hashCode())}" },
+                        name = cleanName,
+                        url = resolvedUrl,
+                        kind = kind,
+                    )
+                )
+            }
+        }
+
+        for (arrKey in listOf("categories", "discoveredCatalogs")) {
+            val arr = site.rawJson.optJSONArray(arrKey) ?: continue
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val n = o.optString("name", "").trim()
+                val p = o.optString("url", o.optString("path", "")).trim()
+                val id = o.optString("id", "").trim()
+                val kind = o.optString("kind", if (p.isNotEmpty()) "html_cat" else "cms").trim().ifBlank { "html_cat" }
+                if (n.isNotEmpty() && (p.isNotEmpty() || id.isNotEmpty())) {
+                    addCat(n, p.ifBlank { id }, id, kind)
+                }
+            }
+        }
+
+        val dirs = ArrayList<String>()
+        val seenDirs = HashSet<String>()
+        fun addDir(raw: String?) {
+            val norm = normalizeCustomSearchTemplate(raw.orEmpty())
+            if (norm.isEmpty() || norm.contains("{slug}")) return
+            val full = if (norm.startsWith("http://", true) || norm.startsWith("https://", true)) {
+                norm
+            } else if (origin.isNotEmpty()) {
+                "$origin${if (norm.startsWith("/")) norm else "/$norm"}"
+            } else {
+                norm
+            }
+            val key = full.lowercase(Locale.US)
+            if (seenDirs.add(key)) dirs.add(full)
+        }
+
+        addDir(site.searchUrlTemplate)
+        site.rawJson.optJSONObject("rules")?.optString("searchUrlTemplate", "")?.let { addDir(it) }
+        for (arrKey in listOf("discoveredSearchTemplates", "searchCandidates")) {
+            val arr = site.rawJson.optJSONArray(arrKey) ?: continue
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "").trim()
+                if (s.isNotEmpty() && !s.startsWith("{")) {
+                    addDir(s)
+                } else {
+                    arr.optJSONObject(i)?.optString("template", "")?.let { addDir(it) }
+                }
+            }
+        }
+        return cats to dirs
+    }
+
+    /** Persists newly sniffed browse catalogs & search directories onto a site for instant switching next time. */
+    fun persistSiteDiscoveredCatalogs(
+        context: Context,
+        workspaceId: String,
+        siteId: String,
+        catalogs: List<NativeVodCategory>,
+        searchTemplates: List<String>,
+        activeSearchTemplate: String = "",
+    ): NativeAppSnapshot {
+        if (workspaceId.isBlank() || siteId.isBlank()) return loadSnapshot(context)
+        val htmlCats = catalogs.filter { it.kind == "html_cat" && it.url.isNotBlank() }.take(20)
+        val cleanDirs = searchTemplates.map { normalizeCustomSearchTemplate(it) }
+            .filter { it.isNotBlank() && !it.contains("{slug}") }
+            .distinctBy { it.lowercase(Locale.US) }
+            .take(10)
+        val cleanActiveTpl = normalizeCustomSearchTemplate(activeSearchTemplate)
+        return patchSiteRawJson(context, workspaceId, siteId) { obj ->
+            if (htmlCats.isNotEmpty()) {
+                val arr = JSONArray()
+                for (c in htmlCats) {
+                    arr.put(
+                        JSONObject()
+                            .put("id", c.id)
+                            .put("name", c.name)
+                            .put("url", c.url)
+                            .put("kind", "html_cat")
+                    )
+                }
+                obj.put("discoveredCatalogs", arr)
+            }
+            if (cleanDirs.isNotEmpty()) {
+                val dArr = JSONArray()
+                for (d in cleanDirs) dArr.put(d)
+                obj.put("discoveredSearchTemplates", dArr)
+            }
+            if (cleanActiveTpl.isNotEmpty()) {
+                obj.put("searchUrlTemplate", cleanActiveTpl)
+                val rules = obj.optJSONObject("rules") ?: JSONObject().also { obj.put("rules", it) }
+                rules.put("searchUrlTemplate", cleanActiveTpl)
+            }
+        }
+    }
+
     private fun parseHtmlVodCards(
         html: String,
         siteName: String,
@@ -12032,58 +12372,146 @@ class $className : MainAPI() {
         keyword: String,
     ): List<NativeVodSearchItem> {
         val safeHtml = HTML_SCRIPT_STYLE_COMMENT_RE.replace(html, " ")
-        val out = ArrayList<NativeVodSearchItem>()
-        val seenUrls = HashSet<String>()
         val kwLower = keyword.trim().lowercase(Locale.US)
         val detailHints = arrayOf(
-            "/voddetail/", "/detail/", "/video/", "/videos/", "/movie/", "/movies/",
-            "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/watch/", "/film/",
-            "/v/", "/d/", "/view/", "/episode/", "/series/",
+            "/voddetail/", "/vod/detail/", "/detail/", "/video/", "/videos/", "/movie/", "/movies/",
+            "/tv/", "/anime/", "/bangumi/", "/vod/", "/play/", "/vodplay/", "/vod/play/", "/watch/",
+            "/watch?", "/play?", "/v?", "/film/", "/films/", "/v/", "/d/", "/view/", "/episode/",
+            "/ep/", "/series/", "/jav/", "/av/", "/item/", "/post/", "/p/",
         )
         val ignoreWords = arrayOf("首页", "登录", "注册", "留言", "APP", "下载", "排行", "专题", "分类", "更多", "下一页", "上一页")
+        val durationOnlyRe = Regex("""^(?:\d{1,2}:)?\d{1,2}:\d{2}$""")
+        val qualityBadgeOnlyRe = Regex("""^(?:4k|8k|hd|fhd|uhd|1080p|720p|480p|sd|vr|uncensored|censored|sub|中字|无码|有码|高清|超清|新|热)$""", RegexOption.IGNORE_CASE)
         val normalizedRoot = baseUrl.substringBefore('?').substringBefore('#').trimEnd('/').lowercase(Locale.US)
+        val isSearchResultPage = Regex("""/(?:search|vodsearch|vsearch|so)\b|[?&](?:wd|q|s|kw|key|keyword|searchword|query)=""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(baseUrl)
 
+        data class CardAccumulator(
+            val absUrl: String,
+            val rawHref: String,
+            var bestTitle: String = "",
+            var posterUrl: String = "",
+            var hasImg: Boolean = false,
+            var hasMediaPath: Boolean = false,
+        )
+
+        val grouped = LinkedHashMap<String, CardAccumulator>(48)
+
+        fun pickBetterTitle(current: String, candidate: String): String {
+            val clean = TRAILING_WATCHING_NOISE_RE.replace(stripHtmlTagsCompact(candidate, 110), "").trim()
+            if (clean.length < 2) return current
+            if (looksLikeCodeOrMarkupTitle(clean) || ignoreWords.any { clean.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(clean)) return current
+            if (durationOnlyRe.matches(clean) || qualityBadgeOnlyRe.matches(clean)) return current
+            if (current.isEmpty()) return clean
+            // Prefer the richer/longer descriptive title over a short badge
+            return if (clean.length > current.length + 2) clean else current
+        }
+
+        // Pass 1: Aggregate ALL <a> tags pointing to the same URL so thumbnail-only <a href=X><img/></a>
+        // and title-only <a href=X>Title</a> merge cleanly instead of poisoning seenUrls!
         HTML_ANCHOR_REGEX.findAll(safeHtml).forEach { m ->
-            if (out.size >= 30) return@forEach
             val attrs = m.groupValues[1]
             val inner = m.groupValues[2]
             val rawHref = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
+            if (rawHref.isEmpty() || rawHref.startsWith("#") || rawHref.startsWith("javascript:", true)) return@forEach
             val absUrl = resolveRelativeHttpUrl(baseUrl, rawHref)
-            if (absUrl.isEmpty() || isNonVideoCardUrl(absUrl) || !seenUrls.add(absUrl)) return@forEach
-            if (absUrl.substringBefore('?').substringBefore('#').trimEnd('/').lowercase(Locale.US) == normalizedRoot) return@forEach
-            val lowerHref = rawHref.lowercase(Locale.US)
-            val hasMediaPath = detailHints.any { lowerHref.contains(it) } || isDynamicCodeSlugHref(rawHref)
-            val hasImg = inner.contains("<img", ignoreCase = true) || attrs.contains("data-original", ignoreCase = true)
-            if (!hasMediaPath && !hasImg) return@forEach
+            if (absUrl.isEmpty() || isNonVideoCardUrl(absUrl)) return@forEach
+            val normKey = absUrl.substringBefore('#').trimEnd('/').lowercase(Locale.US)
+            if (normKey == normalizedRoot || normKey.substringBefore('?') == normalizedRoot) return@forEach
 
-            val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-                ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-                ?: stripHtmlTagsCompact(inner, 96)
-            val cleanTitle = TRAILING_WATCHING_NOISE_RE.replace(stripHtmlTagsCompact(rawTitle, 96), "").trim()
-            if (cleanTitle.length < 2 || looksLikeCodeOrMarkupTitle(cleanTitle) || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
-            if (kwLower.isNotEmpty() &&
-                !cleanTitle.lowercase(Locale.US).contains(kwLower) &&
-                !urlMatchesDetailQuery(absUrl, kwLower) &&
-                !hasMediaPath
-            ) {
+            val lowerHref = rawHref.lowercase(Locale.US)
+            val lowerAbs = absUrl.lowercase(Locale.US)
+            val hasMediaPath = detailHints.any { lowerHref.contains(it) || lowerAbs.contains(it) } || isDynamicCodeSlugHref(absUrl)
+            val hasImg = inner.contains("<img", ignoreCase = true) ||
+                inner.contains("<source", ignoreCase = true) ||
+                attrs.contains("data-original", ignoreCase = true) ||
+                attrs.contains("data-src", ignoreCase = true) ||
+                attrs.contains("background-image", ignoreCase = true) ||
+                inner.contains("background-image", ignoreCase = true)
+            val poster = extractBestCardPosterUrl(inner, attrs, baseUrl)
+
+            val acc = grouped[normKey] ?: if (grouped.size < 160) {
+                CardAccumulator(absUrl = absUrl, rawHref = rawHref).also { grouped[normKey] = it }
+            } else {
                 return@forEach
             }
+            if (hasImg || poster.isNotEmpty()) acc.hasImg = true
+            if (hasMediaPath) acc.hasMediaPath = true
+            if (acc.posterUrl.isEmpty() && poster.isNotEmpty()) acc.posterUrl = poster
 
-            val posterUrl = extractBestCardPosterUrl(inner, attrs, baseUrl)
+            val attrTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val innerAttrTitle = ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val innerText = stripHtmlTagsCompact(inner, 110)
+            if (attrTitle.isNotEmpty()) acc.bestTitle = pickBetterTitle(acc.bestTitle, attrTitle)
+            if (innerAttrTitle.isNotEmpty()) acc.bestTitle = pickBetterTitle(acc.bestTitle, innerAttrTitle)
+            if (innerText.isNotEmpty()) acc.bestTitle = pickBetterTitle(acc.bestTitle, innerText)
+        }
+
+        // Pass 1b: Card-container sibling title enrichment (handles <div><a href=X><img/></a><h3>Title</h3></div>)
+        val missingTitleCount = grouped.values.count { (it.hasImg || it.hasMediaPath) && it.bestTitle.isEmpty() }
+        if (missingTitleCount > 0) {
+            val headingRe = Regex("""<(?:h[1-6]|p|div|span)\b[^>]*(?:title|name|caption|desc|text)?[^>]*>([^<]{2,120})</(?:h[1-6]|p|div|span)>""", RegexOption.IGNORE_CASE)
+            val containerRe = Regex("""<(?:article|li|div)\b[^>]*class\s*=\s*['"][^'"]*(?:card|item|video|movie|vod|thumb|grid|col|post|box)[^'"]*['"][^>]*>([\s\S]{20,2400}?)</(?:article|li|div)>""", RegexOption.IGNORE_CASE)
+            containerRe.findAll(safeHtml).take(120).forEach { cm ->
+                val block = cm.groupValues[1]
+                val firstHref = ATTR_HREF_REGEX.find(block)?.groupValues?.getOrNull(1)?.trim() ?: return@forEach
+                val absUrl = resolveRelativeHttpUrl(baseUrl, firstHref)
+                if (absUrl.isEmpty()) return@forEach
+                val normKey = absUrl.substringBefore('#').trimEnd('/').lowercase(Locale.US)
+                val acc = grouped[normKey] ?: return@forEach
+                if (acc.posterUrl.isEmpty()) {
+                    val p = extractBestCardPosterUrl(block, "", baseUrl)
+                    if (p.isNotEmpty()) {
+                        acc.posterUrl = p
+                        acc.hasImg = true
+                    }
+                }
+                if (acc.bestTitle.isEmpty()) {
+                    headingRe.findAll(block).forEach { hm ->
+                        if (acc.bestTitle.isEmpty()) {
+                            acc.bestTitle = pickBetterTitle(acc.bestTitle, hm.groupValues[1])
+                        }
+                    }
+                }
+            }
+        }
+
+        val out = ArrayList<NativeVodSearchItem>(36)
+        val codeFromUrlRe = Regex("""/([a-z]{2,8}-\d{2,6}|fc2-?ppv-?\d{5,8})(?:-[a-z0-9-]+)?(?:\.html?)?/?$""", RegexOption.IGNORE_CASE)
+        for (acc in grouped.values) {
+            if (out.size >= 40) break
+            if (!acc.hasMediaPath && !acc.hasImg) continue
+            // If we have both a media detail URL and a cover image, allow slug-code fallback title
+            var finalTitle = acc.bestTitle
+            if (finalTitle.isEmpty() && acc.hasMediaPath && acc.hasImg) {
+                val slugCode = codeFromUrlRe.find(acc.absUrl.substringBefore('?'))?.groupValues?.getOrNull(1)
+                if (!slugCode.isNullOrBlank()) {
+                    finalTitle = slugCode.uppercase(Locale.US)
+                }
+            }
+            if (finalTitle.length < 2) continue
+            if (kwLower.isNotEmpty() &&
+                !isSearchResultPage &&
+                !finalTitle.lowercase(Locale.US).contains(kwLower) &&
+                !urlMatchesDetailQuery(acc.absUrl, kwLower) &&
+                !acc.hasMediaPath
+            ) {
+                continue
+            }
 
             out.add(
                 NativeVodSearchItem(
-                    id = "html_${absUrl.hashCode()}",
-                    title = cleanTitle,
-                    posterUrl = posterUrl,
-                    remarks = if (lowerHref.contains("/play/")) "直达播放页" else "点击查看详情与选集",
+                    id = "html_${acc.absUrl.hashCode()}",
+                    title = finalTitle,
+                    posterUrl = acc.posterUrl,
+                    remarks = if (acc.rawHref.lowercase(Locale.US).contains("/play/")) "直达播放页" else "点击查看详情与选集",
                     typeName = "HTML",
                     year = "",
                     area = "",
                     playLines = emptyList(),
                     sourceSiteName = siteName.ifBlank { extractHost(baseUrl) },
                     sourceBaseUrl = baseUrl,
-                    detailUrl = absUrl,
+                    detailUrl = acc.absUrl,
                     engineTag = "HTML",
                 )
             )
@@ -12091,10 +12519,24 @@ class $className : MainAPI() {
         return out
     }
 
+    private fun buildPaginatedHtmlUrl(baseCatalogUrl: String, page: Int): String {
+        val clean = baseCatalogUrl.trim()
+        if (clean.isEmpty() || page <= 1) return clean
+        return if (clean.contains("page=", ignoreCase = true)) {
+            clean.replace(Regex("""([?&]page=)\d+""", RegexOption.IGNORE_CASE), "$1$page")
+        } else if (clean.contains('?')) {
+            "$clean&page=$page"
+        } else {
+            "$clean?page=$page"
+        }
+    }
+
     /**
-     * Non-CMS fallback search engine (Web-parity fast parallel upgrade):
-     * - If no custom search template is set, sniffs homepage <form>, <a>, and inline <script> routes first.
-     * - Probes candidate GET/POST search URLs in parallel (4 threads, fast timeouts) with full browser headers.
+     * Non-CMS fallback search & catalog browse engine (Web-parity fast parallel upgrade + Chromium rendered DOM relay):
+     * - Supports direct HTML category/catalog browsing (`browseCatalogUrl`), homepage latest, and keyword search.
+     * - Extracts switchable HTML navigation catalogs & sniffed search directory templates for NativeVodSearchDialog.
+     * - Automatically escalates to headless Chromium WebView (fetchHtml + full JS/DOM fetchRenderedHtml) whenever
+     *   Java HttpURLConnection is blocked, gets an SPA shell, OR returns HTTP 200 with 0 parsed cards.
      */
     fun searchVodHtmlOrSsrFallback(
         siteName: String,
@@ -12105,14 +12547,18 @@ class $className : MainAPI() {
         homePageUrl: String = "",
         searchTemplateLocked: Boolean = false,
         dynamicPlayerEndpoint: String? = null,
-        deadlineMs: Long = System.currentTimeMillis() + 10_000L,
+        deadlineMs: Long = System.currentTimeMillis() + 16_000L,
+        browseCatalogUrl: String = "",
+        page: Int = 1,
     ): NativeVodSearchResult {
         val base = normalizeHttpUrlInput(rawBaseUrl)
         if (base.isEmpty()) return NativeVodSearchResult(ok = false, message = "无效站点地址")
         val origin = safeOriginOf(base)
         val effectiveHome = normalizeHomePageUrl(homePageUrl, origin).ifBlank { base }
-        val cleanKw = keyword.trim()
+        val cleanBrowse = browseCatalogUrl.trim()
+        val cleanKw = if (cleanBrowse.isNotEmpty()) "" else keyword.trim()
         val encoded = Uri.encode(cleanKw)
+        val safePage = page.coerceAtLeast(1)
         val t0 = System.currentTimeMillis()
         var gateCookie = ""
         var sawSpaShell = false
@@ -12122,8 +12568,40 @@ class $className : MainAPI() {
         var lastNetErr = ""
         var detectedLoginUrl: String? = null
         val discoveredDetailUrls = ArrayList<String>(16)
+        val discoveredCatalogs = ArrayList<NativeVodCategory>(18)
+        val seenCatalogUrls = HashSet<String>()
+        val discoveredTemplates = ArrayList<String>(10)
+        val seenTemplates = HashSet<String>()
 
-        val candidates = ArrayList<SearchDirSpec>(12)
+        fun absorbCatalogs(html: String, url: String) {
+            if (html.length < 150) return
+            val found = extractHtmlNavigationCatalogs(html, url, siteName)
+            synchronized(discoveredCatalogs) {
+                for (c in found) {
+                    val k = c.url.lowercase(Locale.US)
+                    if (k.isNotEmpty() && seenCatalogUrls.add(k) && discoveredCatalogs.size < 20) {
+                        discoveredCatalogs.add(c)
+                    }
+                }
+            }
+        }
+
+        fun absorbTemplate(rawTpl: String) {
+            val norm = normalizeCustomSearchTemplate(rawTpl)
+            if (norm.isEmpty() || norm.contains("{slug}")) return
+            val full = if (norm.startsWith("http://", true) || norm.startsWith("https://", true)) {
+                norm
+            } else {
+                "$origin${if (norm.startsWith("/")) norm else "/$norm"}"
+            }
+            synchronized(discoveredTemplates) {
+                if (seenTemplates.add(full.lowercase(Locale.US)) && discoveredTemplates.size < 10) {
+                    discoveredTemplates.add(full)
+                }
+            }
+        }
+
+        val candidates = ArrayList<SearchDirSpec>(14)
         val seenSpecs = HashSet<String>()
         fun addSpec(spec: SearchDirSpec) {
             val clean = spec.template.trim()
@@ -12132,15 +12610,22 @@ class $className : MainAPI() {
             if (seenSpecs.add(key)) candidates.add(spec.copy(template = clean))
         }
 
-        val hasCustomTpl = customSearchTemplate.contains("{q}") ||
-            customSearchTemplate.contains("{keyword}") ||
-            customSearchTemplate.contains("{query}")
-        if (hasCustomTpl && cleanKw.isNotEmpty()) {
-            addSpec(SearchDirSpec(customSearchTemplate.trim(), "GET", "html", "wd", "已存目录", "cached"))
+        val normCustomTpl = normalizeCustomSearchTemplate(customSearchTemplate)
+        val hasCustomTpl = normCustomTpl.contains("{q}") ||
+            normCustomTpl.contains("{keyword}") ||
+            normCustomTpl.contains("{query}")
+        if (hasCustomTpl) {
+            absorbTemplate(normCustomTpl)
+        }
+        if (cleanBrowse.isNotEmpty()) {
+            val pagedBrowse = buildPaginatedHtmlUrl(resolveRelativeHttpUrl(origin, cleanBrowse), safePage)
+            addSpec(SearchDirSpec(pagedBrowse, "GET", "html", "wd", "目录浏览", "catalog"))
+        } else if (hasCustomTpl && cleanKw.isNotEmpty()) {
+            addSpec(SearchDirSpec(normCustomTpl, "GET", "html", "wd", "已存目录", "cached"))
         }
 
-        // If no locked template, quickly sniff homepage HTML for real <form>/<a>/<script> search routes
-        if (cleanKw.isNotEmpty() && !(searchTemplateLocked && hasCustomTpl) && !hasCustomTpl && System.currentTimeMillis() < deadlineMs - 2_200L) {
+        // Quickly sniff homepage HTML for real <form>/<a>/<script> search routes & navigation catalogs
+        if (cleanBrowse.isEmpty() && cleanKw.isNotEmpty() && System.currentTimeMillis() < deadlineMs - 2_800L) {
             var hc: HttpURLConnection? = null
             try {
                 val c = ProxyRouter.openConnection(URL(effectiveHome), useProxy)
@@ -12158,8 +12643,12 @@ class $className : MainAPI() {
                         val gate = extractJsCookieGate(hBody)
                         if (!gate.isNullOrBlank()) gateCookie = gate
                         if (isSpaShellHtml(hBody)) sawSpaShell = true
+                        absorbCatalogs(hBody, effectiveHome)
                         val (sniffed, _) = extractHtmlSearchCandidatesWithScripts(hBody, effectiveHome)
-                        sniffed.take(5).forEach { addSpec(it) }
+                        sniffed.take(6).forEach { sp ->
+                            absorbTemplate(sp.template)
+                            if (!(searchTemplateLocked && hasCustomTpl)) addSpec(sp)
+                        }
                     }
                 } else if (c.responseCode == 403 || c.responseCode == 503) {
                     val eb = readErrorBodyBounded(c)
@@ -12173,26 +12662,29 @@ class $className : MainAPI() {
             }
         }
 
-        if (cleanKw.isNotEmpty()) {
-            if (!(searchTemplateLocked && hasCustomTpl)) {
-                addSpec(SearchDirSpec("/vodsearch/{query}-------------.html", "GET", "html", "wd", "MacCMS伪静态", "preset"))
-                addSpec(SearchDirSpec("/index.php/vod/search.html?wd={query}", "GET", "html", "wd", "MacCMS动态", "preset"))
-                addSpec(SearchDirSpec("/search.html?wd={query}", "GET", "html", "wd", "search.html", "preset"))
-                addSpec(SearchDirSpec("/search?wd={query}", "GET", "html", "wd", "search?wd", "preset"))
-                addSpec(SearchDirSpec("/search?q={query}", "GET", "html", "q", "search?q", "preset"))
-                addSpec(SearchDirSpec("/search?keyword={query}", "GET", "html", "keyword", "search?keyword", "preset"))
-                addSpec(SearchDirSpec("/search.php?searchword={query}", "GET", "html", "searchword", "search.php", "preset"))
-                addSpec(SearchDirSpec("/?s={query}", "GET", "html", "s", "WP/?s=", "preset"))
-                addSpec(SearchDirSpec("/index.php/ajax/suggest?mid=1&wd={query}", "GET", "json", "wd", "联想AJAX", "preset"))
-            }
-        } else {
-            addSpec(SearchDirSpec(effectiveHome, "GET", "html", "wd", "首页", "preset"))
-            if (base.trimEnd('/') != effectiveHome.trimEnd('/')) {
-                addSpec(SearchDirSpec(base, "GET", "html", "wd", "站点首页", "preset"))
+        if (cleanBrowse.isEmpty()) {
+            if (cleanKw.isNotEmpty()) {
+                if (!(searchTemplateLocked && hasCustomTpl)) {
+                    addSpec(SearchDirSpec("/search/{query}", "GET", "html", "wd", "路径/search/", "preset"))
+                    addSpec(SearchDirSpec("/search?wd={query}", "GET", "html", "wd", "search?wd", "preset"))
+                    addSpec(SearchDirSpec("/search?q={query}", "GET", "html", "q", "search?q", "preset"))
+                    addSpec(SearchDirSpec("/search?keyword={query}", "GET", "html", "keyword", "search?keyword", "preset"))
+                    addSpec(SearchDirSpec("/vodsearch/{query}-------------.html", "GET", "html", "wd", "MacCMS伪静态", "preset"))
+                    addSpec(SearchDirSpec("/index.php/vod/search.html?wd={query}", "GET", "html", "wd", "MacCMS动态", "preset"))
+                    addSpec(SearchDirSpec("/search.html?wd={query}", "GET", "html", "wd", "search.html", "preset"))
+                    addSpec(SearchDirSpec("/search.php?searchword={query}", "GET", "html", "searchword", "search.php", "preset"))
+                    addSpec(SearchDirSpec("/?s={query}", "GET", "html", "s", "WP/?s=", "preset"))
+                    addSpec(SearchDirSpec("/index.php/ajax/suggest?mid=1&wd={query}", "GET", "json", "wd", "联想AJAX", "preset"))
+                }
+            } else {
+                addSpec(SearchDirSpec(buildPaginatedHtmlUrl(effectiveHome, safePage), "GET", "html", "wd", "首页", "preset"))
+                if (base.trimEnd('/') != effectiveHome.trimEnd('/')) {
+                    addSpec(SearchDirSpec(buildPaginatedHtmlUrl(base, safePage), "GET", "html", "wd", "站点首页", "preset"))
+                }
             }
         }
 
-        val activeQueue = candidates.take(10)
+        val activeQueue = candidates.take(12)
         val pool = Executors.newFixedThreadPool(minOf(4, maxOf(1, activeQueue.size)))
         val winner = java.util.concurrent.atomic.AtomicReference<NativeVodSearchResult?>(null)
         val hrefRe = Regex("""href\s*=\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
@@ -12201,7 +12693,11 @@ class $className : MainAPI() {
             val futures = activeQueue.map { spec ->
                 pool.submit(Callable {
                     if (winner.get() != null || System.currentTimeMillis() > deadlineMs) return@Callable
-                    val targetUrl = buildSearchRequestUrl(spec, origin, encoded)
+                    val targetUrl = if (cleanKw.isEmpty()) {
+                        resolveRelativeHttpUrl(origin, spec.template)
+                    } else {
+                        buildPaginatedHtmlUrl(buildSearchRequestUrl(spec, origin, encoded), safePage)
+                    }
                     if (targetUrl.isEmpty()) return@Callable
                     var attempt = 0
                     while (attempt < 2 && winner.get() == null && System.currentTimeMillis() <= deadlineMs) {
@@ -12240,7 +12736,7 @@ class $className : MainAPI() {
                                 break
                             }
                             sawHttp200 = true
-                            var body = readBoundedDecoded(activeConn.inputStream ?: break, 550_000, activeConn.contentType)
+                            var body = readBoundedDecoded(activeConn.inputStream ?: break, 650_000, activeConn.contentType)
                             if (body.length < 20) break
                             val finalUrl = activeConn.url?.toString() ?: targetUrl
                             if (looksLikeAntiBotBody(body, respCode)) {
@@ -12261,6 +12757,11 @@ class $className : MainAPI() {
                             if (isSpaShellHtml(body)) sawSpaShell = true
                             if (detectedLoginUrl == null) {
                                 detectedLoginUrl = extractLoginUrlFromResponse(body, finalUrl, origin)
+                            }
+                            absorbCatalogs(body, finalUrl)
+                            if (cleanKw.isEmpty()) {
+                                val (sniffed, _) = extractHtmlSearchCandidatesWithScripts(body, finalUrl)
+                                sniffed.take(6).forEach { absorbTemplate(it.template) }
                             }
                             synchronized(discoveredDetailUrls) {
                                 if (discoveredDetailUrls.size < 24) {
@@ -12291,11 +12792,14 @@ class $className : MainAPI() {
                                 } else {
                                     ""
                                 }
-                                val hitMsg = if (cleanKw.isEmpty()) {
-                                    "首页最新 ${items.size} 部 · ${latency}ms"
-                                } else {
-                                    "$engTag 规则命中 ${items.size} 部 · ${latency}ms"
+                                if (fullTpl.isNotEmpty()) absorbTemplate(fullTpl)
+                                val hitMsg = when {
+                                    cleanBrowse.isNotEmpty() -> "目录加载 ${items.size} 部 · ${latency}ms"
+                                    cleanKw.isEmpty() -> "首页最新 ${items.size} 部 · ${latency}ms"
+                                    else -> "$engTag 规则命中 ${items.size} 部 · ${latency}ms"
                                 }
+                                val catsCopy = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() }
+                                val dirsCopy = synchronized(discoveredTemplates) { discoveredTemplates.toList() }
                                 appendLog("INFO", "${engTag}_VOD", "${siteName.ifBlank { extractHost(base) }} $engTag 命中 ${items.size} 部 (${latency}ms)")
                                 winner.compareAndSet(
                                     null,
@@ -12305,8 +12809,12 @@ class $className : MainAPI() {
                                         endpointUrl = if (engTag == "CMS" || engTag == "PROXY") finalUrl else "",
                                         latencyMs = latency,
                                         items = items,
+                                        categories = catsCopy,
+                                        page = safePage,
+                                        pageCount = if (items.size >= 10) safePage + 1 else safePage,
                                         total = items.size,
                                         searchTemplateUrl = fullTpl,
+                                        discoveredSearchTemplates = dirsCopy,
                                     )
                                 )
                             }
@@ -12332,7 +12840,7 @@ class $className : MainAPI() {
         val hit = winner.get()
         if (hit != null) return hit
 
-        if (cleanKw.isNotEmpty() && System.currentTimeMillis() <= deadlineMs - 500L) {
+        if (cleanBrowse.isEmpty() && cleanKw.isNotEmpty() && System.currentTimeMillis() <= deadlineMs - 500L) {
             // Active RSS feed probe fallback
             val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
             if (rssItems.isNotEmpty()) {
@@ -12343,7 +12851,9 @@ class $className : MainAPI() {
                     endpointUrl = "$origin/rss.xml",
                     latencyMs = latency,
                     items = rssItems,
+                    categories = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() },
                     total = rssItems.size,
+                    discoveredSearchTemplates = synchronized(discoveredTemplates) { discoveredTemplates.toList() },
                 )
             }
             // Direct Slug probe fallback
@@ -12357,63 +12867,157 @@ class $className : MainAPI() {
                     endpointUrl = origin,
                     latencyMs = latency,
                     items = slugItems,
+                    categories = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() },
                     total = slugItems.size,
+                    discoveredSearchTemplates = synchronized(discoveredTemplates) { discoveredTemplates.toList() },
                 )
             }
         }
 
-        // Cloudflare TLS-fingerprint bypass: retry primary URL via headless Chromium WebViewStreamRelay
-        // using the exact same CookieManager (cf_clearance), BoringSSL TLS/HTTP2 fingerprint, and User-Agent.
-        if (appContextRef != null && activeQueue.isNotEmpty() && (sawAntiBot || lastHttpCode == 403 || lastHttpCode == 503 || sawSpaShell)) {
-            val relayTargets = activeQueue.take(if (cleanKw.isEmpty()) 1 else 2)
+        // Chromium WebView relay escalation:
+        // Runs not ONLY on 403/503/anti-bot/SPA shell, but ALSO whenever Java HTTP returned HTTP 200 with 0 parsed cards
+        // (e.g. JS-rendered cards, Cloudflare TLS/cookie mismatch, or modern SPA sites like javct.net).
+        if (appContextRef != null && activeQueue.isNotEmpty()) {
+            val relayQueue = ArrayList<SearchDirSpec>(4)
+            relayQueue.addAll(activeQueue.take(if (cleanKw.isEmpty()) 1 else 2))
+            // If locked custom template failed on Java HTTP, also add common fallback search patterns for WebView retry
+            if (cleanBrowse.isEmpty() && cleanKw.isNotEmpty() && relayQueue.size == 1) {
+                val fallbackSpecs = listOf(
+                    SearchDirSpec("/search/{query}", "GET", "html", "wd", "路径/search/", "preset"),
+                    SearchDirSpec("/search?wd={query}", "GET", "html", "wd", "search?wd", "preset"),
+                    SearchDirSpec("/search?q={query}", "GET", "html", "q", "search?q", "preset"),
+                )
+                for (fs in fallbackSpecs) {
+                    if (relayQueue.none { it.template.equals(fs.template, ignoreCase = true) } && relayQueue.size < 3) {
+                        relayQueue.add(fs)
+                    }
+                }
+            }
+
             var relayAlsoBlocked = false
-            for (spec in relayTargets) {
-                val targetUrl = buildSearchRequestUrl(spec, origin, encoded)
+            for (spec in relayQueue) {
+                val targetUrl = if (cleanKw.isEmpty()) {
+                    resolveRelativeHttpUrl(origin, spec.template)
+                } else {
+                    buildPaginatedHtmlUrl(buildSearchRequestUrl(spec, origin, encoded), safePage)
+                }
                 if (targetUrl.isEmpty()) continue
-                val relayResp = fetchHtmlViaWebViewRelay(targetUrl, origin, timeoutMs = 9_500) ?: continue
-                val (rStatus, rBody, rFinalUrl) = relayResp
-                if (rStatus in 200..299 && rBody.length >= 120) {
-                    if (looksLikeAntiBotBody(rBody, rStatus)) {
-                        relayAlsoBlocked = true
-                        continue
+
+                // Step A: Fast Chromium fetch() (shares CookieManager + BoringSSL TLS) when Java HTTP hit 403/503/anti-bot
+                var evaluatedHtml = ""
+                var evaluatedFinalUrl = targetUrl
+                if (sawAntiBot || lastHttpCode == 403 || lastHttpCode == 503 || !sawHttp200) {
+                    val fastRelay = fetchHtmlViaWebViewRelay(targetUrl, origin, timeoutMs = 8_500)
+                    if (fastRelay != null) {
+                        val (rStatus, rBody, rFinalUrl) = fastRelay
+                        if (rStatus in 200..299 && rBody.length >= 120) {
+                            if (looksLikeAntiBotBody(rBody, rStatus)) {
+                                relayAlsoBlocked = true
+                            } else {
+                                sawHttp200 = true
+                                sawAntiBot = false
+                                evaluatedHtml = rBody
+                                evaluatedFinalUrl = rFinalUrl.ifBlank { targetUrl }
+                                absorbCatalogs(rBody, evaluatedFinalUrl)
+                                if (cleanKw.isEmpty()) {
+                                    val (sniffed, _) = extractHtmlSearchCandidatesWithScripts(rBody, evaluatedFinalUrl)
+                                    sniffed.take(6).forEach { absorbTemplate(it.template) }
+                                }
+                                val (rItems, rEngTag) = evaluateSearchCandidateResponse(
+                                    spec = spec,
+                                    finalUrl = evaluatedFinalUrl,
+                                    body = rBody,
+                                    origin = origin,
+                                    siteName = siteName,
+                                    keyword = cleanKw,
+                                )
+                                if (rItems.isNotEmpty()) {
+                                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                    val fullTpl = if (cleanKw.isNotEmpty()) {
+                                        if (spec.template.startsWith("http", ignoreCase = true)) spec.template else "$origin${spec.template}"
+                                    } else ""
+                                    if (fullTpl.isNotEmpty()) absorbTemplate(fullTpl)
+                                    val hitMsg = when {
+                                        cleanBrowse.isNotEmpty() -> "目录加载 ${rItems.size} 部（WebView 直通）· ${latency}ms"
+                                        cleanKw.isEmpty() -> "首页最新 ${rItems.size} 部（WebView 直通）· ${latency}ms"
+                                        else -> "$rEngTag（WebView 直通）命中 ${rItems.size} 部 · ${latency}ms"
+                                    }
+                                    appendLog("INFO", "WV_VOD", "${siteName.ifBlank { extractHost(base) }} WebView 直通命中 ${rItems.size} 部 (${latency}ms)")
+                                    return NativeVodSearchResult(
+                                        ok = true,
+                                        message = hitMsg,
+                                        endpointUrl = if (rEngTag == "CMS" || rEngTag == "PROXY") evaluatedFinalUrl else "",
+                                        latencyMs = latency,
+                                        items = rItems,
+                                        categories = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() },
+                                        page = safePage,
+                                        pageCount = if (rItems.size >= 10) safePage + 1 else safePage,
+                                        total = rItems.size,
+                                        searchTemplateUrl = fullTpl,
+                                        discoveredSearchTemplates = synchronized(discoveredTemplates) { discoveredTemplates.toList() },
+                                    )
+                                }
+                            }
+                        } else if (rStatus == 403 || rStatus == 503) {
+                            lastHttpCode = rStatus
+                            if (looksLikeAntiBotBody(rBody, rStatus)) {
+                                relayAlsoBlocked = true
+                            }
+                        }
                     }
-                    sawHttp200 = true
-                    sawAntiBot = false
-                    val (rItems, rEngTag) = evaluateSearchCandidateResponse(
-                        spec = spec,
-                        finalUrl = rFinalUrl,
-                        body = rBody,
-                        origin = origin,
-                        siteName = siteName,
-                        keyword = cleanKw,
-                    )
-                    if (rItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        val fullTpl = if (cleanKw.isNotEmpty()) {
-                            if (spec.template.startsWith("http", ignoreCase = true)) spec.template else "$origin${spec.template}"
-                        } else {
-                            ""
+                }
+
+                // Step B: Full JS/DOM rendered headless Chromium WebView (handles SPA/Vue/React/Nuxt/AJAX-rendered grids!)
+                val renderRelay = fetchRenderedHtmlViaWebViewRelay(targetUrl, timeoutMs = 10_500)
+                if (renderRelay != null) {
+                    val (dStatus, dBody, dFinalUrl) = renderRelay
+                    if (dStatus in 200..299 && dBody.length >= 160) {
+                        if (looksLikeAntiBotBody(dBody, dStatus)) {
+                            relayAlsoBlocked = true
+                            continue
                         }
-                        val hitMsg = if (cleanKw.isEmpty()) {
-                            "首页最新 ${rItems.size} 部（WebView 直通）· ${latency}ms"
-                        } else {
-                            "$rEngTag（WebView 直通）命中 ${rItems.size} 部 · ${latency}ms"
+                        sawHttp200 = true
+                        sawAntiBot = false
+                        val resolvedFinal = dFinalUrl.ifBlank { evaluatedFinalUrl }
+                        absorbCatalogs(dBody, resolvedFinal)
+                        if (cleanKw.isEmpty()) {
+                            val (sniffed, _) = extractHtmlSearchCandidatesWithScripts(dBody, resolvedFinal)
+                            sniffed.take(6).forEach { absorbTemplate(it.template) }
                         }
-                        appendLog("INFO", "WV_VOD", "${siteName.ifBlank { extractHost(base) }} WebView 直通命中 ${rItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = hitMsg,
-                            endpointUrl = if (rEngTag == "CMS" || rEngTag == "PROXY") rFinalUrl else "",
-                            latencyMs = latency,
-                            items = rItems,
-                            total = rItems.size,
-                            searchTemplateUrl = fullTpl,
+                        val (dItems, dEngTag) = evaluateSearchCandidateResponse(
+                            spec = spec,
+                            finalUrl = resolvedFinal,
+                            body = dBody,
+                            origin = origin,
+                            siteName = siteName,
+                            keyword = cleanKw,
                         )
-                    }
-                } else if (rStatus == 403 || rStatus == 503) {
-                    lastHttpCode = rStatus
-                    if (looksLikeAntiBotBody(rBody, rStatus)) {
-                        relayAlsoBlocked = true
+                        if (dItems.isNotEmpty()) {
+                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                            val fullTpl = if (cleanKw.isNotEmpty()) {
+                                if (spec.template.startsWith("http", ignoreCase = true)) spec.template else "$origin${spec.template}"
+                            } else ""
+                            if (fullTpl.isNotEmpty()) absorbTemplate(fullTpl)
+                            val hitMsg = when {
+                                cleanBrowse.isNotEmpty() -> "目录加载 ${dItems.size} 部（DOM 渲染）· ${latency}ms"
+                                cleanKw.isEmpty() -> "首页最新 ${dItems.size} 部（DOM 渲染）· ${latency}ms"
+                                else -> "$dEngTag（DOM 渲染）命中 ${dItems.size} 部 · ${latency}ms"
+                            }
+                            appendLog("INFO", "WV_DOM", "${siteName.ifBlank { extractHost(base) }} DOM 渲染命中 ${dItems.size} 部 (${latency}ms)")
+                            return NativeVodSearchResult(
+                                ok = true,
+                                message = hitMsg,
+                                endpointUrl = if (dEngTag == "CMS" || dEngTag == "PROXY") resolvedFinal else "",
+                                latencyMs = latency,
+                                items = dItems,
+                                categories = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() },
+                                page = safePage,
+                                pageCount = if (dItems.size >= 10) safePage + 1 else safePage,
+                                total = dItems.size,
+                                searchTemplateUrl = fullTpl,
+                                discoveredSearchTemplates = synchronized(discoveredTemplates) { discoveredTemplates.toList() },
+                            )
+                        }
                     }
                 }
             }
@@ -12434,13 +13038,18 @@ class $className : MainAPI() {
             preferSilentSniff -> "检测到 SPA 空壳页面，建议点「浏览器嗅探」抓取"
             lastHttpCode == 403 || lastHttpCode == 503 -> "站点返回 HTTP $lastHttpCode，可能 Cookie 已失效，请点「浏览器嗅探」过验证"
             !detectedLoginUrl.isNullOrBlank() -> "站点可能需要登录（登录页：$detectedLoginUrl）"
-            sawHttp200 && cleanKw.isEmpty() -> "已访问首页但未解析到影片卡片，请输入关键词或点「浏览器嗅探」"
+            sawHttp200 && cleanKw.isEmpty() -> "已访问页面但未解析到影片卡片，可切换目录或点「浏览器嗅探」"
             lastHttpCode in 400..599 -> "站点返回 HTTP $lastHttpCode，可点「浏览器嗅探」查看"
-            System.currentTimeMillis() > deadlineMs -> "搜索超时，可点「浏览器嗅探」或切换其他站点"
+            System.currentTimeMillis() > deadlineMs -> "搜索超时，可点「浏览器嗅探」或切换目录重试"
             lastNetErr.isNotBlank() && !sawHttp200 -> "网络请求失败：$lastNetErr"
-            else -> "已并发探测 ${activeQueue.size} 个目录均未命中结果"
+            else -> "已并发探测 ${activeQueue.size} 个目录均未命中结果，可切换目录或点「浏览器嗅探」"
         }
-        return NativeVodSearchResult(ok = false, message = hint)
+        return NativeVodSearchResult(
+            ok = false,
+            message = hint,
+            categories = synchronized(discoveredCatalogs) { discoveredCatalogs.toList() },
+            discoveredSearchTemplates = synchronized(discoveredTemplates) { discoveredTemplates.toList() },
+        )
     }
 
     /**

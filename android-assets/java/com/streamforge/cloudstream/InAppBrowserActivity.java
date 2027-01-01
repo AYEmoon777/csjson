@@ -214,11 +214,19 @@ public class InAppBrowserActivity extends Activity {
         closeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                persistCurrentHostCookiesAndUa();
                 if (verifyOnly && hasAnyCapturedStream()) {
                     finishWithVerifiedSession();
                     return;
                 }
-                setResult(RESULT_CANCELED);
+                Intent cancelData = new Intent();
+                String exitUrl = (webView != null && webView.getUrl() != null && !webView.getUrl().trim().isEmpty())
+                        ? webView.getUrl().trim()
+                        : initialUrl;
+                cancelData.putExtra(RESULT_URL, exitUrl != null ? exitUrl : "");
+                cancelData.putExtra(RESULT_COOKIES, readCookiesForUrl(exitUrl));
+                cancelData.putExtra(RESULT_USER_AGENT, (webView != null && webView.getSettings() != null) ? webView.getSettings().getUserAgentString() : "");
+                setResult(RESULT_CANCELED, cancelData);
                 finish();
             }
         });
@@ -3074,7 +3082,14 @@ public class InAppBrowserActivity extends Activity {
         } else if (verifyOnly && (hasAnyCapturedStream() || challengeCleared)) {
             finishWithVerifiedSession();
         } else {
-            setResult(RESULT_CANCELED);
+            Intent cancelData = new Intent();
+            String exitUrl = (webView != null && webView.getUrl() != null && !webView.getUrl().trim().isEmpty())
+                    ? webView.getUrl().trim()
+                    : initialUrl;
+            cancelData.putExtra(RESULT_URL, exitUrl != null ? exitUrl : "");
+            cancelData.putExtra(RESULT_COOKIES, readCookiesForUrl(exitUrl));
+            cancelData.putExtra(RESULT_USER_AGENT, (webView != null && webView.getSettings() != null) ? webView.getSettings().getUserAgentString() : "");
+            setResult(RESULT_CANCELED, cancelData);
             super.onBackPressed();
         }
     }

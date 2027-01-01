@@ -105,7 +105,9 @@ object NativeCatalogCache {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optString("id", "").trim()
                     val name = o.optString("name", "").trim()
-                    if (id.isNotEmpty() && name.isNotEmpty()) cats.add(NativeVodCategory(id, name))
+                    val url = o.optString("url", "").trim()
+                    val kind = o.optString("kind", "cms").trim().ifBlank { "cms" }
+                    if (id.isNotEmpty() && name.isNotEmpty()) cats.add(NativeVodCategory(id = id, name = name, url = url, kind = kind))
                 }
             }
             val items = ArrayList<NativeVodSearchItem>()
@@ -160,7 +162,13 @@ object NativeCatalogCache {
             }
             val catArr = JSONArray()
             for (c in categories) {
-                catArr.put(JSONObject().put("id", c.id).put("name", c.name))
+                catArr.put(
+                    JSONObject()
+                        .put("id", c.id)
+                        .put("name", c.name)
+                        .put("url", c.url)
+                        .put("kind", c.kind)
+                )
             }
             val root = JSONObject().apply {
                 put("savedAtMs", System.currentTimeMillis())

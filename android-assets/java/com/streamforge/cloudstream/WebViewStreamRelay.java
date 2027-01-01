@@ -184,8 +184,10 @@ public class WebViewStreamRelay {
     private final AtomicInteger reqIdGen = new AtomicInteger(1);
     private final ConcurrentHashMap<String, PendingRelay> pendingMap = new ConcurrentHashMap<>();
     private final Object initLock = new Object();
+    private final Object renderLock = new Object();
 
     private volatile WebView webView;
+    private volatile WebView renderWebView;
     private volatile String currentBaseUrl = "";
     private volatile String currentUserAgent = "";
     private volatile CountDownLatch pageReadyLatch;
@@ -396,6 +398,208 @@ public class WebViewStreamRelay {
         }
     }
 
+    /**
+     * Loads targetUrl inside a dedicated headless Chromium WebView (shared CookieManager +
+     * real JS/DOM execution) and returns the settled rendered documentElement.outerHTML.
+     * Essential for SPA/Vue/React/Nuxt/Cloudflare-gated sites where raw fetch() returns an empty shell.
+     * Must be called from a background worker thread (never the main UI thread).
+     */
+    public RelayResult fetchRenderedHtml(
+            final String targetUrl,
+            final String userAgent,
+            final int timeoutMs
+    ) {
+        final RelayResult errRes = new RelayResult();
+        if (destroyed) {
+            errRes.error = "relay_destroyed";
+            return errRes;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            errRes.error = "cannot_call_on_main_thread";
+            return errRes;
+        }
+        final String safeUa = (userAgent != null && !userAgent.trim().isEmpty())
+                ? userAgent.trim()
+                : DEFAULT_UA;
+        final int effectiveTimeout = Math.max(5000, Math.min(18000, timeoutMs));
+
+        synchronized (renderLock) {
+            if (destroyed) {
+                errRes.error = "relay_destroyed";
+                return errRes;
+            }
+            final CountDownLatch latch = new CountDownLatch(1);
+            final RelayResult[] box = new RelayResult[1];
+            final boolean[] finishedFlag = new boolean[] { false };
+            final Runnable[] pollTaskHolder = new Runnable[1];
+            final long startMs = System.currentTimeMillis();
+
+            final Runnable deliverSnapshot = new Runnable() {
+                @Override
+                public void run() {
+                    if (finishedFlag[0] || destroyed) return;
+                    final WebView wv = renderWebView;
+                    if (wv == null) {
+                        finishedFlag[0] = true;
+                        RelayResult r = new RelayResult();
+                        r.error = "render_webview_null";
+                        box[0] = r;
+                        latch.countDown();
+                        return;
+                    }
+                    try {
+                        wv.evaluateJavascript(
+                                "(function(){try{"
+                                + "var html=document.documentElement?document.documentElement.outerHTML:'';"
+                                + "if(html.length>1500000)html=html.slice(0,1500000);"
+                                + "var links=document.querySelectorAll('a[href]').length;"
+                                + "var imgs=document.querySelectorAll('img').length;"
+                                + "var title=(document.title||'');"
+                                + "return JSON.stringify({url:location.href||'',title:title,links:links,imgs:imgs,html:html});"
+                                + "}catch(e){return JSON.stringify({url:'',title:'',links:0,imgs:0,html:''});}})()",
+                                new android.webkit.ValueCallback<String>() {
+                                    @Override
+                                    public void onReceiveValue(String value) {
+                                        if (finishedFlag[0]) return;
+                                        try {
+                                            if (value != null && !"null".equals(value) && value.length() >= 4) {
+                                                String unwrapped = new JSONObject("{\"v\":" + value + "}").optString("v", "");
+                                                if (!unwrapped.isEmpty()) {
+                                                    JSONObject obj = new JSONObject(unwrapped);
+                                                    String html = obj.optString("html", "");
+                                                    String finalUrl = obj.optString("url", targetUrl);
+                                                    String title = obj.optString("title", "").toLowerCase(Locale.US);
+                                                    int links = obj.optInt("links", 0);
+                                                    int imgs = obj.optInt("imgs", 0);
+                                                    long elapsed = System.currentTimeMillis() - startMs;
+                                                    boolean looksChallenge = title.contains("just a moment")
+                                                            || title.contains("checking your browser")
+                                                            || title.contains("attention required");
+                                                    boolean domRich = !looksChallenge && html.length() >= 1800 && (links >= 10 || imgs >= 4);
+                                                    boolean timedOutEnough = elapsed >= Math.max(3600L, effectiveTimeout - 2200L);
+                                                    if (domRich || timedOutEnough) {
+                                                        finishedFlag[0] = true;
+                                                        RelayResult r = new RelayResult();
+                                                        r.status = html.length() >= 80 ? 200 : 0;
+                                                        r.contentType = "text/html; charset=utf-8";
+                                                        r.finalUrl = !finalUrl.isEmpty() ? finalUrl : targetUrl;
+                                                        r.body = html.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                                        box[0] = r;
+                                                        try { wv.stopLoading(); } catch (Throwable ignored) {}
+                                                        latch.countDown();
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        } catch (Throwable ignored) {
+                                        }
+                                        if (!finishedFlag[0] && System.currentTimeMillis() - startMs < effectiveTimeout - 700L) {
+                                            if (pollTaskHolder[0] != null) {
+                                                mainHandler.postDelayed(pollTaskHolder[0], 420L);
+                                            }
+                                        } else if (!finishedFlag[0]) {
+                                            finishedFlag[0] = true;
+                                            RelayResult r = new RelayResult();
+                                            r.error = "render_empty_timeout";
+                                            box[0] = r;
+                                            latch.countDown();
+                                        }
+                                    }
+                                }
+                        );
+                    } catch (Throwable t) {
+                        finishedFlag[0] = true;
+                        RelayResult r = new RelayResult();
+                        r.error = t.getMessage() != null ? t.getMessage() : "render_eval_failed";
+                        box[0] = r;
+                        latch.countDown();
+                    }
+                }
+            };
+            pollTaskHolder[0] = deliverSnapshot;
+
+            mainHandler.post(new Runnable() {
+                @SuppressLint("SetJavaScriptEnabled")
+                @Override
+                public void run() {
+                    if (destroyed) {
+                        finishedFlag[0] = true;
+                        latch.countDown();
+                        return;
+                    }
+                    try {
+                        if (renderWebView == null) {
+                            WebView wv = new WebView(appContext);
+                            WebSettings settings = wv.getSettings();
+                            settings.setJavaScriptEnabled(true);
+                            settings.setDomStorageEnabled(true);
+                            settings.setDatabaseEnabled(true);
+                            settings.setAllowFileAccess(false);
+                            settings.setAllowContentAccess(false);
+                            settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                            settings.setBlockNetworkImage(true);
+                            settings.setLoadsImagesAutomatically(false);
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
+                            }
+                            CookieManager.getInstance().setAcceptCookie(true);
+                            renderWebView = wv;
+                        }
+                        renderWebView.getSettings().setUserAgentString(safeUa);
+                        renderWebView.setWebViewClient(new WebViewClient() {
+                            @Override
+                            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                                return false;
+                            }
+
+                            @Override
+                            public void onPageFinished(WebView view, String url) {
+                                super.onPageFinished(view, url);
+                                if (!finishedFlag[0]) {
+                                    mainHandler.postDelayed(deliverSnapshot, 450L);
+                                }
+                            }
+
+                            @Override
+                            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                                handler.cancel();
+                            }
+                        });
+                        renderWebView.onResume();
+                        renderWebView.resumeTimers();
+                        renderWebView.stopLoading();
+                        renderWebView.loadUrl(targetUrl);
+                        mainHandler.postDelayed(deliverSnapshot, 2200L);
+                    } catch (Throwable t) {
+                        finishedFlag[0] = true;
+                        RelayResult r = new RelayResult();
+                        r.error = t.getMessage() != null ? t.getMessage() : "render_init_failed";
+                        box[0] = r;
+                        latch.countDown();
+                    }
+                }
+            });
+
+            try {
+                boolean completed = latch.await(effectiveTimeout + 1500L, TimeUnit.MILLISECONDS);
+                finishedFlag[0] = true;
+                mainHandler.removeCallbacks(deliverSnapshot);
+                if (!completed || box[0] == null) {
+                    errRes.error = "render_timeout";
+                    return errRes;
+                }
+                return box[0];
+            } catch (InterruptedException ie) {
+                finishedFlag[0] = true;
+                mainHandler.removeCallbacks(deliverSnapshot);
+                Thread.currentThread().interrupt();
+                errRes.error = "render_interrupted";
+                return errRes;
+            }
+        }
+    }
+
     private boolean ensureReady(final String baseUrl, final String userAgent) {
         CountDownLatch waitLatch;
         synchronized (initLock) {
@@ -500,6 +704,14 @@ public class WebViewStreamRelay {
                     } catch (Throwable ignored) {
                     }
                     webView = null;
+                }
+                if (renderWebView != null) {
+                    try {
+                        renderWebView.stopLoading();
+                        renderWebView.destroy();
+                    } catch (Throwable ignored) {
+                    }
+                    renderWebView = null;
                 }
             }
         });
