@@ -162,6 +162,7 @@ class NativeMainActivity : ComponentActivity() {
         applyLightSystemBars(this)
         CrashLogManager.install(this)
         ProxyRouter.init(this)
+        LocalMediaProxy.getInstance().bindContext(applicationContext)
         NativeStore.bindAppContext(applicationContext)
 
         extractIncomingHttpUrl(intent)?.let { url ->
@@ -1264,6 +1265,9 @@ private fun NativeMainShell(
             val resumedLineIdx = savedPlaylist?.activeLineIndex ?: 0
             val resumedLineName = item.rawJson.optString("lineName", "")
                 .ifBlank { resumedLines.getOrNull(resumedLineIdx)?.lineName.orEmpty() }
+            val prevStreamUrl = youtubeSession?.takeIf { it.historyKey == item.key }?.streamUrl.orEmpty()
+                .trim()
+                .ifBlank { item.streamUrl.trim() }
             val loadingNonce = System.currentTimeMillis()
             // Immediately enter top-docked state (顶格播放) while hidden Chromium WebView resolves real feature stream
             youtubeSession = NativeYoutubePlayerSession(
@@ -1303,6 +1307,7 @@ private fun NativeMainShell(
                     targetUrl = targetPage,
                     title = baseTitle.ifBlank { "静默抓流" },
                     useProxy = effectiveUseProxy,
+                    skipHttpStage = true,
                 )
             }
             val best = report.bestRoute
@@ -1386,6 +1391,7 @@ private fun NativeMainShell(
                 val current = youtubeSession
                 if (current != null && current.historyKey == item.key) {
                     youtubeSession = current.copy(
+                        streamUrl = current.streamUrl.ifBlank { prevStreamUrl },
                         recapturingMessage = "",
                         enterNonce = System.currentTimeMillis(),
                     )

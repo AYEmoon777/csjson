@@ -1,5 +1,6 @@
 package com.streamforge.cloudstream;
 
+import android.content.Context;
 import android.os.Build;
 import android.util.Log;
 import android.webkit.CookieManager;
@@ -17,10 +18,12 @@ import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -39,7 +42,7 @@ import java.util.regex.Pattern;
  */
 public final class LocalMediaProxy {
     private static final String TAG = "StreamForgeLocalProxy";
-    private static final int MAX_ENTRIES = 512;
+    private static final int MAX_ENTRIES = 20000;
     private static final int MAX_REDIRECTS = 6;
     private static final int CONNECT_TIMEOUT_MS = 12000;
     private static final int READ_TIMEOUT_MS = 28000;
@@ -58,9 +61,13 @@ public final class LocalMediaProxy {
     private final LinkedHashMap<String, String> keyToId = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, Integer> winningHeaderModeByHost = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> hlsDetectedMimeByUrl = new ConcurrentHashMap<>();
+    private final Set<String> webviewRelayHosts = ConcurrentHashMap.newKeySet();
+    private final Object relayLock = new Object();
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final SecureRandom secureRandom = new SecureRandom();
 
+    private volatile Context appContext;
+    private volatile WebViewStreamRelay streamRelay;
     private volatile ServerSocket serverSocket;
     private volatile ExecutorService executor;
     private volatile Thread acceptThread;
@@ -72,6 +79,30 @@ public final class LocalMediaProxy {
 
     public static LocalMediaProxy getInstance() {
         return INSTANCE;
+    }
+
+    /**
+     * Binds application context so HLS upstream requests blocked by Cloudflare/CDN
+     * TLS-fingerprint (HTTP 403/503 or HTML challenge) automatically escalate to
+     * Android's real Chromium WebViewStreamRelay (matching Web's hlsNativeBridge).
+     */
+    public void bindContext(Context context) {
+        if (context != null) {
+            appContext = context.getApplicationContext();
+        }
+    }
+
+    private WebViewStreamRelay getOrCreateStreamRelay() {
+        WebViewStreamRelay relay = streamRelay;
+        if (relay != null) return relay;
+        Context ctx = appContext;
+        if (ctx == null) return null;
+        synchronized (relayLock) {
+            if (streamRelay == null) {
+                streamRelay = new WebViewStreamRelay(ctx);
+            }
+            return streamRelay;
+        }
     }
 
     private static final class ProxyEntry {
@@ -377,21 +408,94 @@ public final class LocalMediaProxy {
             int qIdx = path.indexOf('?');
             if (qIdx >= 0) path = path.substring(0, qIdx);
 
-            if ("OPTIONS".equals(method)) {
-                sendCorsPreflight(out);
-                return;
+            Map<String, String> reqHeaders = new HashMap<>();
+            for (int i = 1; i < lines.length; i++) {
+                String line = lines[i];
+                int colon = line.indexOf(':');
+                if (colon <= 0) continue;
+                String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                String val = sanitizeHeaderValue(line.substring(colon + 1));
+                if (!val.isEmpty()) {
+                    reqHeaders.put(name, val);
+                }
             }
-            if (!"GET".equals(method) && !"HEAD".equals(method)) {
-                sendSimpleError(out, 405, "Method Not Allowed", "Only GET/HEAD/OPTIONS supported");
+            String reqOrigin = reqHeaders.get("origin");
+            String allowOrigin = (reqOrigin != null && !reqOrigin.isEmpty()) ? reqOrigin : "*";
+
+            if ("OPTIONS".equals(method)) {
+                sendCorsPreflight(out, allowOrigin);
                 return;
             }
 
-            // Parse /<token>/<id>/<filename>
+            // Parse /<token>/<id-or-relay>/<filename-or-reqId>
             String[] segs = path.startsWith("/") ? path.substring(1).split("/", 4) : path.split("/", 4);
             if (segs.length < 2 || !constantTimeEquals(sessionToken, segs[0])) {
                 sendSimpleError(out, 403, "Forbidden", "Invalid session token");
                 return;
             }
+
+            // Fast zero-Base64 binary delivery endpoint for Chromium WebViewStreamRelay
+            if ("POST".equals(method) && "relay".equals(segs[1]) && segs.length >= 3) {
+                String reqId = segs[2];
+                int contentLen = 0;
+                String clStr = reqHeaders.get("content-length");
+                if (clStr != null && !clStr.isEmpty()) {
+                    try {
+                        contentLen = Integer.parseInt(clStr);
+                    } catch (Exception ignored) {}
+                }
+                if (contentLen < 0 || contentLen > 32 * 1024 * 1024) {
+                    sendSimpleError(out, 413, "Payload Too Large", "Relay payload too large");
+                    return;
+                }
+                byte[] body = new byte[contentLen];
+                int readSoFar = 0;
+                while (readSoFar < contentLen) {
+                    int n = rawIn.read(body, readSoFar, contentLen - readSoFar);
+                    if (n <= 0) break;
+                    readSoFar += n;
+                }
+                if (readSoFar < contentLen) {
+                    byte[] trimmed = new byte[readSoFar];
+                    System.arraycopy(body, 0, trimmed, 0, readSoFar);
+                    body = trimmed;
+                }
+                int relayStatus = 0;
+                String stStr = reqHeaders.get("x-sf-status");
+                if (stStr != null && !stStr.isEmpty()) {
+                    try {
+                        relayStatus = Integer.parseInt(stStr);
+                    } catch (Exception ignored) {}
+                }
+                WebViewStreamRelay relay = streamRelay;
+                if (relay != null) {
+                    relay.deliverDirectBytes(
+                            reqId,
+                            relayStatus,
+                            reqHeaders.get("x-sf-ct"),
+                            reqHeaders.get("x-sf-final-url"),
+                            reqHeaders.get("x-sf-cr"),
+                            reqHeaders.get("x-sf-ar"),
+                            body,
+                            reqHeaders.get("x-sf-err")
+                    );
+                }
+                String okHdr = "HTTP/1.1 200 OK\r\n"
+                        + "Access-Control-Allow-Origin: " + allowOrigin + "\r\n"
+                        + "Access-Control-Allow-Private-Network: true\r\n"
+                        + "Content-Type: text/plain\r\n"
+                        + "Content-Length: 2\r\n"
+                        + "Connection: close\r\n\r\nOK";
+                out.write(okHdr.getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+                return;
+            }
+
+            if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                sendSimpleError(out, 405, "Method Not Allowed", "Only GET/HEAD/POST/OPTIONS supported");
+                return;
+            }
+
             ProxyEntry entry;
             synchronized (entriesLock) {
                 entry = entries.get(segs[1]);
@@ -401,17 +505,7 @@ public final class LocalMediaProxy {
                 return;
             }
 
-            String rangeHeader = null;
-            for (int i = 1; i < lines.length; i++) {
-                String line = lines[i];
-                int colon = line.indexOf(':');
-                if (colon <= 0) continue;
-                String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                String val = sanitizeHeaderValue(line.substring(colon + 1));
-                if ("range".equals(name) && !val.isEmpty()) {
-                    rangeHeader = val;
-                }
-            }
+            String rangeHeader = reqHeaders.get("range");
 
             if (entry.isHls) {
                 String reqFileName = (segs.length >= 3 && segs[2] != null && !segs[2].isEmpty()) ? segs[2] : entry.fileName;
@@ -609,11 +703,13 @@ public final class LocalMediaProxy {
         return baos.size() > 0 ? new String(baos.toByteArray(), StandardCharsets.ISO_8859_1) : null;
     }
 
-    private static void sendCorsPreflight(OutputStream out) throws IOException {
+    private static void sendCorsPreflight(OutputStream out, String allowOrigin) throws IOException {
+        String originHdr = (allowOrigin != null && !allowOrigin.isEmpty()) ? allowOrigin : "*";
         String resp = "HTTP/1.1 204 No Content\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
-                + "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
-                + "Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type\r\n"
+                + "Access-Control-Allow-Origin: " + originHdr + "\r\n"
+                + "Access-Control-Allow-Private-Network: true\r\n"
+                + "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+                + "Access-Control-Allow-Headers: Range, Origin, Accept, Content-Type, X-SF-Status, X-SF-CT, X-SF-Final-Url, X-SF-CR, X-SF-AR, X-SF-Err\r\n"
                 + "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length, Content-Type, X-SF-Detected-Container\r\n"
                 + "Access-Control-Max-Age: 600\r\n"
                 + "Connection: close\r\n\r\n";
@@ -858,6 +954,12 @@ public final class LocalMediaProxy {
             effectiveRange = null;
         }
 
+        // Fast-path: hosts previously verified to require Chromium Blink TLS/HTTP2 skip Java HttpURLConnection 403 retries
+        if (!hostKey.isEmpty() && webviewRelayHosts.contains(hostKey) && appContext != null) {
+            forwardHlsViaWebViewRelay(entry, hostKey, fileName, effectiveRange, headOnly, out);
+            return;
+        }
+
         int startMode;
         if (entry.preferNoReferer) {
             startMode = 5;
@@ -868,6 +970,10 @@ public final class LocalMediaProxy {
 
         HlsUpstreamResult res = openHlsUpstreamWithMode(entry, initialUrl, effectiveRange, startMode);
         if (res == null || res.conn == null) {
+            if (appContext != null) {
+                forwardHlsViaWebViewRelay(entry, hostKey, fileName, effectiveRange, headOnly, out);
+                return;
+            }
             sendSimpleError(out, 502, "Bad Gateway", "Upstream connection failed");
             return;
         }
@@ -890,7 +996,15 @@ public final class LocalMediaProxy {
             winningHeaderModeByHost.put(hostKey, startMode);
         }
 
+        // Escalate Cloudflare/CDN TLS-fingerprint HTTP 403/503 blocks to real Chromium WebViewStreamRelay
+        if ((res.status == 403 || res.status == 503) && appContext != null) {
+            drainAndDisconnect(res.conn);
+            forwardHlsViaWebViewRelay(entry, hostKey, fileName, effectiveRange, headOnly, out);
+            return;
+        }
+
         HttpURLConnection conn = res.conn;
+        boolean escalatedToRelay = false;
         try {
             int status = res.status;
             String finalUrl = res.finalUrl;
@@ -903,7 +1017,16 @@ public final class LocalMediaProxy {
                 return;
             }
             if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
-                sendSimpleError(out, 502, "Bad Gateway", "HTML error response");
+                if (appContext != null) {
+                    escalatedToRelay = true;
+                } else {
+                    sendSimpleError(out, 502, "Bad Gateway", "HTML error response");
+                    return;
+                }
+            }
+            if (escalatedToRelay) {
+                conn.disconnect();
+                forwardHlsViaWebViewRelay(entry, hostKey, fileName, effectiveRange, headOnly, out);
                 return;
             }
 
@@ -943,7 +1066,16 @@ public final class LocalMediaProxy {
                 return;
             }
             if (looksLikeHtmlBytes(peek, peekLen)) {
-                sendSimpleError(out, 502, "Bad Gateway", "HTML snippet response");
+                if (appContext != null) {
+                    escalatedToRelay = true;
+                } else {
+                    sendSimpleError(out, 502, "Bad Gateway", "HTML snippet response");
+                    return;
+                }
+            }
+            if (escalatedToRelay) {
+                conn.disconnect();
+                forwardHlsViaWebViewRelay(entry, hostKey, fileName, effectiveRange, headOnly, out);
                 return;
             }
 
@@ -1044,8 +1176,178 @@ public final class LocalMediaProxy {
             }
             out.flush();
         } finally {
-            conn.disconnect();
+            if (!escalatedToRelay) {
+                conn.disconnect();
+            }
         }
+    }
+
+    private String resolveRelayBaseUrl(ProxyEntry entry, String targetUrl) {
+        String streamHost = "";
+        String streamOrigin = "";
+        try {
+            URL su = new URL(targetUrl);
+            streamHost = su.getHost() != null ? su.getHost().toLowerCase(Locale.ROOT) : "";
+            streamOrigin = su.getProtocol() + "://" + su.getAuthority() + "/";
+        } catch (Exception ignored) {}
+        String[] candidates = new String[]{
+                entry.origin,
+                entry.referer,
+                entry.pageUrl
+        };
+        for (String cand : candidates) {
+            if (cand == null || cand.trim().isEmpty()) continue;
+            try {
+                URL cu = new URL(cand.trim());
+                String host = cu.getHost() != null ? cu.getHost().toLowerCase(Locale.ROOT) : "";
+                if (!host.isEmpty() && !host.equals(streamHost)) {
+                    return cu.getProtocol() + "://" + cu.getAuthority() + "/";
+                }
+            } catch (Exception ignored) {}
+        }
+        return !streamOrigin.isEmpty() ? streamOrigin : "https://localhost/";
+    }
+
+    private void forwardHlsViaWebViewRelay(
+            ProxyEntry entry,
+            String hostKey,
+            String fileName,
+            String rangeHeader,
+            boolean headOnly,
+            OutputStream out
+    ) throws IOException {
+        WebViewStreamRelay relay = getOrCreateStreamRelay();
+        if (relay == null) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView relay unavailable");
+            return;
+        }
+        String initialUrl = entry.url;
+        Context ctx = appContext;
+        if (ctx != null) {
+            ProxyRouter.ensureWebViewPolicyForUrl(ctx, initialUrl, entry.useProxy);
+        }
+        String reqId = relay.allocateRequestId();
+        String relayPostUrl = (running && listenPort > 0 && !sessionToken.isEmpty())
+                ? ("http://127.0.0.1:" + listenPort + "/" + sessionToken + "/relay/" + reqId)
+                : "";
+        String baseOriginUrl = resolveRelayBaseUrl(entry, initialUrl);
+        String ua = !entry.userAgent.isEmpty() ? entry.userAgent : DEFAULT_UA;
+        WebViewStreamRelay.RelayResult wv = relay.fetch(
+                reqId,
+                initialUrl,
+                baseOriginUrl,
+                ua,
+                headOnly ? null : rangeHeader,
+                relayPostUrl,
+                16000
+        );
+        if (wv == null) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView relay timeout");
+            return;
+        }
+        int status = wv.status;
+        if (status < 200 || status >= 400) {
+            sendSimpleError(out, status >= 400 ? status : 502, "Upstream Error", "WebView relay HTTP " + status);
+            return;
+        }
+        byte[] body = wv.body != null ? wv.body : new byte[0];
+        String contentType = wv.contentType != null ? wv.contentType : "";
+        String lowerCt = contentType.toLowerCase(Locale.ROOT);
+        String lowerName = fileName != null ? fileName.toLowerCase(Locale.ROOT) : "";
+        String finalUrl = (wv.finalUrl != null && !wv.finalUrl.isEmpty()) ? wv.finalUrl : initialUrl;
+
+        if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView HTML error response");
+            return;
+        }
+        if (body.length == 0) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView empty upstream body");
+            return;
+        }
+        if (looksLikeHtmlBytes(body, body.length)) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView HTML snippet response");
+            return;
+        }
+
+        if (!hostKey.isEmpty()) {
+            webviewRelayHosts.add(hostKey);
+        }
+
+        if (headOnly) {
+            String headCt = lowerName.endsWith(".m3u8")
+                    ? "application/vnd.apple.mpegurl"
+                    : lowerName.endsWith(".ts")
+                            ? "video/mp2t"
+                            : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
+                                    ? "video/mp4"
+                                    : (contentType.isEmpty() ? "application/octet-stream" : contentType);
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+            hdr.append("Content-Type: ").append(headCt).append("\r\n");
+            hdr.append("Content-Length: ").append(body.length).append("\r\n");
+            if (wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
+                hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
+            }
+            hdr.append("Access-Control-Allow-Origin: *\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+            out.flush();
+            return;
+        }
+
+        boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.ROOT).contains(".m3u8") || lowerName.endsWith(".m3u8");
+        boolean ctLooksM3u8 = lowerCt.contains("mpegurl") || lowerCt.contains("x-mpegurl");
+        boolean bodyLooksM3u8 = startsWithExtM3u(body, body.length);
+
+        if (bodyLooksM3u8 || (ctLooksM3u8 && !isBinaryMediaMagic(body, body.length)) || (urlLooksM3u8 && body[0] == '#')) {
+            String rawPlaylist = new String(body, StandardCharsets.UTF_8);
+            String rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl, entry);
+            byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+            String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                    + "Content-Length: " + outBytes.length + "\r\n"
+                    + "Access-Control-Allow-Origin: *\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+            out.write(outBytes);
+            out.flush();
+            return;
+        }
+
+        int scanLen = Math.min(body.length, 16384);
+        boolean isRangePartial = rangeHeader != null && !rangeHeader.trim().isEmpty();
+        boolean hasAes128 = entry.aes128Flag.get();
+        int stripOffset = (lowerName.endsWith(".bin") || hasAes128 || isRangePartial)
+                ? 0
+                : findWrappedTsOffset(body, scanLen, lowerName.endsWith(".ts"));
+        if (lowerName.endsWith(".ts") && !hasAes128 && !isRangePartial
+                && looksLikeNonMediaTextError(body, stripOffset, scanLen)) {
+            sendSimpleError(out, 502, "Bad Gateway", "WebView non-media text segment");
+            return;
+        }
+        int outLen = Math.max(0, body.length - stripOffset);
+        String resolvedCt = lowerName.endsWith(".bin")
+                ? "application/octet-stream"
+                : resolveHlsMediaContentType(body, stripOffset, scanLen, lowerCt, finalUrl, lowerName);
+        int effectiveStatus = (stripOffset > 0 && status == 206) ? 200 : status;
+
+        StringBuilder hdr = new StringBuilder();
+        hdr.append("HTTP/1.1 ").append(effectiveStatus).append(effectiveStatus == 206 ? " Partial Content\r\n" : " OK\r\n");
+        hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
+        hdr.append("Content-Length: ").append(outLen).append("\r\n");
+        if (stripOffset == 0 && effectiveStatus == 206 && wv.contentRange != null && !wv.contentRange.isEmpty()) {
+            hdr.append("Content-Range: ").append(wv.contentRange).append("\r\n");
+        }
+        if (stripOffset == 0 && wv.acceptRanges != null && !wv.acceptRanges.isEmpty()) {
+            hdr.append("Accept-Ranges: ").append(wv.acceptRanges).append("\r\n");
+        }
+        hdr.append("Access-Control-Allow-Origin: *\r\n");
+        hdr.append("Cache-Control: no-store\r\n");
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+        out.write(body, stripOffset, outLen);
+        out.flush();
     }
 
     private HlsUpstreamResult openHlsUpstreamWithMode(ProxyEntry entry, String urlStr, String rangeHeader, int mode) {

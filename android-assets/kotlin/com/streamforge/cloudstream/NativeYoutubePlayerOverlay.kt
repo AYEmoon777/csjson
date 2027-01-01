@@ -432,12 +432,14 @@ fun NativeYoutubePlayerOverlay(
         val effectiveCookie = s.cookie.trim()
         val effectiveHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
         val useUpstreamSocks = s.useProxy && ProxyRouter.isEnabled()
-        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || isDisguisedHlsUrl(cleanUrl))
+        val hasCustomStreamHeaders = effectiveReferer.isNotBlank() || effectiveOrigin.isNotBlank() || effectiveCookie.isNotBlank()
+        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || hasCustomStreamHeaders || isDisguisedHlsUrl(cleanUrl))
         val useProgressiveLoopback = !effectiveHls && useUpstreamSocks
         val usingLocalProxy = useHlsLoopback || useProgressiveLoopback
 
         scope.launch {
             val resolvedUrl = withContext(Dispatchers.IO) {
+                LocalMediaProxy.getInstance().bindContext(context.applicationContext)
                 if (useHlsLoopback) {
                     try {
                         LocalMediaProxy.getInstance().registerHls(

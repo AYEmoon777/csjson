@@ -962,11 +962,13 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val effectiveCookie = currentCookie.trim()
         val effectiveHls = forceHls || isHlsHint || NativeStore.isHlsStreamUrl(cleanUrl)
         val useUpstreamSocks = currentUseProxy && ProxyRouter.isEnabled()
-        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || isDisguisedHlsUrl(cleanUrl))
+        val hasCustomStreamHeaders = effectiveReferer.isNotBlank() || effectiveOrigin.isNotBlank() || effectiveCookie.isNotBlank()
+        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || hasCustomStreamHeaders || isDisguisedHlsUrl(cleanUrl))
         val useProgressiveLoopback = !effectiveHls && useUpstreamSocks
 
         activityScope.launch {
             val resolvedUrl = withContext(Dispatchers.IO) {
+                LocalMediaProxy.getInstance().bindContext(applicationContext)
                 if (useHlsLoopback) {
                     try {
                         LocalMediaProxy.getInstance().registerHls(

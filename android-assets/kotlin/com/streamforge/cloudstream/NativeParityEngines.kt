@@ -2358,6 +2358,7 @@ object NativeSilentSniffAndAdblockEngine {
         targetUrl: String,
         title: String,
         useProxy: Boolean,
+        skipHttpStage: Boolean = false,
     ): NativeSilentSniffReport {
         val started = System.currentTimeMillis()
         val logs = ArrayList<String>()
@@ -2386,149 +2387,156 @@ object NativeSilentSniffAndAdblockEngine {
             )
         }
 
-        // 1. Fetch HTML & extract Adblock bypass signals
+        // 1. Fetch HTML & extract Adblock bypass signals (skipped when caller requests direct WebView sniff matching Web)
         var html = ""
         var challengeDetected = false
         var adSignals = NativeAdblockBypassSignals(emptyList(), emptyList())
         var adBypassApplied = false
-        var conn: HttpURLConnection? = null
-        try {
-            conn = ProxyRouter.openConnection(URL(cleanUrl), useProxy)
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 9000
-            conn.readTimeout = 12000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
-            val code = conn.responseCode
-            val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            html = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(900_000) } ?: ""
-            logs.add("HTTP 抓页完成 (HTTP $code, ${html.length} 字符)")
-            if (code == 403 || code == 503 || Regex("cf-browser-verification|challenges\\.cloudflare|just a moment|turnstile", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
-                challengeDetected = true
-                logs.add("检测到人机验证/Cloudflare 护盾信号")
-            }
-            adSignals = extractAdblockBypassSignals(html, cleanUrl)
-            if (adSignals.cookies.isNotEmpty() || adSignals.beaconEndpoints.isNotEmpty() || isAdblockErrorPayload(html)) {
-                adBypassApplied = true
-                markAdblockWarmed(cleanUrl)
-                logs.add("触发反屏蔽预热：Cookie ${adSignals.cookies.size} 项 · Beacon ${adSignals.beaconEndpoints.size} 个")
-                for ((bUrl, method) in adSignals.beaconEndpoints) {
-                    try {
-                        val bConn = ProxyRouter.openConnection(URL(bUrl), useProxy)
-                        bConn.requestMethod = method
-                        bConn.connectTimeout = 3500
-                        bConn.readTimeout = 4500
-                        bConn.setRequestProperty("Referer", cleanUrl)
-                        if (adSignals.cookies.isNotEmpty()) bConn.setRequestProperty("Cookie", adSignals.cookies.joinToString("; "))
-                        val bCode = bConn.responseCode
-                        bConn.disconnect()
-                        logs.add("反屏蔽信标 $method $bUrl -> HTTP $bCode")
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        } catch (t: Throwable) {
-            logs.add("直连抓页异常：${t.message ?: t.javaClass.simpleName}")
-        } finally {
-            try {
-                conn?.disconnect()
-            } catch (_: Throwable) {
-            }
-        }
-
-        // 2. Run 7-stage fast decrypt on fetched HTML + 1-hop iframe
-        val parsedHost = try {
-            URL(cleanUrl).host.orEmpty().lowercase(Locale.US)
-        } catch (_: Throwable) {
-            ""
-        }
-        val safeSiteName = title.ifBlank { "静默嗅探" }
-        val dummySite = NativeSiteItem(
-            id = "silent-sniff",
-            name = safeSiteName,
-            baseUrl = cleanUrl,
-            host = parsedHost,
-            enabled = true,
-            useProxy = useProxy,
-            ruleCount = 0,
-            playableVerified = false,
-            summaryLine = "$parsedHost · 静默嗅探",
-            searchBlob = "$safeSiteName $parsedHost $cleanUrl".lowercase(Locale.US),
-            rawJson = JSONObject().put("mainUrl", cleanUrl).put("useProxy", useProxy),
-        )
-        val fastReport = NativeKeystoreAndBrainEngine.runFastEpisodeDecryptPipeline(dummySite, cleanUrl)
-        logs.addAll(fastReport.traceLogs)
-
-        // 3. Probe each discovered stream for real length/latency & classify ad vs real feature
-        val combinedCookie = adSignals.cookies.joinToString("; ")
         val candidates = ArrayList<NativeVerifiedSniffRoute>()
         val seenUrls = HashSet<String>()
-        val fallbackExtract = if (fastReport.streams.isEmpty() && html.isNotEmpty()) {
-            NativeKeystoreAndBrainEngine.extractFastEpisodeStreamFromHtml(html, cleanUrl)
-        } else {
-            null
-        }
-        val rawStreamUrls = fastReport.streams.ifEmpty { fallbackExtract?.streams ?: emptyList() }
-        val methodChain = (fastReport.methods + (fallbackExtract?.methods ?: emptyList()))
-            .distinct()
-            .ifEmpty { listOf("HTML/Iframe 解析") }
+        if (!skipHttpStage) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(cleanUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 9000
+                conn.readTimeout = 12000
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
+                val code = conn.responseCode
+                val stream = if (code in 200..399) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                html = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(900_000) } ?: ""
+                logs.add("HTTP 抓页完成 (HTTP $code, ${html.length} 字符)")
+                if (code == 403 || code == 503 || Regex("cf-browser-verification|challenges\\.cloudflare|just a moment|turnstile", RegexOption.IGNORE_CASE).containsMatchIn(html)) {
+                    challengeDetected = true
+                    logs.add("检测到人机验证/Cloudflare 护盾信号")
+                }
+                adSignals = extractAdblockBypassSignals(html, cleanUrl)
+                if (adSignals.cookies.isNotEmpty() || adSignals.beaconEndpoints.isNotEmpty() || isAdblockErrorPayload(html)) {
+                    adBypassApplied = true
+                    markAdblockWarmed(cleanUrl)
+                    logs.add("触发反屏蔽预热：Cookie ${adSignals.cookies.size} 项 · Beacon ${adSignals.beaconEndpoints.size} 个")
+                    for ((bUrl, method) in adSignals.beaconEndpoints) {
+                        try {
+                            val bConn = ProxyRouter.openConnection(URL(bUrl), useProxy)
+                            bConn.requestMethod = method
+                            bConn.connectTimeout = 3500
+                            bConn.readTimeout = 4500
+                            bConn.setRequestProperty("Referer", cleanUrl)
+                            if (adSignals.cookies.isNotEmpty()) bConn.setRequestProperty("Cookie", adSignals.cookies.joinToString("; "))
+                            val bCode = bConn.responseCode
+                            bConn.disconnect()
+                            logs.add("反屏蔽信标 $method $bUrl -> HTTP $bCode")
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                logs.add("直连抓页异常：${t.message ?: t.javaClass.simpleName}")
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
 
-        for ((idx, streamUrl) in rawStreamUrls.take(8).withIndex()) {
-            if (!seenUrls.add(streamUrl)) continue
-            val streamType = when {
-                NativeStore.isHlsStreamUrl(streamUrl) -> "hls"
-                streamUrl.contains(".mpd", ignoreCase = true) -> "dash"
-                else -> "mp4"
+            // 2. Run 7-stage fast decrypt on fetched HTML + 1-hop iframe
+            val parsedHost = try {
+                URL(cleanUrl).host.orEmpty().lowercase(Locale.US)
+            } catch (_: Throwable) {
+                ""
             }
-            val hdrs = LinkedHashMap<String, String>()
-            hdrs["Referer"] = cleanUrl
-            if (combinedCookie.isNotBlank()) hdrs["Cookie"] = combinedCookie
-            val diag = NativeVideoSpecsAndProfileEngine.probeLiveStreamSpecsAndContainer(streamUrl, hdrs, useProxy)
-            val bytesLen = diag.container.contentLengthBytes
-            val isAd = isLikelyAdStreamUrl(streamUrl) ||
-                NativeStore.isLikelyAdOrPreviewStreamUrl(streamUrl) ||
-                (liveTinyMp4Bytes > 0L && bytesLen in 1L until liveTinyMp4Bytes && streamType == "mp4")
-            val isReal = !isAd && (bytesLen >= liveRealMp4Bytes || (diag.ok && streamType == "hls"))
-            val isShort = !isAd && !isReal && bytesLen in max(1L, liveTinyMp4Bytes) until liveRealMp4Bytes
-            val sizeTag = if (bytesLen > 0L) " · ${NativeStore.formatBytes(bytesLen)}" else ""
-            val statusTxt = when {
-                isAd -> "疑似动态广告/短片$sizeTag（已自动降权）"
-                isReal && diag.ok -> "已验证正片流$sizeTag · ${diag.latencyMs}ms"
-                isShort -> "疑似较短片段$sizeTag · ${diag.latencyMs}ms"
-                diag.ok -> "可连通流$sizeTag · ${diag.latencyMs}ms"
-                else -> "探测异常 (HTTP ${diag.httpStatus})：${diag.error}"
-            }
-            candidates.add(
-                NativeVerifiedSniffRoute(
-                    serverLabel = "静默嗅探 ${idx + 1}",
-                    streamUrl = streamUrl,
-                    streamType = streamType,
-                    referer = cleanUrl,
-                    cookie = combinedCookie,
-                    decryptionChain = listOf("后台静默嗅探模板") + methodChain + if (adBypassApplied) listOf("反屏蔽预热") else emptyList(),
-                    playable = diag.ok && !isAd,
-                    isAdSuspect = isAd,
-                    isShortClip = isShort,
-                    contentLengthBytes = bytesLen,
-                    latencyMs = diag.latencyMs,
-                    statusText = statusTxt,
-                )
+            val safeSiteName = title.ifBlank { "静默嗅探" }
+            val dummySite = NativeSiteItem(
+                id = "silent-sniff",
+                name = safeSiteName,
+                baseUrl = cleanUrl,
+                host = parsedHost,
+                enabled = true,
+                useProxy = useProxy,
+                ruleCount = 0,
+                playableVerified = false,
+                summaryLine = "$parsedHost · 静默嗅探",
+                searchBlob = "$safeSiteName $parsedHost $cleanUrl".lowercase(Locale.US),
+                rawJson = JSONObject().put("mainUrl", cleanUrl).put("useProxy", useProxy),
             )
+            val fastReport = NativeKeystoreAndBrainEngine.runFastEpisodeDecryptPipeline(dummySite, cleanUrl)
+            logs.addAll(fastReport.traceLogs)
+
+            // 3. Probe each discovered stream for real length/latency & classify ad vs real feature
+            val combinedCookieHttp = adSignals.cookies.joinToString("; ")
+            val fallbackExtract = if (fastReport.streams.isEmpty() && html.isNotEmpty()) {
+                NativeKeystoreAndBrainEngine.extractFastEpisodeStreamFromHtml(html, cleanUrl)
+            } else {
+                null
+            }
+            val rawStreamUrls = fastReport.streams.ifEmpty { fallbackExtract?.streams ?: emptyList() }
+            val methodChain = (fastReport.methods + (fallbackExtract?.methods ?: emptyList()))
+                .distinct()
+                .ifEmpty { listOf("HTML/Iframe 解析") }
+
+            for ((idx, streamUrl) in rawStreamUrls.take(8).withIndex()) {
+                if (!seenUrls.add(streamUrl)) continue
+                val streamType = when {
+                    NativeStore.isHlsStreamUrl(streamUrl) -> "hls"
+                    streamUrl.contains(".mpd", ignoreCase = true) -> "dash"
+                    else -> "mp4"
+                }
+                val hdrs = LinkedHashMap<String, String>()
+                hdrs["Referer"] = cleanUrl
+                if (combinedCookieHttp.isNotBlank()) hdrs["Cookie"] = combinedCookieHttp
+                val diag = NativeVideoSpecsAndProfileEngine.probeLiveStreamSpecsAndContainer(streamUrl, hdrs, useProxy)
+                val bytesLen = diag.container.contentLengthBytes
+                val isAd = isLikelyAdStreamUrl(streamUrl) ||
+                    NativeStore.isLikelyAdOrPreviewStreamUrl(streamUrl) ||
+                    (liveTinyMp4Bytes > 0L && bytesLen in 1L until liveTinyMp4Bytes && streamType == "mp4")
+                val isReal = !isAd && (bytesLen >= liveRealMp4Bytes || (diag.ok && streamType == "hls"))
+                val isShort = !isAd && !isReal && bytesLen in max(1L, liveTinyMp4Bytes) until liveRealMp4Bytes
+                val sizeTag = if (bytesLen > 0L) " · ${NativeStore.formatBytes(bytesLen)}" else ""
+                val statusTxt = when {
+                    isAd -> "疑似动态广告/短片$sizeTag（已自动降权）"
+                    isReal && diag.ok -> "已验证正片流$sizeTag · ${diag.latencyMs}ms"
+                    isShort -> "疑似较短片段$sizeTag · ${diag.latencyMs}ms"
+                    diag.ok -> "可连通流$sizeTag · ${diag.latencyMs}ms"
+                    else -> "探测异常 (HTTP ${diag.httpStatus})：${diag.error}"
+                }
+                candidates.add(
+                    NativeVerifiedSniffRoute(
+                        serverLabel = "静默嗅探 ${idx + 1}",
+                        streamUrl = streamUrl,
+                        streamType = streamType,
+                        referer = cleanUrl,
+                        cookie = combinedCookieHttp,
+                        decryptionChain = listOf("后台静默嗅探模板") + methodChain + if (adBypassApplied) listOf("反屏蔽预热") else emptyList(),
+                        playable = diag.ok && !isAd,
+                        isAdSuspect = isAd,
+                        isShortClip = isShort,
+                        contentLengthBytes = bytesLen,
+                        latencyMs = diag.latencyMs,
+                        statusText = statusTxt,
+                    )
+                )
+            }
         }
+        val combinedCookie = adSignals.cookies.joinToString("; ")
 
         // Stage 2B: Hidden Chromium WebView Silent Sniff (full Web-parity embed drill + JS/HLS interception)
         val hasVerifiedHttpFeature = candidates.any { it.playable && !it.isAdSuspect && !it.isShortClip }
         val hostActivity = resolveActivity(context)
         if (!hasVerifiedHttpFeature && hostActivity != null && !hostActivity.isFinishing && !hostActivity.isDestroyed) {
             val wvStart = System.currentTimeMillis()
-            logs.add("HTTP 阶段未拿到可用正片，启动后台隐藏 WebView 静默嗅探...")
+            logs.add(
+                if (skipHttpStage) "直进后台隐藏 WebView 静默嗅探（与 Web 版一致）..."
+                else "HTTP 阶段未拿到可用正片，启动后台隐藏 WebView 静默嗅探..."
+            )
+            val siteOriginRef = normalizeOrigin(cleanUrl)?.let { "$it/" } ?: cleanUrl
             val latch = CountDownLatch(1)
             var sniffJson: JSONObject? = null
             try {
                 NativeBrowserPlugin.sniffPlaybackForNative(
                     hostActivity,
                     cleanUrl,
-                    cleanUrl,
+                    siteOriginRef,
                     "mobile",
                     combinedCookie,
                     useProxy,
@@ -2537,7 +2545,8 @@ object NativeSilentSniffAndAdblockEngine {
                     sniffJson = res
                     latch.countDown()
                 }
-                latch.await(17L, TimeUnit.SECONDS)
+                // Wait strictly longer than sniffPlaybackForNative's 24s max embed drill-in deadline so iframe capture never cuts off early
+                latch.await(26L, TimeUnit.SECONDS)
             } catch (t: Throwable) {
                 logs.add("隐藏 WebView 静默嗅探异常：${t.message ?: t.javaClass.simpleName}")
             }
@@ -2559,6 +2568,7 @@ object NativeSilentSniffAndAdblockEngine {
                 val wvStreams = res.optJSONArray("streams")
                 if (wvStreams != null) {
                     var addedWv = 0
+                    val probeFallbackCandidates = ArrayList<NativeVerifiedSniffRoute>()
                     for (i in 0 until wvStreams.length()) {
                         val sObj = wvStreams.optJSONObject(i) ?: continue
                         val sUrl = sObj.optString("streamUrl", "").trim()
@@ -2579,7 +2589,7 @@ object NativeSilentSniffAndAdblockEngine {
                             NativeStore.isLikelyAdOrPreviewStreamUrl(sUrl) ||
                             (liveTinyMp4Bytes > 0L && sType == "mp4" && bytesLen in 1L until liveTinyMp4Bytes) ||
                             (liveTinyDurSec > 0 && durSec in 1 until liveTinyDurSec)
-                        if (deadStream || adSuspect) continue
+                        if (adSuspect) continue
                         val segReachable = sObj.optBoolean("segmentReachable", false)
                         val preferNoRef = sObj.optBoolean("preferNoReferer", false)
                         val sRef = if (preferNoRef) "" else sObj.optString("referer", cleanUrl).trim().ifBlank { cleanUrl }
@@ -2592,33 +2602,45 @@ object NativeSilentSniffAndAdblockEngine {
                             (durSec in 1 until liveRealDurSec)
                         val playable = !deadStream && (segReachable || probeStatus == "verified_real" || sType == "hls" || bytesLen >= liveRealMp4Bytes || durSec >= liveRealDurSec)
                         val parts = ArrayList<String>()
-                        parts.add(if (playable) "后台静默已验证正片" else "后台静默捕获流")
+                        parts.add(if (playable) "后台静默已验证正片" else if (deadStream) "需浏览器内核中继播放" else "后台静默捕获流")
                         if (resLabel.isNotEmpty()) parts.add(resLabel)
                         if (durSec > 0) parts.add("${durSec / 60}m${durSec % 60}s")
                         else if (bytesLen > 0L) parts.add(NativeStore.formatBytes(bytesLen))
                         parts.add(sType.uppercase(Locale.US))
-                        candidates.add(
-                            NativeVerifiedSniffRoute(
-                                serverLabel = srvLabel,
-                                streamUrl = sUrl,
-                                streamType = sType,
-                                embedUrl = sRef,
-                                referer = sRef,
-                                userAgent = sUa,
-                                cookie = wvCookies.ifBlank { combinedCookie },
-                                decryptionChain = listOf("隐藏WebView静默嗅探") + if (adBypassApplied) listOf("反屏蔽预热") else emptyList(),
-                                playable = playable,
-                                isAdSuspect = false,
-                                isShortClip = isShort,
-                                contentLengthBytes = bytesLen,
-                                durationSeconds = durSec,
-                                latencyMs = wvElapsed,
-                                statusText = parts.joinToString(" · "),
-                                origin = sOrigin,
-                                preferNoReferer = preferNoRef,
-                            )
+                        val route = NativeVerifiedSniffRoute(
+                            serverLabel = srvLabel,
+                            streamUrl = sUrl,
+                            streamType = sType,
+                            embedUrl = sRef,
+                            referer = sRef,
+                            userAgent = sUa,
+                            cookie = wvCookies.ifBlank { combinedCookie },
+                            decryptionChain = listOf("隐藏WebView静默嗅探") + if (adBypassApplied) listOf("反屏蔽预热") else emptyList(),
+                            playable = playable || (deadStream && (sType == "hls" || sType == "dash")),
+                            isAdSuspect = false,
+                            isShortClip = isShort,
+                            contentLengthBytes = bytesLen,
+                            durationSeconds = durSec,
+                            latencyMs = wvElapsed,
+                            statusText = parts.joinToString(" · "),
+                            origin = sOrigin,
+                            preferNoReferer = preferNoRef,
                         )
-                        addedWv++
+                        if (deadStream) {
+                            // Keep non-ad HLS/DASH streams blocked only by Java HTTP probe (e.g. Cloudflare/f4splay TLS check)
+                            // so Chromium WebViewStreamRelay in LocalMediaProxy can still play them cleanly (matching Web's pickBestStream)
+                            if (sType == "hls" || sType == "dash") {
+                                probeFallbackCandidates.add(route)
+                            }
+                        } else {
+                            candidates.add(route)
+                            addedWv++
+                        }
+                    }
+                    if (addedWv == 0 && probeFallbackCandidates.isNotEmpty()) {
+                        candidates.addAll(probeFallbackCandidates)
+                        addedWv = probeFallbackCandidates.size
+                        logs.add("隐藏 WebView 保留 ${probeFallbackCandidates.size} 条需内核中继的 HLS/DASH 候选流（防 TLS 探测误杀）")
                     }
                     logs.add("隐藏 WebView 静默嗅探完成 (${wvElapsed}ms)：筛选出 $addedWv 条非广告正片流")
                 }
