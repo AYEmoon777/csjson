@@ -248,6 +248,9 @@ object NativePosterLoader {
             Regex("""\bdata-src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""\bdata-lazy-src=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""\bdata-lazy=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-echo=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-thumb=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""\bdata-bg=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""\bsrc=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
         )
 
@@ -299,11 +302,18 @@ object NativePosterLoader {
             if (results.size >= 6) return results
         }
 
-        // 6) Fallback plausible poster <img> tags
-        val anyImgRe = Regex("""<img[^>]+(?:data-original|data-src|data-lazy-src|data-lazy|src)=["']([^"']+)["'][^>]*>""", RegexOption.IGNORE_CASE)
+        // 6) Fallback plausible poster <img> tags (check lazy attrs strictly before src)
+        val anyImgRe = Regex("""<img\b[^>]*>""", RegexOption.IGNORE_CASE)
         for (m in anyImgRe.findAll(html)) {
-            val url = resolve(m.groupValues[1])
-            if (url != null && imgExtRe.containsMatchIn(url) && seen.add(url)) results.add(url)
+            val tag = m.value
+            for (ar in attrOrder) {
+                val raw = ar.find(tag)?.groupValues?.getOrNull(1) ?: continue
+                val url = resolve(raw)
+                if (url != null && imgExtRe.containsMatchIn(url) && seen.add(url)) {
+                    results.add(url)
+                    break
+                }
+            }
             if (results.size >= 6) break
         }
         return results
@@ -328,27 +338,60 @@ object NativePosterLoader {
             }
             val candidates = withContext(Dispatchers.IO) {
                 var conn: HttpURLConnection? = null
+                val origin = try {
+                    val u = URL(cleanDetail)
+                    val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+                    "${u.protocol}://${u.host}$portPart"
+                } catch (_: Throwable) {
+                    cleanDetail
+                }
                 try {
                     val activeConn = ProxyRouter.openConnection(URL(cleanDetail), useProxy)
                     conn = activeConn
                     activeConn.connectTimeout = 5000
                     activeConn.readTimeout = 6000
                     activeConn.instanceFollowRedirects = true
-                    activeConn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                    val ua = NativeStore.getEphemeralHostSessionUserAgent(cleanDetail).ifBlank { DEFAULT_USER_AGENT }
+                    activeConn.setRequestProperty("User-Agent", ua)
                     activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    activeConn.setRequestProperty("Referer", "$origin/")
+                    val cookie = NativeStore.getEphemeralHostSessionCookie(cleanDetail)
+                    if (cookie.isNotBlank()) activeConn.setRequestProperty("Cookie", cookie)
                     val code = activeConn.responseCode
-                    if (code !in 200..299) {
-                        emptyList()
-                    } else {
+                    if (code in 200..299) {
                         val html = NativeStore.readBoundedDecoded(
                             stream = activeConn.inputStream,
                             maxBytes = 320 * 1024,
                             contentTypeHeader = activeConn.contentType,
                         )
-                        extractPosterCandidatesFromHtml(html, activeConn.url?.toString() ?: cleanDetail)
+                        val direct = extractPosterCandidatesFromHtml(html, activeConn.url?.toString() ?: cleanDetail)
+                        if (direct.isNotEmpty()) {
+                            direct
+                        } else {
+                            val relayRes = NativeStore.fetchHtmlViaWebViewRelay(cleanDetail, origin, 7_500)
+                            if (relayRes != null && relayRes.first in 200..299 && relayRes.second.isNotBlank()) {
+                                extractPosterCandidatesFromHtml(relayRes.second, relayRes.third.ifBlank { cleanDetail })
+                            } else {
+                                emptyList()
+                            }
+                        }
+                    } else if (code == 403 || code == 503) {
+                        val relayRes = NativeStore.fetchHtmlViaWebViewRelay(cleanDetail, origin, 7_500)
+                        if (relayRes != null && relayRes.first in 200..299 && relayRes.second.isNotBlank()) {
+                            extractPosterCandidatesFromHtml(relayRes.second, relayRes.third.ifBlank { cleanDetail })
+                        } else {
+                            emptyList()
+                        }
+                    } else {
+                        emptyList()
                     }
                 } catch (_: Throwable) {
-                    emptyList()
+                    val relayRes = NativeStore.fetchHtmlViaWebViewRelay(cleanDetail, origin, 7_500)
+                    if (relayRes != null && relayRes.first in 200..299 && relayRes.second.isNotBlank()) {
+                        extractPosterCandidatesFromHtml(relayRes.second, relayRes.third.ifBlank { cleanDetail })
+                    } else {
+                        emptyList()
+                    }
                 } finally {
                     try { conn?.disconnect() } catch (_: Throwable) {}
                 }
@@ -616,7 +659,15 @@ object NativePosterLoader {
                 conn.connectTimeout = CONNECT_TIMEOUT_MS
                 conn.readTimeout = READ_TIMEOUT_MS
                 conn.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5")
-                conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                val ua = NativeStore.getEphemeralHostSessionUserAgent(currentUrl).ifBlank { DEFAULT_USER_AGENT }
+                conn.setRequestProperty("User-Agent", ua)
+                conn.setRequestProperty("Sec-Fetch-Dest", "image")
+                conn.setRequestProperty("Sec-Fetch-Mode", "no-cors")
+                val cookie = NativeStore.getEphemeralHostSessionCookie(currentUrl)
+                    .ifBlank { if (referer.isNotBlank()) NativeStore.getEphemeralHostSessionCookie(referer) else "" }
+                if (cookie.isNotBlank()) {
+                    conn.setRequestProperty("Cookie", cookie)
+                }
                 if (referer.isNotEmpty() && isAllowedHttpUrl(referer)) {
                     conn.setRequestProperty("Referer", referer)
                 }

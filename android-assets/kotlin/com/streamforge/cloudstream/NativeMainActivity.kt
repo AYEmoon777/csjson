@@ -729,8 +729,56 @@ private fun NativeMainShell(
                         score = item.score,
                     )
                 } else {
-                    Toast.makeText(context, "未发现直链，已转原生浏览器嗅探", Toast.LENGTH_SHORT).show()
-                    onOpenInAppBrowser(rawEpUrl.ifBlank { effectivePageUrl })
+                    val recaptureTarget = rawEpUrl.ifBlank { effectivePageUrl }
+                    if (recaptureTarget.startsWith("http://", true) || recaptureTarget.startsWith("https://", true)) {
+                        Toast.makeText(context, "未直解到直链，已切入自动抓流播放", Toast.LENGTH_SHORT).show()
+                        pendingBrowserCaptureCallback = { captured ->
+                            val streams = captured?.streams.orEmpty()
+                            val picked = streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) && it.streamType.equals("hls", true) }
+                                ?: streams.firstOrNull { !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) }
+                                ?: streams.firstOrNull()
+                            if (picked != null && picked.url.isNotBlank()) {
+                                val badUrls = streams.map { it.url }.filter { it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it) }
+                                val siteHost = NativeStore.extractHost(captured?.url.orEmpty().ifBlank { effectivePageUrl })
+                                if (badUrls.isNotEmpty() && siteHost.isNotEmpty()) {
+                                    scope.launch(Dispatchers.IO) {
+                                        NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
+                                    }
+                                }
+                                launchPlayerWithHistory(
+                                    title = item.title,
+                                    siteName = item.sourceSiteName,
+                                    pageUrl = captured?.url.orEmpty().ifBlank { effectivePageUrl },
+                                    streamUrl = picked.url,
+                                    posterUrl = item.posterUrl,
+                                    episodeLabel = episode.name,
+                                    isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url),
+                                    useProxy = useProxy,
+                                    playlistJson = playlistJson,
+                                    episodeIndex = epIndex,
+                                    detailUrl = realDetailUrl,
+                                    siteUrl = effectiveSiteUrl,
+                                    playLinesJson = playLinesJson,
+                                    activeLineIndex = matchedLineIdx,
+                                    lineName = matchedLineName,
+                                    plot = item.plot,
+                                    releaseDate = item.releaseDate,
+                                    score = item.score,
+                                )
+                            }
+                        }
+                        val intent = Intent(context, InAppBrowserActivity::class.java).apply {
+                            putExtra(InAppBrowserActivity.EXTRA_URL, recaptureTarget)
+                            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, false)
+                            putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
+                            putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, false)
+                            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, true)
+                        }
+                        browserCaptureLauncher.launch(intent)
+                    } else {
+                        Toast.makeText(context, "未发现直链，已转原生浏览器嗅探", Toast.LENGTH_SHORT).show()
+                        onOpenInAppBrowser(recaptureTarget)
+                    }
                 }
             }
         }
@@ -2666,6 +2714,27 @@ private fun NativeMainShell(
                 vodSearchSite = null
                 showAggregateSearchDialog = false
                 onOpenInAppBrowser(url)
+            },
+            onVerifyAndRetry = { url, onVerified ->
+                pendingBrowserCaptureCallback = { captured ->
+                    val targetUrl = captured?.url.orEmpty().ifBlank { url }
+                    if (!captured?.cookies.isNullOrBlank()) {
+                        NativeStore.saveEphemeralHostSession(
+                            rawUrl = targetUrl,
+                            cookieHeader = captured?.cookies.orEmpty(),
+                            userAgent = captured?.userAgent.orEmpty(),
+                        )
+                    }
+                    onVerified()
+                }
+                val intent = Intent(context, InAppBrowserActivity::class.java).apply {
+                    putExtra(InAppBrowserActivity.EXTRA_URL, url)
+                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, true)
+                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
+                    putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, true)
+                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, false)
+                }
+                browserCaptureLauncher.launch(intent)
             },
             onDiscoveredEndpoints = { endpoints ->
                 if (targetWsId.isNotBlank() && endpoints.isNotEmpty()) {
@@ -9625,6 +9694,7 @@ private fun NativeVodSearchDialog(
     onToggleFavorite: (NativeVodSearchItem, List<NativeVodEpisode>, Boolean) -> Unit = { _, _, _ -> },
     onDismiss: () -> Unit,
     onOpenBrowser: (String) -> Unit,
+    onVerifyAndRetry: ((String, () -> Unit) -> Unit)? = null,
     onDiscoveredEndpoints: (Map<String, String>) -> Unit,
     onOpenDetail: (NativeVodSearchItem, Boolean) -> Unit = { _, _ -> },
     onPlayEpisode: (NativeVodSearchItem, NativeVodEpisode, List<NativeVodEpisode>, Int) -> Unit,
@@ -9745,7 +9815,7 @@ private fun NativeVodSearchDialog(
                         }
                         if (res.ok && res.items.isNotEmpty()) {
                             val posterItems = res.items.take(12).mapNotNull { vod ->
-                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.sourceBaseUrl, useProxy) }
+                                vod.posterUrl.takeIf { it.isNotBlank() }?.let { Triple(it, vod.detailUrl.ifBlank { vod.sourceBaseUrl }, useProxy) }
                             }
                             if (posterItems.isNotEmpty()) {
                                 scope.launch(Dispatchers.IO) {
@@ -9978,13 +10048,47 @@ private fun NativeVodSearchDialog(
 
                 if (hasSearched && statusMessage.isNotEmpty()) {
                     val extraTotal = if (site != null && totalCount > resultItems.size) " · 共 $totalCount 部" else ""
-                    Text(
-                        text = "$statusMessage$extraTotal",
-                        fontSize = 11.sp,
-                        color = if (statusOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val needsVerifyBtn = !statusOk && site != null && onVerifyAndRetry != null && (
+                        statusMessage.contains("人机验证") ||
+                            statusMessage.contains("过验证") ||
+                            statusMessage.contains("Cookie") ||
+                            statusMessage.contains("HTTP 403") ||
+                            statusMessage.contains("HTTP 503")
+                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "$statusMessage$extraTotal",
+                            fontSize = 11.sp,
+                            color = if (statusOk) StreamForgeLightColors.Emerald700 else StreamForgeLightColors.Rose600,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (needsVerifyBtn && site != null && onVerifyAndRetry != null) {
+                            Surface(
+                                color = StreamForgeLightColors.Blue50,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Blue200),
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.clickable {
+                                    onVerifyAndRetry(site.baseUrl) {
+                                        executeQuery(keyword, 1, selectedTypeId, false)
+                                    }
+                                },
+                            ) {
+                                Text(
+                                    text = "过验证并重试",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = StreamForgeLightColors.Blue700,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
                 }
 
                 Row(
@@ -10035,8 +10139,10 @@ private fun NativeVodSearchDialog(
                             val itemProxy = globalProxyEnabled || (site?.useProxy ?: (proxyByBaseUrl[item.sourceBaseUrl] == true))
                             val posterBmp = rememberRemotePoster(
                                 url = item.posterUrl,
+                                referer = item.detailUrl.ifBlank { item.sourceBaseUrl },
                                 useProxy = itemProxy,
                                 maxDimPx = 180,
+                                detailUrl = item.detailUrl,
                             )
                             Surface(
                                 color = StreamForgeLightColors.Slate50,
@@ -10153,13 +10259,13 @@ private fun NativeVodSearchDialog(
                                                 if (item.score.isNotEmpty()) {
                                                     SmallTag("★ ${item.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
                                                 }
-                                                if (item.typeName.isNotEmpty()) {
+                                                if (item.typeName.isNotEmpty() && !item.typeName.equals(item.engineTag, ignoreCase = true)) {
                                                     SmallTag(item.typeName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
                                                 }
                                                 if (item.year.isNotEmpty() && item.year != "0") {
                                                     SmallTag(item.year, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
                                                 }
-                                                if (item.remarks.isNotEmpty()) {
+                                                if (item.remarks.isNotEmpty() && item.remarks != "点击查看详情与选集") {
                                                     SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
                                                 }
                                             }
@@ -10314,7 +10420,7 @@ private fun NativeVodSearchDialog(
                 } else if (!hasSearched) {
                     Text(
                         text = if (site != null) {
-                            "正在直连该站点 CMS JSON 接口拉取最新片单与分类..."
+                            if (site.cmsApiUrl.isNotBlank()) "正在直连该站点 CMS JSON 接口拉取最新片单与分类..." else "正在直连站点拉取最新影片，若遇验证会自动切入隐藏 WebView 通道..."
                         } else {
                             "提示：输入片名点「搜索」会并发检索当前仓库最多 12 个启用站，自动缓存可用接口并优先排序直链结果。"
                         },

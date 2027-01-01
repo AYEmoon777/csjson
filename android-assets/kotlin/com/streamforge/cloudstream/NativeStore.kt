@@ -3183,7 +3183,7 @@ object NativeStore {
      * Fetches HTML/JSON through Android's real Chromium WebView (shared CookieManager + BoringSSL TLS + HTTP/2)
      * so verified cf_clearance sessions work even when Cloudflare blocks Java HttpURLConnection TLS fingerprints.
      */
-    private fun fetchHtmlViaWebViewRelay(
+    fun fetchHtmlViaWebViewRelay(
         targetUrl: String,
         originUrl: String,
         timeoutMs: Int = 9_500,
@@ -8776,7 +8776,46 @@ class $className : MainAPI() {
     private val HTML_ANCHOR_REGEX = Regex("<a\\b([^>]{4,600})>([\\s\\S]{0,1600}?)</a>", RegexOption.IGNORE_CASE)
     private val ATTR_HREF_REGEX = Regex("\\bhref\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val ATTR_TITLE_REGEX = Regex("\\b(?:title|alt)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
-    private val ATTR_IMG_SRC_REGEX = Regex("\\b(?:data-original|data-src|data-lazy-src|src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val ATTR_IMG_SRC_REGEX = Regex("\\b(?:data-original|data-src|data-lazy-src|data-lazy|data-echo|data-thumb|data-bg|data-poster|src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+    private val CARD_IMG_ATTR_PRIORITY = listOf(
+        Regex("\\bdata-original\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-src\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-lazy-src\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-lazy\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-echo\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-thumb\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-bg\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-poster\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bdata-srcset\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("\\bsrcset\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+        Regex("background-image\\s*:\\s*url\\(\\s*['\"]?([^'\")]+)['\"]?\\s*\\)", RegexOption.IGNORE_CASE),
+        Regex("\\bsrc\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE),
+    )
+    private val TRAILING_WATCHING_NOISE_RE = Regex("\\s*[-–—·|•]\\s*\\d+[\\d,kKwW+]*\\s*(?:watching(?:\\s+now)?|views?|人正在看|人观看|观看)\\s*$", RegexOption.IGNORE_CASE)
+
+    private fun extractBestCardPosterUrl(inner: String, attrs: String, baseUrl: String): String {
+        val sources = listOf(inner, attrs)
+        for (src in sources) {
+            if (src.isBlank()) continue
+            for (re in CARD_IMG_ATTR_PRIORITY) {
+                for (m in re.findAll(src)) {
+                    var candidate = m.groupValues.getOrNull(1)?.trim().orEmpty()
+                    if (candidate.isEmpty()) continue
+                    if (candidate.contains(',') && (candidate.contains("w") || candidate.contains("x"))) {
+                        candidate = candidate.substringBefore(',').trim().substringBefore(' ').trim()
+                    } else if (candidate.contains(' ') && Regex("\\s\\d+[wx]$", RegexOption.IGNORE_CASE).containsMatchIn(candidate)) {
+                        candidate = candidate.substringBefore(' ').trim()
+                    }
+                    if (NativePosterLoader.isPlaceholderPosterUrl(candidate)) continue
+                    val abs = resolveRelativeHttpUrl(baseUrl, candidate)
+                    if (abs.isNotEmpty() && !NativePosterLoader.isPlaceholderPosterUrl(abs)) {
+                        return abs
+                    }
+                }
+            }
+        }
+        return ""
+    }
     private val META_DESC_REGEX = Regex("<meta[^>]+(?:name\\s*=\\s*['\"]description['\"]|property\\s*=\\s*['\"]og:description['\"])[^>]+content\\s*=\\s*['\"]([^'\"]{8,800})['\"]", RegexOption.IGNORE_CASE)
     private val META_IMG_REGEX = Regex("<meta[^>]+property\\s*=\\s*['\"]og:image['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
     private val AES_KEY_HINT_REGEX = Regex("(?:bt_token|le_token|_token|aesKey|secretKey|var\\s+key)\\s*[:=]\\s*['\"]([A-Za-z0-9+/=_-]{16,32})['\"]")
@@ -10289,7 +10328,11 @@ class $className : MainAPI() {
         }
     }
 
-    /** Extracts a login/signin redirect or anchor URL from a response page. */
+    /**
+     * Extracts a login/signin redirect or genuine login-wall URL from a response page.
+     * Normal public video sites always have a navbar "login" link, so we only flag a login wall
+     * when the response actually redirected to a login path OR renders a password-form login gate.
+     */
     fun extractLoginUrlFromResponse(rawText: String, finalUrl: String, baseUrl: String): String? {
         val loginPathRe = Regex("/(?:account/|member/|user/|auth/)?(?:login|signin|sign-in)(?:[/?#.]|$)", RegexOption.IGNORE_CASE)
         if (finalUrl.isNotBlank()) {
@@ -10299,11 +10342,24 @@ class $className : MainAPI() {
             }
         }
         val trimmed = rawText.trim()
-        if (trimmed.isNotEmpty() && !trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-            Regex("href\\s*=\\s*['\"]([^'\"]*/(?:account/|member/|user/|auth/)?(?:login|signin|sign-in)(?:[/?#.\"']|$)[^'\"]*)['\"]", RegexOption.IGNORE_CASE)
-                .find(trimmed)?.groupValues?.getOrNull(1)?.let { href ->
-                    return resolveRelativeHttpUrl(baseUrl, href).takeIf { it.isNotEmpty() }
-                }
+        if (trimmed.isEmpty() || trimmed.startsWith("{") || trimmed.startsWith("[")) return null
+
+        val hasPasswordForm = Regex("<input\\b[^>]*\\btype\\s*=\\s*['\"]?password['\"]?", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        val hasLoginGateText = Regex(
+            "(?:please\\s+(?:log|sign)\\s*in\\s+to\\s+(?:continue|watch|view)|login\\s+required|sign\\s*in\\s+required|members?\\s+only|请先登录|登录后(?:观看|查看|继续)|需要登录|会员登录)",
+            RegexOption.IGNORE_CASE,
+        ).containsMatchIn(trimmed)
+        val looksLikeLoginWall = (hasPasswordForm && (trimmed.length < 40_000 || hasLoginGateText)) ||
+            (hasLoginGateText && trimmed.length < 18_000)
+        if (!looksLikeLoginWall) return null
+
+        val cleanHrefRe = Regex(
+            """\bhref\s*=\s*["']([^"'<>\s]+?/(?:account/|member/|user/|auth/)?(?:login|signin|sign-in)(?:[/?#.][^"'<>\s]*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        cleanHrefRe.find(trimmed)?.groupValues?.getOrNull(1)?.let { href ->
+            val abs = resolveRelativeHttpUrl(baseUrl, href.trim())
+            if (abs.isNotEmpty() && !abs.contains('"') && !abs.contains('\'')) return abs
         }
         return null
     }
@@ -11203,8 +11259,8 @@ class $className : MainAPI() {
 
             val rawTitle = ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
                 ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-                ?: stripHtmlTagsCompact(inner, 80)
-            val cleanTitle = stripHtmlTagsCompact(rawTitle, 80)
+                ?: stripHtmlTagsCompact(inner, 96)
+            val cleanTitle = TRAILING_WATCHING_NOISE_RE.replace(stripHtmlTagsCompact(rawTitle, 96), "").trim()
             if (cleanTitle.length < 2 || looksLikeCodeOrMarkupTitle(cleanTitle) || ignoreWords.any { cleanTitle.equals(it, ignoreCase = true) } || isAdOrNoiseTitle(cleanTitle)) return@forEach
             if (kwLower.isNotEmpty() &&
                 !cleanTitle.lowercase(Locale.US).contains(kwLower) &&
@@ -11214,10 +11270,7 @@ class $className : MainAPI() {
                 return@forEach
             }
 
-            val rawImg = ATTR_IMG_SRC_REGEX.find(inner)?.groupValues?.getOrNull(1)
-                ?: ATTR_IMG_SRC_REGEX.find(attrs)?.groupValues?.getOrNull(1)
-                ?: ""
-            val posterUrl = resolveRelativeHttpUrl(baseUrl, rawImg)
+            val posterUrl = extractBestCardPosterUrl(inner, attrs, baseUrl)
 
             out.add(
                 NativeVodSearchItem(
@@ -11599,28 +11652,63 @@ class $className : MainAPI() {
         if (target.isEmpty() || (!target.startsWith("http://", ignoreCase = true) && !target.startsWith("https://", ignoreCase = true))) {
             return item
         }
+        val origin = safeOriginOf(target)
         var conn: HttpURLConnection? = null
         return try {
-            conn = ProxyRouter.openConnection(URL(target), useProxy)
-            conn.requestMethod = "GET"
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 4500
-            conn.readTimeout = 6000
-            conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(target))
-            conn.setRequestProperty("Referer", item.sourceBaseUrl)
-            val ephCookie = getEphemeralHostSessionCookie(target)
-            if (ephCookie.isNotBlank()) {
-                conn.setRequestProperty("Cookie", ephCookie)
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                if (code == 403 || code == 503) {
-                    markEphemeralHostSessionExpired(target)
+            var html = ""
+            var finalUrl = target
+            var needRelay = false
+            try {
+                val activeConn = ProxyRouter.openConnection(URL(target), useProxy)
+                conn = activeConn
+                activeConn.requestMethod = "GET"
+                activeConn.instanceFollowRedirects = true
+                activeConn.connectTimeout = 4500
+                activeConn.readTimeout = 6000
+                applyBrowserSearchHeaders(
+                    conn = activeConn,
+                    targetUrl = target,
+                    referer = item.sourceBaseUrl.ifBlank { "$origin/" },
+                    acceptHeader = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                val code = activeConn.responseCode
+                if (code in 200..299) {
+                    val body = readBoundedDecoded(activeConn.inputStream ?: return item, 600_000, activeConn.contentType)
+                    if (looksLikeAntiBotBody(body, code) || isSpaShellHtml(body)) {
+                        needRelay = true
+                    } else {
+                        html = body
+                        finalUrl = activeConn.url?.toString() ?: target
+                    }
+                } else if (code == 403 || code == 503) {
+                    needRelay = true
+                } else {
+                    return item
                 }
-                return item
+            } catch (_: Throwable) {
+                needRelay = true
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+                conn = null
             }
-            val html = readBoundedDecoded(conn.inputStream ?: return item, 600_000, conn.contentType)
-            val finalUrl = conn.url?.toString() ?: target
+
+            if (needRelay) {
+                val relayRes = fetchHtmlViaWebViewRelay(target, origin, timeoutMs = 9_500)
+                if (relayRes != null && relayRes.first in 200..299 && relayRes.second.length >= 120) {
+                    if (looksLikeAntiBotBody(relayRes.second, relayRes.first)) {
+                        markEphemeralHostSessionExpired(target)
+                        return item
+                    }
+                    html = relayRes.second
+                    finalUrl = relayRes.third.ifBlank { target }
+                } else {
+                    if (relayRes != null && (relayRes.first == 403 || relayRes.first == 503)) {
+                        markEphemeralHostSessionExpired(target)
+                    }
+                    return item
+                }
+            }
+            if (html.isBlank()) return item
 
             val metaDesc = META_DESC_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { stripHtmlTagsCompact(it, 500) } ?: ""
             val metaImg = META_IMG_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { resolveRelativeHttpUrl(finalUrl, it) } ?: ""
@@ -11857,25 +11945,66 @@ class $className : MainAPI() {
         if (decryptedDirect.isNotEmpty() && isDirectMediaUrl(decryptedDirect)) return decryptedDirect
 
         fun fetchAndExtract(targetUrl: String, ref: String, hop: Int): String {
+            val targetOrigin = safeOriginOf(targetUrl)
             var conn: HttpURLConnection? = null
             return try {
-                conn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 4500
-                conn.readTimeout = 6000
-                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(targetUrl))
-                if (ref.isNotBlank()) conn.setRequestProperty("Referer", ref)
-                val ephCookie = getEphemeralHostSessionCookie(targetUrl)
-                if (ephCookie.isNotEmpty()) conn.setRequestProperty("Cookie", ephCookie)
-                val respCode = conn.responseCode
-                if (respCode == 403 || respCode == 503) {
-                    markEphemeralHostSessionExpired(targetUrl)
-                    return ""
+                var html = ""
+                var finalU = targetUrl
+                var ephCookie = getEphemeralHostSessionCookie(targetUrl)
+                var needRelay = false
+                try {
+                    val activeConn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
+                    conn = activeConn
+                    activeConn.requestMethod = "GET"
+                    activeConn.instanceFollowRedirects = true
+                    activeConn.connectTimeout = 4500
+                    activeConn.readTimeout = 6000
+                    applyBrowserSearchHeaders(
+                        conn = activeConn,
+                        targetUrl = targetUrl,
+                        referer = ref.ifBlank { "$targetOrigin/" },
+                        acceptHeader = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    )
+                    val respCode = activeConn.responseCode
+                    if (respCode == 403 || respCode == 503) {
+                        needRelay = true
+                    } else if (respCode !in 200..299) {
+                        return ""
+                    } else {
+                        val body = readBoundedDecoded(activeConn.inputStream ?: return "", 360_000, activeConn.contentType)
+                        if (looksLikeAntiBotBody(body, respCode) || isSpaShellHtml(body)) {
+                            needRelay = true
+                        } else {
+                            html = body
+                            finalU = activeConn.url?.toString() ?: targetUrl
+                        }
+                    }
+                } catch (_: Throwable) {
+                    needRelay = true
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                    conn = null
                 }
-                if (respCode !in 200..299) return ""
-                val html = readBoundedUtf8(conn.inputStream ?: return "", 300_000)
-                val finalU = conn.url?.toString() ?: targetUrl
+
+                if (needRelay) {
+                    val relayRes = fetchHtmlViaWebViewRelay(targetUrl, targetOrigin, timeoutMs = 9_500)
+                    if (relayRes != null && relayRes.first in 200..299 && relayRes.second.length >= 120) {
+                        if (looksLikeAntiBotBody(relayRes.second, relayRes.first)) {
+                            markEphemeralHostSessionExpired(targetUrl)
+                            return ""
+                        }
+                        html = relayRes.second
+                        finalU = relayRes.third.ifBlank { targetUrl }
+                        ephCookie = getEphemeralHostSessionCookie(targetUrl)
+                    } else {
+                        if (relayRes != null && (relayRes.first == 403 || relayRes.first == 503)) {
+                            markEphemeralHostSessionExpired(targetUrl)
+                        }
+                        return ""
+                    }
+                }
+                if (html.isBlank()) return ""
+
                 val streams = extractEmbeddedStreamsFromHtml(html, finalU)
                 streams.firstOrNull { isDirectMediaUrl(it) }?.let { return it }
                 val dynCfg = detectDynamicPlayerConfig(html)
