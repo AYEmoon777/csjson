@@ -515,11 +515,17 @@ public class NativeBrowserPlugin extends Plugin {
         String currentUrl = rawUrl;
         HttpURLConnection conn = null;
         InputStream in = null;
+        String lowRawProbe = rawUrl.toLowerCase(Locale.ROOT);
         boolean isHls = "hls".equalsIgnoreCase(streamType)
-                || rawUrl.toLowerCase(Locale.ROOT).contains(".m3u8")
-                || rawUrl.toLowerCase(Locale.ROOT).contains("/hls")
-                || rawUrl.toLowerCase(Locale.ROOT).contains("/m3u8/")
-                || rawUrl.toLowerCase(Locale.ROOT).contains("/v/eyj");
+                || lowRawProbe.contains(".m3u8")
+                || lowRawProbe.contains("/hls")
+                || lowRawProbe.contains("/m3u8/")
+                || lowRawProbe.contains("/v/eyj")
+                || lowRawProbe.contains("/playlist.txt")
+                || lowRawProbe.contains("/index.txt")
+                || lowRawProbe.contains("/master.txt")
+                || lowRawProbe.contains("/mono.txt")
+                || lowRawProbe.contains("/chunklist.txt");
         boolean isDashHint = "dash".equalsIgnoreCase(streamType)
                 || rawUrl.toLowerCase(Locale.ROOT).contains(".mpd");
         try {
@@ -716,6 +722,7 @@ public class NativeBrowserPlugin extends Plugin {
                                 if (subFetch.statusCode >= 200 && subFetch.statusCode < 300 && subFetch.text.startsWith("#EXTM3U")) {
                                     playlistText = subFetch.text;
                                     playlistBase = subFetch.finalUrl;
+                                    if (subFetch.usedNoReferer) result.put("preferNoReferer", true);
                                 } else if (subFetch.statusCode == 404 || subFetch.statusCode == 410) {
                                     result.put("segmentReachable", false);
                                     result.put("deadStream", true);
@@ -775,6 +782,9 @@ public class NativeBrowserPlugin extends Plugin {
                             firstSegCode = segFetch.statusCode;
                             result.put("segmentHttpCode", firstSegCode);
                             firstSegOk = segFetch.segmentOk;
+                            if (firstSegOk && segFetch.usedNoReferer) {
+                                result.put("preferNoReferer", true);
+                            }
                         }
                         result.put("segmentReachable", firstSegOk);
 
@@ -890,6 +900,7 @@ public class NativeBrowserPlugin extends Plugin {
         String finalUrl = "";
         String text = "";
         boolean segmentOk = false;
+        boolean usedNoReferer = false;
     }
 
     private static HlsProbeFetch fetchHlsTextOrHead(
@@ -949,11 +960,15 @@ public class NativeBrowserPlugin extends Plugin {
                             String head = new String(data, 0, Math.min(data.length, 64), StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
                             out.segmentOk = !(head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<?xml"));
                         }
-                        if (out.segmentOk) return out;
+                        if (out.segmentOk) {
+                            out.usedNoReferer = (a == 1);
+                            return out;
+                        }
                     } else {
                         String txt = new String(data, StandardCharsets.UTF_8).replace("\uFEFF", "").trim();
                         if (txt.startsWith("#EXTM3U")) {
                             out.text = txt;
+                            out.usedNoReferer = (a == 1);
                             return out;
                         }
                     }
@@ -3087,6 +3102,7 @@ public class NativeBrowserPlugin extends Plugin {
                                     if (meta.has("encrypted")) item.put("encrypted", meta.optBoolean("encrypted"));
                                     if (meta.has("errorHint")) item.put("errorHint", meta.optString("errorHint"));
                                     if (meta.has("probeHttpCode")) item.put("probeHttpCode", meta.optInt("probeHttpCode"));
+                                    if (meta.optBoolean("preferNoReferer", false)) item.put("preferNoReferer", true);
                                     if (meta.optBoolean("adSuspect", false)) item.put("adSuspect", true);
                                 } catch (Exception ignored) {}
                                 long now = System.currentTimeMillis();

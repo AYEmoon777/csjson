@@ -82,12 +82,14 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -97,6 +99,7 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -193,7 +196,7 @@ fun NativeYoutubePlayerOverlay(
         mutableFloatStateOf(FloatingPipService.getSavedPreferredWidthDp(context).toFloat())
     }
     var resizeBadgeText by remember { mutableStateOf<String?>(null) }
-    var detailDrawerOpen by remember { mutableStateOf(false) }
+    var detailDrawerOpen by remember { mutableStateOf(!session.minimized) }
     var showExternalPicker by remember { mutableStateOf(false) }
 
     // Playback state
@@ -214,7 +217,9 @@ fun NativeYoutubePlayerOverlay(
     var seekFeedback by remember { mutableStateOf<Triple<String, Int, Long>?>(null) } // side, totalDeltaSec, pulseId
     var edgeScrubbing by remember { mutableStateOf(false) }
     var edgeScrubRatio by remember { mutableFloatStateOf(0f) }
-    var retriedNoReferer by remember { mutableStateOf(false) }
+    var retryStage by remember { mutableIntStateOf(0) }
+    var activeForceHls by remember { mutableStateOf(false) }
+    var activeStripReferer by remember { mutableStateOf(false) }
 
     // Lossless video slices, highlight preview reel, and multi-line episode resolving state
     var showSlicesSheet by remember { mutableStateOf(false) }
@@ -297,13 +302,48 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
-    fun buildYoutubeMediaSource(s: NativeYoutubePlayerSession, stripReferer: Boolean): MediaSource {
+    fun describePlaybackError(error: PlaybackException): String {
+        var cur: Throwable? = error.cause
+        var depth = 0
+        while (cur != null && depth < 6) {
+            when (cur) {
+                is HttpDataSource.InvalidResponseCodeException -> {
+                    val code = cur.responseCode
+                    return when (code) {
+                        403 -> "HTTP 403（防盗链拒绝或链接已过期）"
+                        404, 410 -> "HTTP $code（资源不存在或已失效）"
+                        401 -> "HTTP 401（需要站点登录/Cookie）"
+                        else -> "HTTP $code（源站响应异常）"
+                    }
+                }
+                is UnrecognizedInputFormatException -> return "格式不识别（非标准MP4/HLS清单）"
+                is ParserException -> return "流清单解析失败（可能是伪装分片或加密）"
+                is HttpDataSource.HttpDataSourceException -> {
+                    val m = cur.cause?.message ?: cur.message ?: ""
+                    if (m.contains("Unable to resolve host", true)) return "域名解析失败（检查网络或代理）"
+                    if (m.contains("timeout", true) || m.contains("timed out", true)) return "连接源站超时（检查网络或代理）"
+                    if (m.contains("SSL", true) || m.contains("Cert", true)) return "HTTPS 证书校验异常"
+                    if (m.isNotBlank()) return "网络读取失败：${m.take(48)}"
+                }
+            }
+            cur = cur.cause
+            depth++
+        }
+        return error.message ?: error.errorCodeName
+    }
+
+    fun buildYoutubeMediaSource(
+        s: NativeYoutubePlayerSession,
+        stripReferer: Boolean,
+        forceHls: Boolean = false,
+        allowChunkless: Boolean = true,
+    ): MediaSource {
         val cleanUrl = s.streamUrl.trim()
         val effectiveReferer = if (stripReferer) "" else s.referer.trim()
         val effectiveOrigin = if (stripReferer) "" else s.origin.trim()
         val effectiveUa = s.userAgent.trim()
         val effectiveCookie = s.cookie.trim()
-        val likelyHls = s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
+        val likelyHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
 
         // IMPORTANT: LocalMediaProxy.register() is a progressive single-URL proxy and does NOT
         // rewrite relative .ts segment URLs inside .m3u8 playlists. Pass Referer/Origin/Cookie/UA
@@ -348,7 +388,7 @@ fun NativeYoutubePlayerOverlay(
         if (likelyHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             return HlsMediaSource.Factory(httpFactory)
-                .setAllowChunklessPreparation(true)
+                .setAllowChunklessPreparation(allowChunkless)
                 .createMediaSource(itemBuilder.build())
         }
         return DefaultMediaSourceFactory(context.applicationContext)
@@ -356,15 +396,27 @@ fun NativeYoutubePlayerOverlay(
             .createMediaSource(itemBuilder.build())
     }
 
-    fun loadSessionIntoPlayer(s: NativeYoutubePlayerSession, stripReferer: Boolean = false) {
+    fun loadSessionIntoPlayer(
+        s: NativeYoutubePlayerSession,
+        stripReferer: Boolean = false,
+        forceHls: Boolean = false,
+        allowChunkless: Boolean = true,
+        stage: Int = 0,
+    ) {
         playbackError = ""
         isBuffering = true
-        retriedNoReferer = stripReferer
+        retryStage = stage
+        activeForceHls = forceHls
+        activeStripReferer = stripReferer
         subtitleOriginal = ""
         subtitleTranslated = ""
+        if (stage == 0) {
+            durationMs = 0L
+        }
         try {
-            val ms = buildYoutubeMediaSource(s, stripReferer)
-            exoPlayer.setSeekParameters(if (s.isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+            val effectiveHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(s.streamUrl)
+            val ms = buildYoutubeMediaSource(s, stripReferer, forceHls = effectiveHls, allowChunkless = allowChunkless)
+            exoPlayer.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
             exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
             exoPlayer.volume = if (isMuted) 0f else 1f
             exoPlayer.setMediaSource(ms)
@@ -383,14 +435,17 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
-    // Load or switch stream when URL/nonce changes
+    // Load or switch stream when URL/nonce changes (always open info card when playing/switching in expanded view)
     LaunchedEffect(session.streamUrl, session.enterNonce) {
+        if (!session.minimized) {
+            detailDrawerOpen = true
+        }
         applySubtitleEngineConfig(latestPrefs)
         try {
             subtitleEngine.setEnabled(subtitleEnabled)
         } catch (_: Throwable) {
         }
-        loadSessionIntoPlayer(session, stripReferer = false)
+        loadSessionIntoPlayer(session, stripReferer = false, forceHls = false, allowChunkless = true, stage = 0)
     }
 
     // Sync external minimized requests (e.g. switching tabs auto-minimizes to mini window)
@@ -456,15 +511,45 @@ fun NativeYoutubePlayerOverlay(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val msg = error.message ?: error.errorCodeName
-                if (!retriedNoReferer && latestSession.referer.isNotBlank() &&
-                    (msg.contains("403") || msg.contains("HTTP", ignoreCase = true))
-                ) {
-                    loadSessionIntoPlayer(latestSession, stripReferer = true)
-                    return
+                val curHls = activeForceHls || latestSession.isHls || NativeStore.isHlsStreamUrl(latestSession.streamUrl)
+                val hasRefOrOrigin = latestSession.referer.isNotBlank() || latestSession.origin.isNotBlank()
+                when {
+                    // Stage 1: If non-HLS failed, retry forcing HLS MIME (handles disguised playlist.txt / /u/... streams)
+                    retryStage < 1 && !curHls -> {
+                        loadSessionIntoPlayer(
+                            latestSession,
+                            stripReferer = activeStripReferer,
+                            forceHls = true,
+                            allowChunkless = true,
+                            stage = 1,
+                        )
+                        return
+                    }
+                    // Stage 2: Retry stripping Referer/Origin (fixes anti-hotlink 403 / Origin rejection)
+                    retryStage < 2 && hasRefOrOrigin && !activeStripReferer -> {
+                        loadSessionIntoPlayer(
+                            latestSession,
+                            stripReferer = true,
+                            forceHls = activeForceHls,
+                            allowChunkless = true,
+                            stage = 2,
+                        )
+                        return
+                    }
+                    // Stage 3: Retry HLS with chunkless preparation disabled (handles disguised segments)
+                    retryStage < 3 && (curHls || !latestSession.streamUrl.contains(".mp4", ignoreCase = true)) -> {
+                        loadSessionIntoPlayer(
+                            latestSession,
+                            stripReferer = hasRefOrOrigin,
+                            forceHls = true,
+                            allowChunkless = false,
+                            stage = 3,
+                        )
+                        return
+                    }
                 }
                 isBuffering = false
-                playbackError = "播放失败：$msg"
+                playbackError = "播放失败：${describePlaybackError(error)}"
             }
         }
         exoPlayer.addListener(listener)
@@ -858,7 +943,9 @@ fun NativeYoutubePlayerOverlay(
                             if (cleanUrl.isEmpty() || resolvingEpUrl.isNotEmpty()) return@NativeDockedVideoDetailDrawer
                             val nextPlaylistJson = NativeStore.buildPlaylistJson(lineEps)
                             val switchWithResolvedUrl: (String, String) -> Unit = { directUrl, pageRef ->
-                                val nextIsHls = NativeStore.isHlsStreamUrl(directUrl)
+                                val nextIsHls = (lineEps.getOrNull(epIdx)?.isHls == true) ||
+                                    NativeStore.isHlsStreamUrl(directUrl) ||
+                                    epName.contains("HLS", ignoreCase = true)
                                 val base = session.baseTitle.ifBlank { session.title }
                                 if (session.historyKey.isNotBlank()) {
                                     scope.launch(Dispatchers.IO) {
@@ -895,8 +982,8 @@ fun NativeYoutubePlayerOverlay(
                                     startPositionMs = 0L,
                                     enterNonce = System.currentTimeMillis(),
                                 )
+                                detailDrawerOpen = true
                                 onUpdateSession(updated)
-                                detailDrawerOpen = false
                             }
                             val isCapturedDirect = nextLineName.startsWith("捕获线路") ||
                                 lineEps.getOrNull(epIdx)?.isHls == true ||
@@ -1431,7 +1518,7 @@ fun NativeYoutubePlayerOverlay(
                             fontSize = 11.5.sp,
                             color = Color(0xFFFCD34D),
                             textAlign = TextAlign.Center,
-                            maxLines = 2,
+                            maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1439,7 +1526,7 @@ fun NativeYoutubePlayerOverlay(
                                 color = StreamForgeLightColors.Blue600,
                                 shape = RoundedCornerShape(7.dp),
                                 modifier = Modifier.clickable {
-                                    loadSessionIntoPlayer(session, stripReferer = false)
+                                    loadSessionIntoPlayer(session, stripReferer = false, forceHls = false, allowChunkless = true, stage = 0)
                                 },
                             ) {
                                 Text(

@@ -6184,13 +6184,23 @@ class $className : MainAPI() {
             hasUrlExtensionIgnoreCase(trimmed, end, ".m3u")
     }
 
-    /** Zero-alloc HLS playlist extension check (.m3u8, .m3u). */
+    /** Zero-alloc HLS playlist check (.m3u8, .m3u, plus disguised playlist.txt/index.txt/master.txt). */
     fun isHlsStreamUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         val end = urlPathEndIndex(trimmed)
-        return hasUrlExtensionIgnoreCase(trimmed, end, ".m3u8") ||
+        if (hasUrlExtensionIgnoreCase(trimmed, end, ".m3u8") ||
             hasUrlExtensionIgnoreCase(trimmed, end, ".m3u") ||
             trimmed.contains(".m3u8", ignoreCase = true)
+        ) {
+            return true
+        }
+        val path = trimmed.substring(0, end).lowercase(Locale.US)
+        return path.endsWith("/playlist.txt") ||
+            path.endsWith("/index.txt") ||
+            path.endsWith("/master.txt") ||
+            path.endsWith("/mono.txt") ||
+            path.endsWith("/chunklist.txt") ||
+            (path.endsWith(".txt") && (path.contains("/hls") || path.contains("m3u8")))
     }
 
     /**
@@ -10802,6 +10812,7 @@ class $className : MainAPI() {
     )
 
     /** Flags likely ad, preroll, teaser, live-cam banner, or preview stream URLs (100% Web parity). */
+    @JvmOverloads
     fun isLikelyAdOrPreviewStreamUrl(url: String, extraIgnoredHosts: List<String> = emptyList()): Boolean {
         if (url.isBlank()) return false
         if (AD_OR_PREVIEW_STREAM_REGEX.containsMatchIn(url)) return true

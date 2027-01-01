@@ -42,7 +42,51 @@ data class NativeCapturedStream(
     val contentLengthBytes: Long = 0L,
     val errorHint: String = "",
     val probeHttpCode: Int = 0,
+    val adSuspect: Boolean = false,
+    val preferNoReferer: Boolean = false,
 )
+
+fun isNonFeatureCapturedStream(s: NativeCapturedStream, hasVerifiedReal: Boolean): Boolean {
+    if (s.url.isBlank()) return true
+    if (s.adSuspect) return true
+    if (s.deadStream || s.probeStatus == "dead_stream" || s.probeStatus == "tiny_ad_clip") return true
+    if (NativeStore.isLikelyAdOrPreviewStreamUrl(s.url)) return true
+    if (s.contentLengthBytes in 1L until (5L * 1024L * 1024L)) return true
+    if (s.durationSec > 0.0 && s.durationSec < 75.0) return true
+    if (hasVerifiedReal) {
+        if (s.probeStatus == "short_clip") return true
+        val isHlsOrDash = s.streamType.equals("hls", true) ||
+            s.streamType.equals("dash", true) ||
+            NativeStore.isHlsStreamUrl(s.url) ||
+            s.url.contains(".mpd", ignoreCase = true)
+        if (!isHlsOrDash && s.contentLengthBytes in 1L until (25L * 1024L * 1024L)) return true
+        if (s.durationSec > 0.0 && s.durationSec < 180.0) return true
+    }
+    return false
+}
+
+fun filterFeatureCapturedStreams(streams: List<NativeCapturedStream>): List<NativeCapturedStream> {
+    val nonEmpty = streams.filter { it.url.isNotBlank() }
+    if (nonEmpty.isEmpty()) return emptyList()
+    val hasVerifiedReal = nonEmpty.any {
+        !it.adSuspect && !it.deadStream &&
+            it.probeStatus != "dead_stream" && it.probeStatus != "tiny_ad_clip" &&
+            !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) &&
+            (it.probeStatus == "verified_real" ||
+                (it.segmentReachable && it.durationSec >= 180.0) ||
+                it.contentLengthBytes >= 25L * 1024L * 1024L)
+    }
+    val strict = nonEmpty.filterNot { isNonFeatureCapturedStream(it, hasVerifiedReal) }
+    if (strict.isNotEmpty()) return strict
+    // Fallback only to non-ad, non-dead streams; never emit confirmed ads/tiny clips
+    return nonEmpty.filterNot {
+        it.adSuspect || it.deadStream ||
+            it.probeStatus == "dead_stream" || it.probeStatus == "tiny_ad_clip" ||
+            NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) ||
+            (it.contentLengthBytes in 1L until (5L * 1024L * 1024L)) ||
+            (it.durationSec > 0.0 && it.durationSec < 75.0)
+    }
+}
 
 data class NativeBrowserCaptureResult(
     val url: String,
@@ -129,6 +173,8 @@ object NativeBrowserCaptureParser {
                             contentLengthBytes = obj.optLong("contentLengthBytes", 0L).coerceAtLeast(0L),
                             errorHint = obj.optString("errorHint", ""),
                             probeHttpCode = obj.optInt("probeHttpCode", 0),
+                            adSuspect = obj.optBoolean("adSuspect", false),
+                            preferNoReferer = obj.optBoolean("preferNoReferer", false),
                         )
                     )
                 }

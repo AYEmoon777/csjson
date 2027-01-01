@@ -947,11 +947,10 @@ public class InAppBrowserActivity extends Activity {
                 @Override
                 public void onClick(View v) {
                     List<JSONObject> selectable = getSortedCandidateStreams(true);
-                    if (selectable.isEmpty()) {
-                        selectable = getSortedCandidateStreams(false);
-                    }
                     if (!selectable.isEmpty()) {
                         showStreamPickerDialog(selectable);
+                    } else {
+                        Toast.makeText(InAppBrowserActivity.this, "当前仅检测到广告或失效流，已自动剔除，请继续点击真实视频播放", Toast.LENGTH_SHORT).show();
                     }
                 }
             });
@@ -1926,6 +1925,9 @@ public class InAppBrowserActivity extends Activity {
                         if (meta.has("probeHttpCode")) {
                             capturedItem.put("probeHttpCode", meta.optInt("probeHttpCode"));
                         }
+                        if (meta.optBoolean("preferNoReferer", false)) {
+                            capturedItem.put("preferNoReferer", true);
+                        }
                         if (meta.optBoolean("adSuspect", false)) {
                             capturedItem.put("adSuspect", true);
                         }
@@ -2743,17 +2745,63 @@ public class InAppBrowserActivity extends Activity {
     private List<JSONObject> getSortedCandidateStreams(boolean excludeAds) {
         List<JSONObject> all = new ArrayList<>();
         synchronized (capturedStreams) {
-            all.addAll(capturedStreams.values());
+            for (JSONObject raw : capturedStreams.values()) {
+                if (raw == null) continue;
+                try {
+                    all.add(new JSONObject(raw.toString()));
+                } catch (Exception ignored) {
+                    all.add(raw);
+                }
+            }
+        }
+        boolean hasVerifiedReal = false;
+        for (JSONObject item : all) {
+            String u = item.optString("url", "");
+            if (!NativeBrowserPlugin.isStreamAdOrTinyClip(item)
+                    && !NativeBrowserPlugin.isStreamDead(item)
+                    && !NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u)
+                    && NativeBrowserPlugin.isStreamVerifiedReal(item)) {
+                hasVerifiedReal = true;
+                break;
+            }
         }
         List<JSONObject> filtered = new ArrayList<>();
         if (excludeAds) {
             for (JSONObject item : all) {
-                if (!NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
-                    filtered.add(item);
+                String u = item.optString("url", "");
+                if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) continue;
+                if (NativeBrowserPlugin.isStreamDead(item)) continue;
+                if (NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u)) continue;
+                if (hasVerifiedReal) {
+                    String ps = item.optString("probeStatus", "");
+                    if ("short_clip".equals(ps)) continue;
+                    String st = item.optString("streamType", "").toLowerCase(Locale.ROOT);
+                    long bytes = item.optLong("contentLengthBytes", 0L);
+                    double dur = item.optDouble("durationSec", 0.0);
+                    boolean isHlsOrDash = "hls".equals(st) || "dash".equals(st)
+                            || NativeStore.INSTANCE.isHlsStreamUrl(u) || u.toLowerCase(Locale.ROOT).contains(".mpd");
+                    if (!isHlsOrDash && bytes > 0L && bytes < NativeBrowserPlugin.REAL_FEATURE_MP4_MIN_BYTES) {
+                        continue;
+                    }
+                    if (dur > 0.0 && dur < NativeBrowserPlugin.REAL_FEATURE_HLS_MIN_SEC) {
+                        continue;
+                    }
+                }
+                filtered.add(item);
+            }
+            if (filtered.isEmpty()) {
+                // Fallback only to non-ad, non-dead streams; never surface confirmed ads/tiny clips
+                for (JSONObject item : all) {
+                    String u = item.optString("url", "");
+                    if (!NativeBrowserPlugin.isStreamAdOrTinyClip(item)
+                            && !NativeBrowserPlugin.isStreamDead(item)
+                            && !NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u)) {
+                        filtered.add(item);
+                    }
                 }
             }
         }
-        List<JSONObject> list = (excludeAds && !filtered.isEmpty()) ? filtered : all;
+        List<JSONObject> list = excludeAds ? filtered : all;
         // Reverse so later main-feature streams precede early pre-roll clips
         Collections.reverse(list);
         Collections.sort(list, new Comparator<JSONObject>() {
@@ -2775,8 +2823,22 @@ public class InAppBrowserActivity extends Activity {
         return list;
     }
 
-    private void showStreamPickerDialog(final List<JSONObject> candidates) {
-        if (candidates == null || candidates.isEmpty() || isFinishing() || autoCloseFinished) return;
+    private void showStreamPickerDialog(final List<JSONObject> rawCandidates) {
+        if (rawCandidates == null || rawCandidates.isEmpty() || isFinishing() || autoCloseFinished) return;
+        // Strictly re-filter out non-feature ads / tiny clips / dead streams right before rendering
+        final List<JSONObject> candidates = new ArrayList<>();
+        for (JSONObject item : rawCandidates) {
+            if (item == null) continue;
+            String u = item.optString("url", "");
+            if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) continue;
+            if (NativeBrowserPlugin.isStreamDead(item)) continue;
+            if (NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u)) continue;
+            candidates.add(item);
+        }
+        if (candidates.isEmpty()) {
+            Toast.makeText(InAppBrowserActivity.this, "当前仅检测到广告或失效流，已自动剔除", Toast.LENGTH_SHORT).show();
+            return;
+        }
         String[] labels = new String[candidates.size()];
         for (int i = 0; i < candidates.size(); i++) {
             JSONObject item = candidates.get(i);

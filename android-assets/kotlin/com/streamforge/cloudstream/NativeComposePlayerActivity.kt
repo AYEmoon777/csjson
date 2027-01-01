@@ -908,7 +908,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val httpFactory = cachedHttpFactory ?: return
         if (targetIndex !in playlist.indices) return
         val ep = playlist[targetIndex]
-        val isHls = ep.isHls || ep.url.contains(".m3u8", ignoreCase = true)
+        val isHls = ep.isHls || NativeStore.isHlsStreamUrl(ep.url)
         currentEpisodeIndexState.intValue = targetIndex
         currentStreamUrl = ep.url
         currentStreamUrlState.value = ep.url
@@ -942,7 +942,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val player = exoPlayer ?: return
         val cleanUrl = newUrl.trim()
         if (cleanUrl.isEmpty()) return
-        val effectiveHls = isHls || cleanUrl.contains(".m3u8", ignoreCase = true)
+        val effectiveHls = isHls || NativeStore.isHlsStreamUrl(cleanUrl)
         currentStreamUrl = cleanUrl
         currentStreamUrlState.value = cleanUrl
         currentIsHls = effectiveHls

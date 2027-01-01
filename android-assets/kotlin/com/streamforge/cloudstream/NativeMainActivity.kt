@@ -581,6 +581,7 @@ private fun NativeMainShell(
         originOverride: String = "",
         userAgentOverride: String = "",
         cookieOverride: String = "",
+        preferNoReferer: Boolean = false,
     ) {
         val cleanStream = streamUrl.trim()
         val cleanPageUrl = pageUrl.trim()
@@ -648,8 +649,8 @@ private fun NativeMainShell(
                     pageUrl = effectivePageUrl,
                     detailUrl = effectiveDetailUrl,
                     posterUrl = posterUrl.ifBlank { savedItem?.posterUrl.orEmpty() },
-                    referer = bestHeaders["Referer"].orEmpty(),
-                    origin = bestHeaders["Origin"].orEmpty(),
+                    referer = if (preferNoReferer) "" else bestHeaders["Referer"].orEmpty(),
+                    origin = if (preferNoReferer) "" else bestHeaders["Origin"].orEmpty(),
                     userAgent = bestHeaders["User-Agent"].orEmpty(),
                     cookie = cookieOverride.ifBlank { savedItem?.rawJson?.optString("cookie", "").orEmpty() },
                     isHls = isHls,
@@ -690,9 +691,7 @@ private fun NativeMainShell(
                 )
             }
             val streams = captured?.streams.orEmpty()
-            val selectableStreams = streams.filter {
-                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
-            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+            val selectableStreams = filterFeatureCapturedStreams(streams)
             // Preserve user's explicit selection order returned by InAppBrowserActivity (index 0 first)
             val picked = if (captured?.action == "play_stream" && selectableStreams.isNotEmpty()) {
                 selectableStreams.first()
@@ -717,11 +716,7 @@ private fun NativeMainShell(
                         NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
                     }
                 }
-                val nonDeadStreams = selectableStreams.filter { !it.deadStream }
-                val candidatePool = if (nonDeadStreams.isNotEmpty() || captured?.action == "play_stream") {
-                    if (nonDeadStreams.isNotEmpty()) (listOf(picked) + nonDeadStreams.filter { it.url != picked.url }).distinctBy { it.url } else selectableStreams
-                } else selectableStreams
-                val orderedForPlayer = (listOf(picked) + candidatePool.filter { it.url != picked.url }).take(8)
+                val orderedForPlayer = (listOf(picked) + selectableStreams.filter { it.url != picked.url }).take(8)
                 val capturedLinesJson = if (orderedForPlayer.size >= 2) {
                     val eps = orderedForPlayer.mapIndexed { idx, s ->
                         val sIsHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url)
@@ -792,6 +787,7 @@ private fun NativeMainShell(
                     originOverride = rawOrigin,
                     userAgentOverride = rawUa,
                     cookieOverride = rawCk,
+                    preferNoReferer = picked.preferNoReferer,
                 )
             } else if (captured != null && (captured.action == "fill" || captured.action == "extract" || captured.action == "play_stream")) {
                 Toast.makeText(context, "暂未捕获到可播放视频流，请在页面中点击播放器触发播放", Toast.LENGTH_SHORT).show()
@@ -890,9 +886,7 @@ private fun NativeMainShell(
                         Toast.makeText(context, "未直解到直链，已切入自动抓流播放", Toast.LENGTH_SHORT).show()
                         pendingBrowserCaptureCallback = { captured ->
                             val streams = captured?.streams.orEmpty()
-                            val selectable = streams.filter {
-                                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
-                            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+                            val selectable = filterFeatureCapturedStreams(streams)
                             val picked = if (captured?.action == "play_stream" && selectable.isNotEmpty()) {
                                 selectable.first()
                             } else {
@@ -953,6 +947,7 @@ private fun NativeMainShell(
                                     plot = item.plot,
                                     releaseDate = item.releaseDate,
                                     score = item.score,
+                                    preferNoReferer = picked.preferNoReferer,
                                 )
                             }
                         }
@@ -1054,9 +1049,7 @@ private fun NativeMainShell(
         }
         pendingBrowserCaptureCallback = { captured ->
             val streams = captured?.streams.orEmpty()
-            val selectable = streams.filter {
-                it.url.isNotBlank() && !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
-            }.ifEmpty { streams.filter { it.url.isNotBlank() } }
+            val selectable = filterFeatureCapturedStreams(streams)
             val picked = if (captured?.action == "play_stream" && selectable.isNotEmpty()) {
                 selectable.first()
             } else {
@@ -1082,7 +1075,7 @@ private fun NativeMainShell(
                     pageUrl = captured?.url.orEmpty().ifBlank { item.pageUrl },
                     userAgent = ua,
                 )
-                val referer = bestHeaders["Referer"].orEmpty().ifBlank { captured?.url.orEmpty() }
+                val referer = if (picked.preferNoReferer) "" else bestHeaders["Referer"].orEmpty().ifBlank { captured?.url.orEmpty() }
                 val cookie = picked.headers.entries
                     .firstOrNull { it.key.equals("cookie", true) }?.value?.ifBlank { captured?.cookies.orEmpty() }
                     ?: captured?.cookies.orEmpty()
@@ -8242,9 +8235,14 @@ private fun NativeHistoryManageDialog(
     }.joinToString(" · ")
 
     val streamFormat = when {
-        item.isHls || item.streamUrl.contains(".m3u8", ignoreCase = true) -> "HLS"
+        item.isHls || NativeStore.isHlsStreamUrl(item.streamUrl) -> "HLS"
         item.streamUrl.contains(".mpd", ignoreCase = true) -> "DASH"
-        item.streamUrl.isNotBlank() -> item.rawJson.optString("streamType", "MP4").uppercase(Locale.US)
+        Regex("\\.(?:mp4|m4v|mov)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(item.streamUrl) -> "MP4"
+        Regex("\\.webm(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(item.streamUrl) -> "WEBM"
+        item.streamUrl.isNotBlank() -> {
+            val rawType = item.rawJson.optString("streamType", "").trim()
+            if (rawType.isEmpty() || rawType.equals("unknown", true)) "直链" else rawType.uppercase(Locale.US)
+        }
         else -> ""
     }
     val requiresChallenge = item.rawJson.optBoolean("requiresChallenge", false)

@@ -577,7 +577,14 @@ fun NativeDockedVideoDetailDrawer(
                         modifier = Modifier.weight(1f),
                     )
                     DetailMetricCard(
-                        value = resLabel.ifBlank { if (session.isHls) "HLS" else "MP4" },
+                        value = resLabel.ifBlank {
+                            when {
+                                session.isHls || NativeStore.isHlsStreamUrl(session.streamUrl) -> "HLS"
+                                session.streamUrl.contains(".mpd", ignoreCase = true) -> "DASH"
+                                Regex("\\.(?:mp4|m4v|mov)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(session.streamUrl) -> "MP4"
+                                else -> "直链"
+                            }
+                        },
                         label = "视频规格",
                         modifier = Modifier.weight(1f),
                     )
@@ -949,7 +956,13 @@ fun NativeDockedVideoDetailDrawer(
                         }
                         val specText = listOfNotNull(
                             resLabel.takeIf { it.isNotBlank() },
-                            if (session.isHls) "HLS" else "MP4",
+                            when {
+                                session.isHls || NativeStore.isHlsStreamUrl(session.streamUrl) -> "HLS"
+                                session.streamUrl.contains(".mpd", ignoreCase = true) -> "DASH"
+                                Regex("\\.(?:mp4|m4v|mov)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(session.streamUrl) -> "MP4"
+                                Regex("\\.webm(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(session.streamUrl) -> "WEBM"
+                                else -> "直链"
+                            },
                             if (session.useProxy) "代理通道" else "直连通道",
                         ).joinToString(" · ")
                         DetailMetaRow("画质与传输", specText)
