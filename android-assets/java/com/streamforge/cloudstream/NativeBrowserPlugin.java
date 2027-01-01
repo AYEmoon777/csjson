@@ -576,9 +576,55 @@ public class NativeBrowserPlugin extends Plugin {
                 boolean ctIsHls = lowCt.contains("mpegurl") || lowCt.contains("m3u8") || lowCt.contains("x-mpegurl");
                 boolean ctIsDash = lowCt.contains("dash+xml");
                 boolean ctIsImage = lowCt.startsWith("image/");
+                boolean usedSingleByteProbe = !(isHls || isDashHint);
+                boolean shouldUpgradeRange = usedSingleByteProbe
+                        && code == HttpURLConnection.HTTP_PARTIAL
+                        && !lowCt.startsWith("video/")
+                        && (ctIsImage || ctIsHls || ctIsDash || lowCt.startsWith("text/") || lowCt.contains("octet-stream")
+                        || (totalBytes > 64L && totalBytes <= 2097152L));
+                if (shouldUpgradeRange) {
+                    conn.disconnect();
+                    conn = null;
+                    conn = ProxyRouter.openConnection(new URL(currentUrl), useProxy);
+                    conn.setRequestMethod("GET");
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(2600);
+                    conn.setReadTimeout(3000);
+                    conn.setRequestProperty("Accept", "*/*");
+                    conn.setRequestProperty("Accept-Encoding", "identity");
+                    conn.setRequestProperty("Range", "bytes=0-65535");
+                    if (userAgent != null && !userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
+                    if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
+                    if (origin != null && !origin.isEmpty()) conn.setRequestProperty("Origin", origin);
+                    if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                    code = conn.getResponseCode();
+                    if (code < 200 || code >= 400) {
+                        return result;
+                    }
+                    String ct2 = conn.getHeaderField("Content-Type");
+                    if (ct2 != null) {
+                        lowCt = ct2.toLowerCase(Locale.ROOT);
+                        ctIsHls = lowCt.contains("mpegurl") || lowCt.contains("m3u8") || lowCt.contains("x-mpegurl");
+                        ctIsDash = lowCt.contains("dash+xml");
+                        ctIsImage = lowCt.startsWith("image/");
+                    }
+                    String cr2 = conn.getHeaderField("Content-Range");
+                    if (cr2 != null) {
+                        java.util.regex.Matcher m2 = CONTENT_RANGE_TOTAL_PATTERN.matcher(cr2);
+                        if (m2.find()) {
+                            try {
+                                long parsed2 = Long.parseLong(m2.group(1));
+                                if (parsed2 > 0L) {
+                                    totalBytes = parsed2;
+                                    result.put("contentLengthBytes", totalBytes);
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                }
                 boolean shouldInspectManifest = isHls || isDashHint || ctIsHls || ctIsDash
                         || lowCt.startsWith("text/plain")
-                        || (!lowCt.startsWith("video/") && (totalBytes <= 0L || totalBytes <= 1048576L));
+                        || (!lowCt.startsWith("video/") && (totalBytes <= 0L || totalBytes <= 2097152L));
 
                 if (shouldInspectManifest) {
                     in = new BufferedInputStream(conn.getInputStream());

@@ -72,6 +72,7 @@ public class InAppBrowserActivity extends Activity {
     public static final String EXTRA_FORCE_FRESH = "extra_force_fresh";
     public static final String EXTRA_VERIFY_ONLY = "extra_verify_only";
     public static final String EXTRA_AUTO_CLOSE_ON_STREAM = "extra_auto_close_on_stream";
+    public static final String EXTRA_ENABLE_DIRECT_PLAY = "extra_enable_direct_play";
     public static final String RESULT_URL = "result_url";
     public static final String RESULT_TITLE = "result_title";
     public static final String RESULT_FILE_PATH = "result_file_path";
@@ -105,6 +106,8 @@ public class InAppBrowserActivity extends Activity {
     private Button backBtn;
     private Button forwardBtn;
     private Button verifyDoneBtn;
+    private Button directPlayBtn;
+    private TextView streamStatusBarView;
     private boolean isDesktopMode = false;
     private boolean blockPopups = true;
     private boolean challengeCleared = false;
@@ -116,6 +119,7 @@ public class InAppBrowserActivity extends Activity {
     private boolean autoCaptureHtml = false;
     private boolean verifyOnly = false;
     private boolean autoCloseOnStream = false;
+    private boolean enableDirectPlay = false;
     private boolean autoCloseStreamScheduled = false;
     private boolean autoCloseIsFallbackMode = false;
     private boolean showedAdFilterToast = false;
@@ -179,6 +183,7 @@ public class InAppBrowserActivity extends Activity {
         autoCaptureHtml = getIntent().getBooleanExtra(EXTRA_AUTO_CAPTURE_HTML, false);
         verifyOnly = getIntent().getBooleanExtra(EXTRA_VERIFY_ONLY, false);
         autoCloseOnStream = getIntent().getBooleanExtra(EXTRA_AUTO_CLOSE_ON_STREAM, false);
+        enableDirectPlay = getIntent().getBooleanExtra(EXTRA_ENABLE_DIRECT_PLAY, false);
         if (autoCaptureHtml) {
             autoCloseOnPass = true;
         }
@@ -882,37 +887,81 @@ public class InAppBrowserActivity extends Activity {
             doneParams.setMargins(0, autoCloseOnStream ? 0 : dp(8), 0, 0);
             bottomBar.addView(verifyDoneBtn, doneParams);
         } else {
+            streamStatusBarView = new TextView(this);
+            streamStatusBarView.setTextSize(11.5f);
+            streamStatusBarView.setSingleLine(true);
+            streamStatusBarView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            streamStatusBarView.setGravity(Gravity.CENTER);
+            streamStatusBarView.setPadding(dp(10), dp(5), dp(10), dp(5));
+            streamStatusBarView.setTextColor(Color.parseColor("#475569"));
+            streamStatusBarView.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#E2E8F0"), 7));
+            streamStatusBarView.setText("等待捕获视频流（请点击页面播放器触发播放）");
+            streamStatusBarView.setVisibility(enableDirectPlay ? View.VISIBLE : View.GONE);
+            LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            statusParams.setMargins(0, 0, 0, dp(6));
+            bottomBar.addView(streamStatusBarView, statusParams);
+
+            directPlayBtn = createActionBtn(
+                    "等待嗅探视频流...",
+                    Color.parseColor("#E2E8F0"),
+                    Color.parseColor("#64748B"),
+                    Color.parseColor("#CBD5E1")
+            );
+            directPlayBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            directPlayBtn.setEnabled(false);
+            directPlayBtn.setVisibility(enableDirectPlay ? View.VISIBLE : View.GONE);
+            directPlayBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    finishWithPlayStream();
+                }
+            });
+            LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+            playParams.setMargins(0, 0, 0, dp(6));
+            bottomBar.addView(directPlayBtn, playParams);
+
+            int secHeight = enableDirectPlay ? dp(34) : dp(42);
             Button copyBtn = createActionBtn("复制源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
+            if (enableDirectPlay) copyBtn.setTextSize(12f);
             copyBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     captureDomAndFinish("copy");
                 }
             });
-            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, secHeight, 1f);
             copyParams.setMargins(0, 0, dp(6), 0);
             actionRow.addView(copyBtn, copyParams);
 
             Button fillBtn = createActionBtn("回填源码", Color.WHITE, Color.parseColor("#0F172A"), Color.parseColor("#CBD5E1"));
+            if (enableDirectPlay) fillBtn.setTextSize(12f);
             fillBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     captureDomAndFinish("fill");
                 }
             });
-            LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+            LinearLayout.LayoutParams fillParams = new LinearLayout.LayoutParams(0, secHeight, 1f);
             fillParams.setMargins(0, 0, dp(6), 0);
             actionRow.addView(fillBtn, fillParams);
 
-            Button extractBtn = createActionBtn("一键提取当前页", Color.parseColor("#2563EB"), Color.WHITE, Color.TRANSPARENT);
+            Button extractBtn = createActionBtn(
+                    enableDirectPlay ? "提取当前页" : "一键提取当前页",
+                    enableDirectPlay ? Color.parseColor("#EFF6FF") : Color.parseColor("#2563EB"),
+                    enableDirectPlay ? Color.parseColor("#1D4ED8") : Color.WHITE,
+                    enableDirectPlay ? Color.parseColor("#BFDBFE") : Color.TRANSPARENT
+            );
             extractBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            if (enableDirectPlay) extractBtn.setTextSize(12f);
             extractBtn.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     captureDomAndFinish("extract");
                 }
             });
-            LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, dp(42), 1.4f);
+            LinearLayout.LayoutParams extractParams = new LinearLayout.LayoutParams(0, secHeight, enableDirectPlay ? 1.15f : 1.4f);
             actionRow.addView(extractBtn, extractParams);
 
             bottomBar.addView(actionRow, new LinearLayout.LayoutParams(
@@ -1817,11 +1866,13 @@ public class InAppBrowserActivity extends Activity {
                         maybeScheduleAutoCloseOnStream();
                         if (isTinyAd && !hasVerifiedRealStreamCaptured() && !showedAdFilterToast) {
                             showedAdFilterToast = true;
-                            Toast.makeText(
-                                    InAppBrowserActivity.this,
-                                    "已自动过滤动态广告视频，请继续点击下方真实视频播放",
-                                    Toast.LENGTH_SHORT
-                            ).show();
+                            if (streamStatusBarView == null) {
+                                Toast.makeText(
+                                        InAppBrowserActivity.this,
+                                        "已自动过滤动态广告视频，请继续点击下方真实视频播放",
+                                        Toast.LENGTH_SHORT
+                                ).show();
+                            }
                         }
                     }
                 });
@@ -1833,12 +1884,10 @@ public class InAppBrowserActivity extends Activity {
             public void run() {
                 if (autoCloseFinished || isFinishing()) return;
                 refreshStreamStatusUi();
-                if (count == 1 && !autoCloseOnStream) {
+                if (count == 1 && !autoCloseOnStream && streamStatusBarView == null && verifyOnly) {
                     Toast.makeText(
                             InAppBrowserActivity.this,
-                            verifyOnly
-                                    ? "正在识别视频大小，确认正片后点底部「返回播放」"
-                                    : "正在识别视频大小，点底部按钮可一并回填",
+                            "正在识别视频大小，确认正片后点底部「返回播放」",
                             Toast.LENGTH_SHORT
                     ).show();
                 }
@@ -1879,6 +1928,65 @@ public class InAppBrowserActivity extends Activity {
             } else if (adCount > 0) {
                 streamBadgeView.setText("滤广" + adCount);
                 streamBadgeView.setVisibility(View.VISIBLE);
+            }
+        }
+        if (streamStatusBarView != null) {
+            if (realCount > 0) {
+                streamStatusBarView.setVisibility(View.VISIBLE);
+                streamStatusBarView.setText("已捕获正片 " + realCount + " 条" + (adCount > 0 ? "（已滤广告 " + adCount + "）" : "") + "，点击下方按钮立即播放");
+                streamStatusBarView.setTextColor(Color.parseColor("#047857"));
+                streamStatusBarView.setBackground(roundedBg(Color.parseColor("#ECFDF5"), Color.parseColor("#6EE7B7"), 7));
+            } else if (unknownCount > 0) {
+                streamStatusBarView.setVisibility(View.VISIBLE);
+                streamStatusBarView.setText("已捕获视频流 " + unknownCount + " 条" + (adCount > 0 ? "（已滤广告 " + adCount + "）" : "") + "，可点击下方按钮尝试播放");
+                streamStatusBarView.setTextColor(Color.parseColor("#0F766E"));
+                streamStatusBarView.setBackground(roundedBg(Color.parseColor("#F0FDFA"), Color.parseColor("#5EEAD4"), 7));
+            } else if (pendingCount > 0) {
+                streamStatusBarView.setVisibility(View.VISIBLE);
+                streamStatusBarView.setText("正在识别视频大小与时长（待确认 " + pendingCount + " 条）…");
+                streamStatusBarView.setTextColor(Color.parseColor("#0369A1"));
+                streamStatusBarView.setBackground(roundedBg(Color.parseColor("#E0F2FE"), Color.parseColor("#7DD3FC"), 7));
+            } else if (adCount > 0) {
+                streamStatusBarView.setVisibility(View.VISIBLE);
+                streamStatusBarView.setText("已自动过滤 " + adCount + " 条动态广告，请继续点击真实视频播放");
+                streamStatusBarView.setTextColor(Color.parseColor("#B45309"));
+                streamStatusBarView.setBackground(roundedBg(Color.parseColor("#FFFBEB"), Color.parseColor("#FCD34D"), 7));
+            } else if (enableDirectPlay) {
+                streamStatusBarView.setVisibility(View.VISIBLE);
+                streamStatusBarView.setText("等待捕获视频流（请点击页面播放器触发播放）");
+                streamStatusBarView.setTextColor(Color.parseColor("#475569"));
+                streamStatusBarView.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#E2E8F0"), 7));
+            } else {
+                streamStatusBarView.setVisibility(View.GONE);
+            }
+        }
+        if (directPlayBtn != null) {
+            if (realCount > 0) {
+                directPlayBtn.setVisibility(View.VISIBLE);
+                directPlayBtn.setEnabled(true);
+                directPlayBtn.setText("▶ 立即播放正片（" + realCount + "）");
+                directPlayBtn.setTextColor(Color.WHITE);
+                directPlayBtn.setBackground(roundedBg(Color.parseColor("#059669"), Color.TRANSPARENT, 8));
+            } else if (unknownCount > 0) {
+                directPlayBtn.setVisibility(View.VISIBLE);
+                directPlayBtn.setEnabled(true);
+                directPlayBtn.setText("▶ 使用已捕流播放（" + unknownCount + "）");
+                directPlayBtn.setTextColor(Color.WHITE);
+                directPlayBtn.setBackground(roundedBg(Color.parseColor("#0F766E"), Color.TRANSPARENT, 8));
+            } else if (pendingCount > 0) {
+                directPlayBtn.setVisibility(View.VISIBLE);
+                directPlayBtn.setEnabled(true);
+                directPlayBtn.setText("识别中… 点击尝试直接播放（" + pendingCount + "）");
+                directPlayBtn.setTextColor(Color.WHITE);
+                directPlayBtn.setBackground(roundedBg(Color.parseColor("#0284C7"), Color.TRANSPARENT, 8));
+            } else if (enableDirectPlay) {
+                directPlayBtn.setVisibility(View.VISIBLE);
+                directPlayBtn.setEnabled(false);
+                directPlayBtn.setText(adCount > 0 ? "已滤广告 · 请继续点击正片播放" : "等待嗅探视频流...");
+                directPlayBtn.setTextColor(Color.parseColor("#64748B"));
+                directPlayBtn.setBackground(roundedBg(Color.parseColor("#E2E8F0"), Color.parseColor("#CBD5E1"), 8));
+            } else {
+                directPlayBtn.setVisibility(View.GONE);
             }
         }
         if (verifyDoneBtn != null && !autoCloseStreamScheduled) {
@@ -2380,6 +2488,14 @@ public class InAppBrowserActivity extends Activity {
     }
 
     private void finishWithVerifiedSession() {
+        finishWithAction("verify_done");
+    }
+
+    private void finishWithPlayStream() {
+        finishWithAction("play_stream");
+    }
+
+    private void finishWithAction(String resultAction) {
         if (autoCloseFinished || isFinishing()) return;
         autoCloseFinished = true;
         cancelAllPendingRunnables();
@@ -2406,7 +2522,7 @@ public class InAppBrowserActivity extends Activity {
         Intent result = new Intent();
         result.putExtra(RESULT_URL, currentUrl);
         result.putExtra(RESULT_TITLE, currentTitle);
-        result.putExtra(RESULT_ACTION, "verify_done");
+        result.putExtra(RESULT_ACTION, resultAction);
         result.putExtra(RESULT_COOKIES, cookies);
         result.putExtra(RESULT_USER_AGENT, currentUa);
         result.putExtra(RESULT_STREAMS_JSON, streamsJson);
