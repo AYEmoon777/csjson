@@ -253,6 +253,36 @@ data class NativeVodSearchResult(
     val searchTemplateUrl: String = "",
 )
 
+data class NativeSearchDirCandidate(
+    val template: String,
+    val method: String = "GET",
+    val kind: String = "html", // "cms" | "json" | "html"
+    val label: String = "",
+    val source: String = "preset", // "cached" | "html-form" | "html-link" | "script" | "cms" | "preset"
+    val ok: Boolean = false,
+    val httpCode: Int = 0,
+    val itemCount: Int = 0,
+    val matchedCount: Int = 0,
+    val latencyMs: Long = 0L,
+    val engineTag: String = "",
+    val error: String = "",
+)
+
+data class NativeSniffDirectoryResult(
+    val ok: Boolean,
+    val message: String,
+    val bestCmsApiUrl: String = "",
+    val bestSearchTemplate: String = "",
+    val candidates: List<NativeSearchDirCandidate> = emptyList(),
+    val items: List<NativeVodSearchItem> = emptyList(),
+    val autoKeyword: String = "",
+    val latencyMs: Long = 0L,
+    val homepageReachable: Boolean = false,
+    val homepageHttpCode: Int = 0,
+    val needsBrowserAuth: Boolean = false,
+    val trace: List<String> = emptyList(),
+)
+
 data class NativePlayerPrefs(
     val subtitleEnabled: Boolean = false,
     val subtitleMode: String = "bilingual",
@@ -6004,9 +6034,814 @@ class $className : MainAPI() {
         return emptyList()
     }
 
+    private data class SearchDirSpec(
+        val template: String,
+        val method: String = "GET",
+        val kind: String = "html",
+        val paramName: String = "wd",
+        val label: String = "",
+        val source: String = "preset",
+    )
+
+    private fun safeOriginOf(rawUrl: String): String = try {
+        val u = URL(rawUrl)
+        val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
+        "${u.protocol}://${u.host}$portPart"
+    } catch (_: Throwable) {
+        rawUrl.trimEnd('/')
+    }
+
+    private fun looksLikeAntiBotBody(body: String): Boolean {
+        if (body.isBlank()) return false
+        val head = body.take(12_000).lowercase(Locale.US)
+        return head.contains("cf-chl-") ||
+            head.contains("just a moment") ||
+            head.contains("attention required") ||
+            head.contains("challenge-platform") ||
+            head.contains("challenges.cloudflare.com") ||
+            head.contains("turnstile") ||
+            head.contains("enable javascript and cookies") ||
+            head.contains("人机验证") ||
+            head.contains("防火墙正在检查") ||
+            head.contains("id=\"bt-info\"") ||
+            head.contains("id='bt-info'") ||
+            head.contains("safe_line") ||
+            head.contains("safeline")
+    }
+
+    private fun readErrorBodyBounded(conn: HttpURLConnection, maxBytes: Int = 24_000): String {
+        return try {
+            val es = conn.errorStream ?: return ""
+            readBoundedDecoded(es, maxBytes, conn.contentType)
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun applyBrowserSearchHeaders(
+        conn: HttpURLConnection,
+        targetUrl: String,
+        referer: String,
+        acceptHeader: String,
+        cookieOverride: String = "",
+        isAjax: Boolean = false,
+    ) {
+        conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(targetUrl))
+        conn.setRequestProperty("Accept", acceptHeader)
+        conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+        val cleanRef = referer.trim()
+        if (cleanRef.isNotEmpty()) {
+            conn.setRequestProperty("Referer", cleanRef)
+        }
+        if (isAjax) {
+            conn.setRequestProperty("X-Requested-With", "XMLHttpRequest")
+        }
+        val mergedCookie = buildString {
+            val eph = getEphemeralHostSessionCookie(targetUrl)
+            val ov = cookieOverride.trim()
+            if (eph.isNotBlank()) append(eph)
+            if (ov.isNotBlank()) {
+                if (isNotEmpty()) append("; ")
+                append(ov)
+            }
+        }
+        if (mergedCookie.isNotBlank()) {
+            conn.setRequestProperty("Cookie", mergedCookie)
+        }
+    }
+
+    private fun extractHtmlSearchCandidatesWithScripts(
+        html: String,
+        baseUrl: String,
+    ): Pair<List<SearchDirSpec>, List<String>> {
+        val origin = safeOriginOf(baseUrl)
+        if (html.isBlank() || origin.isBlank()) return emptyList<SearchDirSpec>() to emptyList()
+        val specs = ArrayList<SearchDirSpec>()
+        val seen = HashSet<String>()
+        val scriptUrls = ArrayList<String>(2)
+
+        fun pushSpec(spec: SearchDirSpec) {
+            val cleanTpl = spec.template.trim()
+            if (cleanTpl.isEmpty()) return
+            val key = "${spec.method}:$cleanTpl"
+            if (seen.add(key)) specs.add(spec.copy(template = cleanTpl))
+        }
+
+        fun toRelPath(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("javascript:", ignoreCase = true)) return null
+            val abs = resolveRelativeHttpUrl(baseUrl, trimmed)
+            if (abs.isEmpty() || !abs.startsWith(origin, ignoreCase = true)) return null
+            return try {
+                val u = URL(abs)
+                val q = u.query?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+                "${u.path.ifBlank { "/" }}$q"
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun readAttr(attrs: String, name: String): String {
+            return Regex("""\b$name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+                .find(attrs)
+                ?.let { m -> m.groupValues[1].ifBlank { m.groupValues[2] }.ifBlank { m.groupValues[3] } }
+                ?.trim()
+                .orEmpty()
+        }
+
+        val searchHintRe = Regex("""search|vodsearch|vsearch|/so\b|\bso\b|find|query|搜索|搜片|片名|关键词""", RegexOption.IGNORE_CASE)
+        val searchParamRe = Regex("""^(wd|q|s|kw|key|keyword|searchword|query|name|title)$""", RegexOption.IGNORE_CASE)
+        val dashRe = Regex("""^(\/(?:vodsearch|vsearch|search|so)\/)[^/]*(-{5,}\.html?)$""", RegexOption.IGNORE_CASE)
+
+        // 1. Inspect <form> elements (GET & POST + MacCMS dash rewrite)
+        Regex("""<form\b([^>]*)>([\s\S]*?)</form>""", RegexOption.IGNORE_CASE).findAll(html).take(12).forEach { fm ->
+            val attrs = fm.groupValues[1]
+            val body = fm.groupValues[2]
+            val rawAction = readAttr(attrs, "action")
+                .ifBlank { readAttr(attrs, "data-action") }
+                .ifBlank { readAttr(attrs, "data-url") }
+            val formMeta = "$rawAction ${readAttr(attrs, "class")} ${readAttr(attrs, "id")} ${readAttr(attrs, "name")}"
+            val method = if (readAttr(attrs, "method").equals("POST", ignoreCase = true)) "POST" else "GET"
+
+            var paramName = ""
+            var placeholder = ""
+            var hasSearchInputType = false
+            Regex("""<input\b([^>]*)>""", RegexOption.IGNORE_CASE).findAll(body).forEach { im ->
+                val ia = im.groupValues[1]
+                val itype = readAttr(ia, "type").lowercase(Locale.US)
+                if (itype == "hidden" || itype == "submit" || itype == "button" || itype == "checkbox" || itype == "radio" || itype == "password") {
+                    return@forEach
+                }
+                val name = readAttr(ia, "name")
+                val ph = readAttr(ia, "placeholder")
+                if (itype == "search" || searchParamRe.matches(name) || searchHintRe.containsMatchIn("$name $ph")) {
+                    if (paramName.isEmpty()) {
+                        paramName = name
+                        placeholder = ph
+                    }
+                    if (itype == "search") hasSearchInputType = true
+                } else if (paramName.isEmpty() && (itype.isEmpty() || itype == "text")) {
+                    paramName = name
+                    placeholder = ph
+                }
+            }
+            val looksLikeSearch = hasSearchInputType ||
+                searchHintRe.containsMatchIn("$formMeta $paramName $placeholder") ||
+                (paramName.isNotEmpty() && searchParamRe.matches(paramName))
+            if (!looksLikeSearch) return@forEach
+
+            val relAction = if (rawAction.isNotEmpty()) toRelPath(rawAction) else "/"
+            if (relAction.isNullOrBlank()) return@forEach
+            val effParam = paramName.ifBlank { "wd" }
+            val dashM = dashRe.find(relAction.substringBefore('?'))
+            if (dashM != null) {
+                pushSpec(SearchDirSpec("${dashM.groupValues[1]}{query}${dashM.groupValues[2]}", "GET", "html", effParam, "表单·伪静态", "html-form"))
+            }
+            val baseAction = relAction.substringBefore('?').ifBlank { "/" }
+            val sep = if (relAction.contains('?')) '&' else '?'
+            if (method == "POST") {
+                pushSpec(SearchDirSpec(baseAction, "POST", "html", effParam, "表单·POST", "html-form"))
+                pushSpec(SearchDirSpec("$relAction$sep$effParam={query}", "GET", "html", effParam, "表单·GET", "html-form"))
+            } else {
+                pushSpec(SearchDirSpec("$relAction$sep$effParam={query}", "GET", "html", effParam, "表单·$baseAction", "html-form"))
+            }
+        }
+
+        // 2. Inspect <a href="..."> pointing to search directories
+        val searchLinkPathRe = Regex("""^/(?:index\.php/)?(?:vod/|movie/|video/)?(?:vodsearch|vsearch|search|so)(?:/|\.html?|\.php|$)""", RegexOption.IGNORE_CASE)
+        val qParamRe = Regex("""[?&](wd|q|s|kw|key|keyword|searchword|query)=""", RegexOption.IGNORE_CASE)
+        Regex("""<a\b([^>]*href\s*=\s*['"][^'"]+['"][^>]*)>""", RegexOption.IGNORE_CASE).findAll(html).take(160).forEach { am ->
+            val rawHref = readAttr(am.groupValues[1], "href")
+            val rel = toRelPath(rawHref) ?: return@forEach
+            if (rel == "/") return@forEach
+            val pathOnly = rel.substringBefore('?')
+            if (!searchLinkPathRe.containsMatchIn(pathOnly)) return@forEach
+            val qp = qParamRe.find(rel)
+            if (qp != null) {
+                val p = qp.groupValues[1]
+                val tpl = rel.replace(Regex("""([?&]$p=)[^&]*""", RegexOption.IGNORE_CASE), "$1{query}")
+                pushSpec(SearchDirSpec(tpl, "GET", "html", p, "链接·$pathOnly", "html-link"))
+                return@forEach
+            }
+            val dm = dashRe.find(pathOnly)
+            if (dm != null) {
+                pushSpec(SearchDirSpec("${dm.groupValues[1]}{query}${dm.groupValues[2]}", "GET", "html", "wd", "链接·伪静态", "html-link"))
+                return@forEach
+            }
+            val normPath = pathOnly.trimEnd('/')
+            when {
+                normPath.endsWith(".php", ignoreCase = true) -> {
+                    pushSpec(SearchDirSpec("$normPath?searchword={query}", "GET", "html", "searchword", "链接·$normPath", "html-link"))
+                    pushSpec(SearchDirSpec("$normPath?wd={query}", "GET", "html", "wd", "链接·$normPath", "html-link"))
+                }
+                Regex("""\.html?$""", RegexOption.IGNORE_CASE).containsMatchIn(normPath) -> {
+                    pushSpec(SearchDirSpec("$normPath?wd={query}", "GET", "html", "wd", "链接·$normPath", "html-link"))
+                }
+                normPath.isNotEmpty() -> {
+                    pushSpec(SearchDirSpec("$normPath?wd={query}", "GET", "html", "wd", "链接·$normPath", "html-link"))
+                    pushSpec(SearchDirSpec("$normPath?q={query}", "GET", "html", "q", "链接·$normPath", "html-link"))
+                }
+            }
+        }
+
+        // 3. Inline JS search routes & CMS API hints in homepage HTML
+        extractJsSearchCandidates(html, origin).take(6).forEach { (method, tpl) ->
+            val normTpl = tpl.replace("{q}", "{query}")
+            val isJson = normTpl.contains("api.php/provide/vod", ignoreCase = true) ||
+                normTpl.contains("ajax/suggest", ignoreCase = true) ||
+                normTpl.contains("/api/", ignoreCase = true)
+            pushSpec(SearchDirSpec(normTpl, method, if (isJson) "json" else "html", "wd", "脚本·$method", "script"))
+        }
+        Regex("""(/api\.php/provide/vod(?:/at/json)?/?|/inc/apijson\.php)""", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .take(2)
+            .forEach { cm ->
+                pushSpec(SearchDirSpec("${cm.groupValues[1]}?ac=detail&pg=1&wd={query}", "GET", "cms", "wd", "页面CMS接口", "cms"))
+            }
+
+        // 4. Up to 2 same-origin external JS bundle URLs likely to contain search routes
+        val jsHintRe = Regex("""(?:search|app|main|common|global|theme|stui|mxpro|conch|maccms|site|home|index)[^/]*\.js""", RegexOption.IGNORE_CASE)
+        val jsSkipRe = Regex("""(?:jquery|bootstrap|swiper|layer|lazyload|analytics|gtag|adsbygoogle|hm\.js|cnzz|stat|video\.min|hls\.min|dplayer|artplayer)""", RegexOption.IGNORE_CASE)
+        Regex("""<script\b([^>]*src\s*=\s*['"][^'"]+['"][^>]*)>""", RegexOption.IGNORE_CASE).findAll(html).take(30).forEach { sm ->
+            if (scriptUrls.size >= 2) return@forEach
+            val src = readAttr(sm.groupValues[1], "src")
+            if (src.isEmpty() || jsSkipRe.containsMatchIn(src) || !jsHintRe.containsMatchIn(src)) return@forEach
+            val abs = resolveRelativeHttpUrl(baseUrl, src)
+            if (abs.isNotEmpty() && abs.startsWith(origin, ignoreCase = true) && !scriptUrls.contains(abs)) {
+                scriptUrls.add(abs)
+            }
+        }
+        return specs to scriptUrls
+    }
+
+    private fun pickSmartProbeKeywords(rawKeyword: String, siteName: String, homeHtml: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val clean = rawKeyword.trim()
+        if (clean.isNotEmpty()) out.add(clean)
+
+        val safeHtml = if (homeHtml.isNotEmpty()) HTML_SCRIPT_STYLE_COMMENT_RE.replace(homeHtml, " ") else ""
+        val hasCjkPage = Regex("""[\u4e00-\u9fff]{2,}""").containsMatchIn("$siteName ${safeHtml.take(8_000)}")
+
+        if (safeHtml.isNotEmpty()) {
+            val detailHintRe = Regex("""/(?:voddetail|detail|video|movie|vod|drama|anime|bangumi|play|watch)/""", RegexOption.IGNORE_CASE)
+            HTML_ANCHOR_REGEX.findAll(safeHtml).take(120).forEach { m ->
+                if (out.size >= 3) return@forEach
+                val attrs = m.groupValues[1]
+                val inner = m.groupValues[2]
+                val href = ATTR_HREF_REGEX.find(attrs)?.groupValues?.getOrNull(1).orEmpty()
+                if (!detailHintRe.containsMatchIn(href)) return@forEach
+                val title = stripHtmlTagsCompact(
+                    ATTR_TITLE_REGEX.find(attrs)?.groupValues?.getOrNull(1)
+                        ?: ATTR_TITLE_REGEX.find(inner)?.groupValues?.getOrNull(1)
+                        ?: inner,
+                    40,
+                )
+                if (title.length < 2 || looksLikeCodeOrMarkupTitle(title) || isAdOrNoiseTitle(title)) return@forEach
+                val cjk = Regex("""[\u4e00-\u9fff]{2,4}""").find(title)?.value
+                if (!cjk.isNullOrBlank()) {
+                    out.add(cjk)
+                } else {
+                    val en = Regex("""[A-Za-z]{4,10}""").find(title)?.value
+                    if (!en.isNullOrBlank() && !en.equals("http", true) && !en.equals("html", true) && !en.equals("home", true)) {
+                        out.add(en)
+                    }
+                }
+            }
+        }
+        if (hasCjkPage) {
+            out.add("爱")
+            out.add("Love")
+        } else {
+            out.add("love")
+            out.add("a")
+        }
+        return out.toList()
+    }
+
+    private fun buildSearchRequestUrl(spec: SearchDirSpec, origin: String, encodedKw: String): String {
+        val rawTpl = if (spec.template.contains("{query}") || spec.template.contains("{q}") || spec.template.contains("{keyword}")) {
+            spec.template
+                .replace("{query}", encodedKw)
+                .replace("{q}", encodedKw)
+                .replace("{keyword}", encodedKw)
+        } else if (spec.method == "POST") {
+            spec.template
+        } else {
+            val sep = if (spec.template.contains('?')) '&' else '?'
+            "${spec.template}$sep${spec.paramName}=$encodedKw"
+        }
+        return resolveRelativeHttpUrl(origin, rawTpl)
+    }
+
+    private fun evaluateSearchCandidateResponse(
+        spec: SearchDirSpec,
+        finalUrl: String,
+        body: String,
+        origin: String,
+        siteName: String,
+        keyword: String,
+    ): Pair<List<NativeVodSearchItem>, String> {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return emptyList<NativeVodSearchItem>() to ""
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+                if (trimmed.startsWith("{")) {
+                    val root = JSONObject(trimmed)
+                    val listArr = root.optJSONArray("list")
+                    if (listArr != null && listArr.length() > 0) {
+                        val items = ArrayList<NativeVodSearchItem>(minOf(listArr.length(), 30))
+                        for (i in 0 until minOf(listArr.length(), 30)) {
+                            val obj = listArr.optJSONObject(i) ?: continue
+                            val vodName = obj.optString("vod_name", obj.optString("name", "")).trim()
+                            if (vodName.isEmpty()) continue
+                            val playLines = parseVodPlayLines(
+                                obj.optString("vod_play_from", ""),
+                                obj.optString("vod_play_url", ""),
+                            )
+                            val rawPlot = obj.optString("vod_content", "").ifBlank { obj.optString("vod_blurb", "") }
+                            val scoreStr = obj.optString("vod_douban_score", "")
+                                .ifBlank { obj.optString("vod_score", "") }
+                                .trim()
+                                .takeIf { it.isNotEmpty() && it != "0" && it != "0.0" } ?: ""
+                            items.add(
+                                NativeVodSearchItem(
+                                    id = obj.optString("vod_id", obj.optString("id", "$i")),
+                                    title = vodName,
+                                    posterUrl = resolveRelativeHttpUrl(origin, obj.optString("vod_pic", obj.optString("pic", "")).trim()),
+                                    remarks = obj.optString("vod_remarks", "").trim(),
+                                    typeName = obj.optString("type_name", "").trim(),
+                                    year = obj.optString("vod_year", "").trim(),
+                                    area = obj.optString("vod_area", "").trim(),
+                                    playLines = playLines,
+                                    sourceSiteName = siteName.ifBlank { extractHost(origin) },
+                                    sourceBaseUrl = origin,
+                                    score = scoreStr,
+                                    director = obj.optString("vod_director", "").trim(),
+                                    actors = obj.optString("vod_actor", "").trim(),
+                                    plot = stripHtmlTagsCompact(rawPlot, 600),
+                                    detailUrl = "",
+                                    engineTag = if (finalUrl.contains("ajax/suggest", ignoreCase = true)) "AJAX" else "CMS",
+                                )
+                            )
+                        }
+                        if (items.isNotEmpty()) {
+                            return items to if (finalUrl.contains("ajax/suggest", ignoreCase = true)) "AJAX" else "CMS"
+                        }
+                    }
+                    if (trimmed.contains("\"categories\"")) {
+                        val proxyItems = extractProxyAggregatorItems(root, origin, siteName)
+                        if (proxyItems.isNotEmpty()) return proxyItems to "PROXY"
+                    }
+                }
+                val parsedAny: Any = if (trimmed.startsWith("{")) JSONObject(trimmed) else JSONArray(trimmed)
+                val genItems = extractItemsFromGenericJson(parsedAny, origin, siteName, keyword)
+                if (genItems.isNotEmpty()) return genItems to "JSON"
+            } catch (_: Throwable) {
+            }
+        }
+        if (trimmed.startsWith("<") && (trimmed.contains("<rss", ignoreCase = true) || trimmed.contains("<video>", ignoreCase = true) || trimmed.contains("<list", ignoreCase = true))) {
+            val cmsXml = parseCmsXmlVodItems(trimmed, siteName, origin)
+            if (cmsXml.isNotEmpty()) return cmsXml to "XML"
+            val rssXml = extractItemsFromXmlFeed(trimmed, finalUrl, siteName, keyword)
+            if (rssXml.isNotEmpty()) return rssXml to "RSS"
+        }
+        if (body.length < 120) return emptyList<NativeVodSearchItem>() to ""
+        val ssrItems = extractSsrHydrationVodItems(body, siteName, finalUrl, keyword)
+        if (ssrItems.isNotEmpty()) return ssrItems to "SSR"
+        val htmlItems = parseHtmlVodCards(body, siteName, finalUrl, keyword)
+        if (htmlItems.isNotEmpty()) return htmlItems to "HTML"
+        val ldItems = extractStructuredVideoItems(body, finalUrl, siteName)
+        if (ldItems.isNotEmpty()) return ldItems to "JSON-LD"
+        return emptyList<NativeVodSearchItem>() to ""
+    }
+
     /**
-     * Pure-native AppleCMS / MacCMS JSON VOD search & category browse routed via ProxyRouter (zero WebView).
-     * Caps response read at 1.5 MB and result count at 40 items for instant rendering.
+     * Web-parity fast parallel directory sniffing engine (1:1 port of Web `sniffAndVerifySearchDirectories`).
+     * 1. Fetches homepage HTML (with JS cookie gate unlock) to sniff real <form>, <a>, inline <script>, and external JS search routes.
+     * 2. Smartly picks probe keyword from actual site titles if user left keyword empty.
+     * 3. Probes ranked candidates in a 4-thread parallel pool (stopping early once verified endpoints hit).
+     */
+    fun sniffSearchDirectories(
+        siteName: String,
+        rawBaseUrl: String,
+        keyword: String = "",
+        useProxy: Boolean = false,
+        cachedCmsApiUrl: String = "",
+        customSearchTemplate: String = "",
+        homePageUrl: String = "",
+        searchTemplateLocked: Boolean = false,
+        maxItems: Int = 18,
+    ): NativeSniffDirectoryResult {
+        val base = normalizeHttpUrlInput(rawBaseUrl)
+        if (base.isEmpty()) {
+            return NativeSniffDirectoryResult(ok = false, message = "无效的站点网址")
+        }
+        val t0 = System.currentTimeMillis()
+        val deadlineMs = t0 + 13_000L
+        val origin = safeOriginOf(base)
+        val effectiveHome = normalizeHomePageUrl(homePageUrl, origin).ifBlank { base }
+        val trace = ArrayList<String>(8)
+        var gateCookie = ""
+        var homeHtml = ""
+        var homeReachable = false
+        var homeHttpCode = 0
+        var needsBrowserAuth = false
+
+        // Step 1: Fetch homepage HTML quickly to sniff real <form>, <a>, and <script> search directories
+        run {
+            var attempt = 0
+            while (attempt < 2 && System.currentTimeMillis() < deadlineMs - 2_500L) {
+                attempt++
+                var conn: HttpURLConnection? = null
+                try {
+                    val c = ProxyRouter.openConnection(URL(effectiveHome), useProxy)
+                    conn = c
+                    c.requestMethod = "GET"
+                    c.instanceFollowRedirects = true
+                    c.connectTimeout = 3200
+                    c.readTimeout = 4200
+                    applyBrowserSearchHeaders(
+                        conn = c,
+                        targetUrl = effectiveHome,
+                        referer = "$origin/",
+                        acceptHeader = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        cookieOverride = gateCookie,
+                    )
+                    homeHttpCode = c.responseCode
+                    if (homeHttpCode in 200..299) {
+                        homeReachable = true
+                        val body = readBoundedDecoded(c.inputStream ?: break, 520_000, c.contentType)
+                        if (looksLikeAntiBotBody(body)) {
+                            needsBrowserAuth = true
+                            markEphemeralHostSessionExpired(effectiveHome)
+                            trace.add("首页返回人机验证页（HTTP $homeHttpCode）")
+                            break
+                        }
+                        if (attempt == 1 && gateCookie.isEmpty()) {
+                            val gate = extractJsCookieGate(body)
+                            if (!gate.isNullOrBlank()) {
+                                gateCookie = gate
+                                trace.add("检测到前端门禁，已自动获取 Cookie 重试")
+                                continue
+                            }
+                        }
+                        homeHtml = body
+                        trace.add("首页抓取完成 (${homeHttpCode}, ${body.length / 1024}KB)")
+                        break
+                    } else if (homeHttpCode == 403 || homeHttpCode == 503) {
+                        val errBody = readErrorBodyBounded(c)
+                        if (looksLikeAntiBotBody(errBody) || homeHttpCode == 503) {
+                            needsBrowserAuth = true
+                            markEphemeralHostSessionExpired(effectiveHome)
+                        }
+                        trace.add("首页返回 HTTP $homeHttpCode${if (needsBrowserAuth) "（需过验证）" else ""}")
+                        break
+                    } else {
+                        trace.add("首页返回 HTTP $homeHttpCode")
+                        break
+                    }
+                } catch (t: Throwable) {
+                    trace.add("首页跳过：${t.message?.take(40) ?: t.javaClass.simpleName}")
+                    break
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                }
+            }
+        }
+
+        // Step 2: Sniff <form>, <a>, inline <script>, and up to 2 external theme/search JS bundles
+        val (htmlSpecs, scriptUrls) = if (homeHtml.isNotEmpty()) {
+            extractHtmlSearchCandidatesWithScripts(homeHtml, effectiveHome)
+        } else {
+            emptyList<SearchDirSpec>() to emptyList()
+        }
+        val extraScriptSpecs = ArrayList<SearchDirSpec>()
+        if (scriptUrls.isNotEmpty() && System.currentTimeMillis() < deadlineMs - 4_000L) {
+            val jsPool = Executors.newFixedThreadPool(minOf(2, scriptUrls.size))
+            try {
+                val jsFuts = scriptUrls.map { jsUrl ->
+                    jsPool.submit(Callable {
+                        var jc: HttpURLConnection? = null
+                        try {
+                            val c = ProxyRouter.openConnection(URL(jsUrl), useProxy)
+                            jc = c
+                            c.requestMethod = "GET"
+                            c.instanceFollowRedirects = true
+                            c.connectTimeout = 2200
+                            c.readTimeout = 2800
+                            applyBrowserSearchHeaders(c, jsUrl, "$origin/", "*/*", gateCookie)
+                            if (c.responseCode in 200..299) {
+                                readBoundedDecoded(c.inputStream ?: return@Callable "", 260_000, c.contentType)
+                            } else {
+                                ""
+                            }
+                        } catch (_: Throwable) {
+                            ""
+                        } finally {
+                            try { jc?.disconnect() } catch (_: Throwable) {}
+                        }
+                    })
+                }
+                for (f in jsFuts) {
+                    val left = (deadlineMs - System.currentTimeMillis() - 2500L).coerceAtLeast(300L)
+                    val jsBody = try { f.get(left, TimeUnit.MILLISECONDS) } catch (_: Throwable) { "" }
+                    if (jsBody.isNotBlank()) {
+                        extractJsSearchCandidates(jsBody, origin).take(4).forEach { (m, tpl) ->
+                            val nt = tpl.replace("{q}", "{query}")
+                            val isJson = nt.contains("api.php/provide/vod", ignoreCase = true) || nt.contains("ajax/suggest", ignoreCase = true)
+                            extraScriptSpecs.add(SearchDirSpec(nt, m, if (isJson) "json" else "html", "wd", "外链JS·$m", "script"))
+                        }
+                    }
+                }
+            } finally {
+                jsPool.shutdownNow()
+            }
+            if (extraScriptSpecs.isNotEmpty()) {
+                trace.add("外链 JS 嗅探到 ${extraScriptSpecs.size} 个目录")
+            }
+        }
+        if (htmlSpecs.isNotEmpty()) {
+            trace.add("从首页嗅探到 ${htmlSpecs.size} 个候选目录")
+        }
+
+        val probeKeywords = pickSmartProbeKeywords(keyword, siteName, homeHtml)
+        val probeKw = probeKeywords.firstOrNull().orEmpty().ifBlank { "爱" }
+        val encodedKw = Uri.encode(probeKw)
+
+        // Step 3: Build prioritized candidate queue
+        val queue = ArrayList<SearchDirSpec>(16)
+        val seenSpec = HashSet<String>()
+        fun addSpec(spec: SearchDirSpec) {
+            val clean = spec.template.trim()
+            if (clean.isEmpty() || clean.contains("{slug}")) return
+            val key = "${spec.method}:$clean"
+            if (seenSpec.add(key)) queue.add(spec.copy(template = clean))
+        }
+
+        val cleanCachedCms = stripCmsQueryParam(cachedCmsApiUrl)
+        if (cleanCachedCms.isNotEmpty()) {
+            addSpec(SearchDirSpec("$cleanCachedCms?ac=detail&pg=1&wd={query}", "GET", "cms", "wd", "已存CMS接口", "cached"))
+        }
+        val cleanCustomTpl = customSearchTemplate.trim()
+        if (cleanCustomTpl.isNotEmpty()) {
+            addSpec(SearchDirSpec(cleanCustomTpl, "GET", "html", "wd", if (searchTemplateLocked) "已锁定目录" else "已存搜索目录", "cached"))
+        }
+        htmlSpecs.forEach { addSpec(it) }
+        extraScriptSpecs.forEach { addSpec(it) }
+        for (suffix in CMS_API_SUFFIXES) {
+            addSpec(SearchDirSpec("$origin$suffix?ac=detail&pg=1&wd={query}", "GET", "cms", "wd", "标准CMS·$suffix", "cms"))
+        }
+        // High-coverage non-CMS VOD search templates (matches Web buildSearchCandidates)
+        addSpec(SearchDirSpec("/vodsearch/{query}-------------.html", "GET", "html", "wd", "MacCMS伪静态", "preset"))
+        addSpec(SearchDirSpec("/index.php/vod/search.html?wd={query}", "GET", "html", "wd", "MacCMS动态", "preset"))
+        addSpec(SearchDirSpec("/search.html?wd={query}", "GET", "html", "wd", "通用search.html", "preset"))
+        addSpec(SearchDirSpec("/search?wd={query}", "GET", "html", "wd", "通用/search?wd", "preset"))
+        addSpec(SearchDirSpec("/search?q={query}", "GET", "html", "q", "通用/search?q", "preset"))
+        addSpec(SearchDirSpec("/search?keyword={query}", "GET", "html", "keyword", "通用/search?keyword", "preset"))
+        addSpec(SearchDirSpec("/search.php?searchword={query}", "GET", "html", "searchword", "海洋CMS", "preset"))
+        addSpec(SearchDirSpec("/?s={query}", "GET", "html", "s", "WP/?s=", "preset"))
+        addSpec(SearchDirSpec("/index.php/ajax/suggest?mid=1&wd={query}", "GET", "json", "wd", "联想AJAX", "preset"))
+
+        val activeQueue = queue.take(14)
+        val kwLower = probeKw.lowercase(Locale.US)
+        val poolSize = minOf(4, maxOf(1, activeQueue.size))
+        val pool = Executors.newFixedThreadPool(poolSize)
+        val verifiedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val resultsLock = Any()
+        val evaluated = ArrayList<Pair<NativeSearchDirCandidate, List<NativeVodSearchItem>>>(activeQueue.size)
+
+        try {
+            val futures = activeQueue.map { spec ->
+                pool.submit(Callable {
+                    if (verifiedCount.get() >= 3 || System.currentTimeMillis() > deadlineMs) return@Callable
+                    val st = System.currentTimeMillis()
+                    val targetUrl = buildSearchRequestUrl(spec, origin, encodedKw)
+                    if (targetUrl.isEmpty()) return@Callable
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val c = ProxyRouter.openConnection(URL(targetUrl), useProxy)
+                        conn = c
+                        c.requestMethod = spec.method
+                        c.instanceFollowRedirects = true
+                        c.connectTimeout = 2800
+                        c.readTimeout = 3800
+                        applyBrowserSearchHeaders(
+                            conn = c,
+                            targetUrl = targetUrl,
+                            referer = effectiveHome.ifBlank { "$origin/" },
+                            acceptHeader = if (spec.kind == "cms" || spec.kind == "json") {
+                                "application/json,text/plain,*/*"
+                            } else {
+                                "text/html,application/xhtml+xml,application/json,*/*"
+                            },
+                            cookieOverride = gateCookie,
+                            isAjax = spec.template.contains("ajax/", ignoreCase = true),
+                        )
+                        if (spec.method == "POST") {
+                            c.doOutput = true
+                            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                            val bodyStr = "${spec.paramName}=$encodedKw&wd=$encodedKw&q=$encodedKw&keyword=$encodedKw"
+                            c.outputStream.use { it.write(bodyStr.toByteArray(Charsets.UTF_8)) }
+                        }
+                        val code = c.responseCode
+                        val latency = (System.currentTimeMillis() - st).coerceAtLeast(0L)
+                        if (code !in 200..299) {
+                            if (code == 403 || code == 503) {
+                                val errBody = readErrorBodyBounded(c)
+                                if (looksLikeAntiBotBody(errBody)) {
+                                    needsBrowserAuth = true
+                                    markEphemeralHostSessionExpired(targetUrl)
+                                }
+                            }
+                            synchronized(resultsLock) {
+                                evaluated.add(
+                                    NativeSearchDirCandidate(
+                                        template = spec.template,
+                                        method = spec.method,
+                                        kind = spec.kind,
+                                        label = spec.label,
+                                        source = spec.source,
+                                        ok = false,
+                                        httpCode = code,
+                                        latencyMs = latency,
+                                        error = "HTTP $code",
+                                    ) to emptyList()
+                                )
+                            }
+                            return@Callable
+                        }
+                        var body = readBoundedDecoded(c.inputStream ?: return@Callable, 520_000, c.contentType)
+                        val finalUrl = c.url?.toString() ?: targetUrl
+                        if (looksLikeAntiBotBody(body)) {
+                            needsBrowserAuth = true
+                            synchronized(resultsLock) {
+                                evaluated.add(
+                                    NativeSearchDirCandidate(
+                                        template = spec.template,
+                                        method = spec.method,
+                                        kind = spec.kind,
+                                        label = spec.label,
+                                        source = spec.source,
+                                        ok = false,
+                                        httpCode = code,
+                                        latencyMs = latency,
+                                        error = "触发人机验证",
+                                    ) to emptyList()
+                                )
+                            }
+                            return@Callable
+                        }
+                        if (targetUrl.contains("proxy.php", ignoreCase = true)) {
+                            val (retriedBody, solved) = retryProxySearchWithMathCaptcha(targetUrl, body, origin, useProxy, gateCookie)
+                            if (solved) body = retriedBody
+                        }
+                        val (parsedItems, engineTag) = evaluateSearchCandidateResponse(
+                            spec = spec,
+                            finalUrl = finalUrl,
+                            body = body,
+                            origin = origin,
+                            siteName = siteName,
+                            keyword = probeKw,
+                        )
+                        val matched = if (kwLower.isNotEmpty()) {
+                            parsedItems.count { it.title.lowercase(Locale.US).contains(kwLower) }
+                        } else {
+                            parsedItems.size
+                        }
+                        val ok = parsedItems.isNotEmpty()
+                        if (ok) verifiedCount.incrementAndGet()
+                        val fullTemplate = if (spec.template.startsWith("http", ignoreCase = true)) {
+                            spec.template
+                        } else {
+                            "$origin${spec.template}"
+                        }
+                        synchronized(resultsLock) {
+                            evaluated.add(
+                                NativeSearchDirCandidate(
+                                    template = if (spec.kind == "cms") stripCmsQueryParam(fullTemplate) else fullTemplate,
+                                    method = spec.method,
+                                    kind = if (engineTag == "CMS" || engineTag == "XML") "cms" else spec.kind,
+                                    label = spec.label,
+                                    source = spec.source,
+                                    ok = ok,
+                                    httpCode = code,
+                                    itemCount = parsedItems.size,
+                                    matchedCount = matched,
+                                    latencyMs = latency,
+                                    engineTag = engineTag,
+                                    error = if (ok) "" else "未解析到影片",
+                                ) to parsedItems.take(maxItems.coerceIn(6, 30))
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        val latency = (System.currentTimeMillis() - st).coerceAtLeast(0L)
+                        synchronized(resultsLock) {
+                            evaluated.add(
+                                NativeSearchDirCandidate(
+                                    template = spec.template,
+                                    method = spec.method,
+                                    kind = spec.kind,
+                                    label = spec.label,
+                                    source = spec.source,
+                                    ok = false,
+                                    latencyMs = latency,
+                                    error = t.message?.take(36) ?: t.javaClass.simpleName,
+                                ) to emptyList()
+                            )
+                        }
+                    } finally {
+                        try { conn?.disconnect() } catch (_: Throwable) {}
+                    }
+                })
+            }
+            for (fut in futures) {
+                val left = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(100L)
+                try {
+                    fut.get(left, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        val totalLatency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+        val ranked = evaluated.sortedWith(
+            compareByDescending<Pair<NativeSearchDirCandidate, List<NativeVodSearchItem>>> { it.first.ok }
+                .thenByDescending { it.first.matchedCount > 0 }
+                .thenByDescending { it.first.engineTag == "CMS" || it.first.engineTag == "XML" }
+                .thenByDescending { it.first.source == "html-form" || it.first.source == "cached" }
+                .thenByDescending { it.first.itemCount }
+                .thenBy { it.first.latencyMs }
+        )
+
+        val winner = ranked.firstOrNull { it.first.ok }
+        if (winner != null) {
+            val winCand = winner.first
+            val bestCms = if (winCand.kind == "cms" || winCand.engineTag == "CMS" || winCand.engineTag == "XML") {
+                stripCmsQueryParam(winCand.template)
+            } else {
+                ""
+            }
+            val bestTpl = if (bestCms.isEmpty()) winCand.template else ""
+            val summary = "${winCand.engineTag.ifBlank { "DIR" }} · 命中 ${winCand.itemCount} 部（关键词「$probeKw」· ${totalLatency}ms）"
+            appendLog("INFO", "SNIFF_DIR", "${siteName.ifBlank { extractHost(base) }} 嗅探成功: ${winCand.template} ($summary)")
+            return NativeSniffDirectoryResult(
+                ok = true,
+                message = summary,
+                bestCmsApiUrl = bestCms,
+                bestSearchTemplate = bestTpl,
+                candidates = ranked.map { it.first }.take(8),
+                items = winner.second,
+                autoKeyword = probeKw,
+                latencyMs = totalLatency,
+                homepageReachable = homeReachable,
+                homepageHttpCode = homeHttpCode,
+                needsBrowserAuth = needsBrowserAuth,
+                trace = trace,
+            )
+        }
+
+        // If homepage itself had working <form>/<a> search hints but returned 0 hits for probeKw, still surface them!
+        val formHints = htmlSpecs.filter { it.source == "html-form" || it.source == "html-link" }.map { sp ->
+            val fullTpl = if (sp.template.startsWith("http", ignoreCase = true)) sp.template else "$origin${sp.template}"
+            NativeSearchDirCandidate(
+                template = fullTpl,
+                method = sp.method,
+                kind = sp.kind,
+                label = "${sp.label}（待验证）",
+                source = sp.source,
+                ok = false,
+            )
+        }
+        val mergedCandidates = (ranked.map { it.first }.filter { it.httpCode in 200..299 || it.httpCode == 403 } + formHints)
+            .distinctBy { "${it.method}:${it.template}" }
+            .take(6)
+
+        val failMsg = when {
+            needsBrowserAuth -> "站点触发人机验证（需打开内置浏览器过验证以保存 Cookie）"
+            !homeReachable && homeHttpCode > 0 -> "站点返回 HTTP $homeHttpCode，共探测 ${evaluated.size} 个目录均未命中 (${totalLatency}ms)"
+            !homeReachable -> "网络不可达或超时，共探测 ${evaluated.size} 个目录 (${totalLatency}ms)"
+            else -> "站点可达 (HTTP $homeHttpCode)，已并发探测 ${evaluated.size} 个目录均未返回影片 (${totalLatency}ms)"
+        }
+        appendLog("WARN", "SNIFF_DIR", "${siteName.ifBlank { extractHost(base) }} $failMsg")
+        return NativeSniffDirectoryResult(
+            ok = false,
+            message = failMsg,
+            candidates = mergedCandidates,
+            autoKeyword = probeKw,
+            latencyMs = totalLatency,
+            homepageReachable = homeReachable,
+            homepageHttpCode = homeHttpCode,
+            needsBrowserAuth = needsBrowserAuth,
+            trace = trace,
+        )
+    }
+
+    /**
+     * Pure-native fast parallel AppleCMS / MacCMS / SSR / HTML VOD search & category browse routed via ProxyRouter.
+     * - If a non-CMS search template is already cached, skips CMS guesses for instant results.
+     * - Probes CMS candidates in parallel (~3s) and preserves saved host cookies unless anti-bot HTML is confirmed.
      */
     fun searchVodCatalog(
         siteName: String,
@@ -6024,138 +6859,191 @@ class $className : MainAPI() {
     ): NativeVodSearchResult {
         val safePage = page.coerceAtLeast(1)
         val safeLimit = maxItems.coerceIn(6, 48)
+        val t0 = System.currentTimeMillis()
+        val deadlineMs = t0 + 12_500L
+        val origin = safeOriginOf(normalizeHttpUrlInput(rawBaseUrl))
+        val effectiveReferer = normalizeHomePageUrl(homePageUrl, origin).ifBlank { "$origin/" }
+
+        // Fast path: if site already sniffed a non-CMS HTML/SSR search template and has NO CMS endpoint, go straight to it!
+        val hasDirectHtmlTemplate = cachedCmsApiUrl.isBlank() &&
+            (customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{query}") || customSearchTemplate.contains("{keyword}"))
+        if (hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank()) {
+            val fastHtml = searchVodHtmlOrSsrFallback(
+                siteName = siteName,
+                rawBaseUrl = rawBaseUrl,
+                keyword = keyword,
+                useProxy = useProxy,
+                customSearchTemplate = customSearchTemplate,
+                homePageUrl = homePageUrl,
+                searchTemplateLocked = searchTemplateLocked,
+                dynamicPlayerEndpoint = dynamicPlayerEndpoint,
+                deadlineMs = deadlineMs,
+            )
+            if (fastHtml.ok) return fastHtml
+        }
+
         val candidates = buildVodSearchCandidates(rawBaseUrl, keyword, cachedCmsApiUrl, safePage, typeId)
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() && !hasDirectHtmlTemplate) {
             return NativeVodSearchResult(ok = false, message = "无效的站点地址")
         }
-        val t0 = System.currentTimeMillis()
-        val deadlineMs = t0 + 13_500L
         var lastErr = "未检测到兼容的 CMS JSON 接口"
 
-        for (endpoint in candidates) {
-            if (System.currentTimeMillis() > deadlineMs) break
-            var conn: HttpURLConnection? = null
+        // Probe CMS endpoints in parallel (max 3 threads, tight timeout so fallback starts within ~3.5s)
+        if (candidates.isNotEmpty()) {
+            val cmsPool = Executors.newFixedThreadPool(minOf(3, candidates.size))
+            val cmsWinner = java.util.concurrent.atomic.AtomicReference<NativeVodSearchResult?>(null)
+            val errLock = Any()
             try {
-                conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 3800
-                conn.readTimeout = 5200
-                conn.setRequestProperty("Accept", "application/json,text/plain,*/*")
-                conn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(endpoint))
-                val ephCookie = getEphemeralHostSessionCookie(endpoint)
-                if (ephCookie.isNotBlank()) {
-                    conn.setRequestProperty("Cookie", ephCookie)
+                val cmsFuts = candidates.map { endpoint ->
+                    cmsPool.submit(Callable {
+                        if (cmsWinner.get() != null || System.currentTimeMillis() > deadlineMs) return@Callable
+                        var conn: HttpURLConnection? = null
+                        try {
+                            conn = ProxyRouter.openConnection(URL(endpoint), useProxy)
+                            conn.requestMethod = "GET"
+                            conn.instanceFollowRedirects = true
+                            conn.connectTimeout = 2600
+                            conn.readTimeout = 3600
+                            applyBrowserSearchHeaders(
+                                conn = conn,
+                                targetUrl = endpoint,
+                                referer = effectiveReferer,
+                                acceptHeader = "application/json,text/plain,*/*",
+                            )
+                            val code = conn.responseCode
+                            if (code !in 200..299) {
+                                if (code == 403 || code == 503) {
+                                    val errBody = readErrorBodyBounded(conn)
+                                    if (looksLikeAntiBotBody(errBody)) {
+                                        markEphemeralHostSessionExpired(endpoint)
+                                        synchronized(errLock) { lastErr = "站点开启人机验证 (HTTP $code)" }
+                                    } else {
+                                        synchronized(errLock) { lastErr = "CMS 接口返回 HTTP $code" }
+                                    }
+                                } else {
+                                    synchronized(errLock) { lastErr = "CMS 接口返回 HTTP $code" }
+                                }
+                                return@Callable
+                            }
+                            val stream = conn.inputStream ?: return@Callable
+                            val body = readBoundedDecoded(stream, 1_500_000, conn.contentType).trim()
+                            if (body.startsWith("<")) {
+                                val xmlItems = parseCmsXmlVodItems(body, siteName, rawBaseUrl)
+                                if (xmlItems.isNotEmpty()) {
+                                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                                    appendLog("INFO", "CMS_XML", "${siteName.ifBlank { extractHost(rawBaseUrl) }} XML 命中 ${xmlItems.size} 部 (${latency}ms)")
+                                    cmsWinner.compareAndSet(
+                                        null,
+                                        NativeVodSearchResult(
+                                            ok = true,
+                                            message = "CMS-XML 找到 ${xmlItems.size} 部 · ${latency}ms",
+                                            endpointUrl = endpoint,
+                                            latencyMs = latency,
+                                            items = xmlItems,
+                                            page = safePage,
+                                            pageCount = 1,
+                                            total = xmlItems.size,
+                                        )
+                                    )
+                                } else {
+                                    synchronized(errLock) { lastErr = "接口返回非标准 XML/HTML" }
+                                }
+                                return@Callable
+                            }
+                            if (!body.startsWith("{")) {
+                                synchronized(errLock) { lastErr = "接口未返回 JSON 数据" }
+                                return@Callable
+                            }
+                            val root = JSONObject(body)
+                            val categories = parseVodCategories(root, siteName = siteName, mainUrl = rawBaseUrl)
+                            val resPage = root.optString("page", "$safePage").trim().toIntOrNull()?.coerceAtLeast(1) ?: safePage
+                            val resPageCount = root.optString("pagecount", "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
+                            val listArr = root.optJSONArray("list") ?: JSONArray()
+                            val limit = minOf(listArr.length(), safeLimit)
+                            val items = ArrayList<NativeVodSearchItem>(limit)
+                            for (i in 0 until limit) {
+                                val obj = listArr.optJSONObject(i) ?: continue
+                                val vodName = obj.optString("vod_name", "").trim()
+                                if (vodName.isEmpty()) continue
+                                val playLines = parseVodPlayLines(
+                                    obj.optString("vod_play_from", ""),
+                                    obj.optString("vod_play_url", ""),
+                                )
+                                val rawPlot = obj.optString("vod_content", "").ifBlank { obj.optString("vod_blurb", "") }
+                                val cleanPlot = stripHtmlTagsCompact(rawPlot, 600)
+                                val scoreStr = obj.optString("vod_douban_score", "")
+                                    .ifBlank { obj.optString("vod_score", "") }
+                                    .trim()
+                                    .takeIf { it.isNotEmpty() && it != "0" && it != "0.0" } ?: ""
+                                items.add(
+                                    NativeVodSearchItem(
+                                        id = obj.optString("vod_id", "$i"),
+                                        title = vodName,
+                                        posterUrl = resolveRelativeHttpUrl(rawBaseUrl, obj.optString("vod_pic", "").trim()),
+                                        remarks = obj.optString("vod_remarks", "").trim(),
+                                        typeName = obj.optString("type_name", "").trim(),
+                                        year = obj.optString("vod_year", "").trim(),
+                                        area = obj.optString("vod_area", "").trim(),
+                                        playLines = playLines,
+                                        sourceSiteName = siteName.ifBlank { extractHost(rawBaseUrl) },
+                                        sourceBaseUrl = rawBaseUrl,
+                                        score = scoreStr,
+                                        director = obj.optString("vod_director", "").trim(),
+                                        actors = obj.optString("vod_actor", "").trim(),
+                                        plot = cleanPlot,
+                                        detailUrl = "",
+                                        engineTag = "CMS",
+                                    )
+                                )
+                            }
+                            val resTotal = root.optString("total", "${items.size}").trim().toIntOrNull()?.coerceAtLeast(items.size) ?: items.size
+                            val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                            val msg = if (items.isEmpty()) {
+                                "未找到匹配影片"
+                            } else if (resPageCount > 1) {
+                                "第 $resPage/$resPageCount 页 · 本页 ${items.size} 部 · ${latency}ms"
+                            } else {
+                                "找到 ${items.size} 部 · ${latency}ms"
+                            }
+                            appendLog("INFO", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} p$resPage/${resPageCount} 命中 ${items.size} 部 (${latency}ms)")
+                            cmsWinner.compareAndSet(
+                                null,
+                                NativeVodSearchResult(
+                                    ok = true,
+                                    message = msg,
+                                    endpointUrl = endpoint,
+                                    latencyMs = latency,
+                                    items = items,
+                                    categories = categories,
+                                    page = resPage,
+                                    pageCount = resPageCount,
+                                    total = resTotal,
+                                )
+                            )
+                        } catch (t: Throwable) {
+                            synchronized(errLock) { lastErr = t.message?.take(60) ?: t.javaClass.simpleName }
+                        } finally {
+                            try { conn?.disconnect() } catch (_: Throwable) {}
+                        }
+                    })
                 }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    if (code == 403 || code == 503) {
-                        markEphemeralHostSessionExpired(endpoint)
-                        lastErr = "站点开启人机验证 (HTTP $code)"
-                        break
-                    }
-                    lastErr = "接口返回 HTTP $code"
-                    continue
+                val cmsBudget = minOf(4_500L, (deadlineMs - System.currentTimeMillis()).coerceAtLeast(800L))
+                val cmsEnd = System.currentTimeMillis() + cmsBudget
+                for (f in cmsFuts) {
+                    if (cmsWinner.get() != null) break
+                    val left = (cmsEnd - System.currentTimeMillis()).coerceAtLeast(100L)
+                    try { f.get(left, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
                 }
-                val stream = conn.inputStream ?: continue
-                val body = readBoundedDecoded(stream, 1_500_000, conn.contentType).trim()
-                if (body.startsWith("<")) {
-                    val xmlItems = parseCmsXmlVodItems(body, siteName, rawBaseUrl)
-                    if (xmlItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        appendLog("INFO", "CMS_XML", "${siteName.ifBlank { extractHost(rawBaseUrl) }} XML 命中 ${xmlItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = "CMS-XML 找到 ${xmlItems.size} 部 · ${latency}ms",
-                            endpointUrl = endpoint,
-                            latencyMs = latency,
-                            items = xmlItems,
-                            page = safePage,
-                            pageCount = 1,
-                            total = xmlItems.size,
-                        )
-                    }
-                    lastErr = "接口返回非标准 XML/HTML"
-                    continue
-                }
-                if (!body.startsWith("{")) {
-                    lastErr = "接口未返回 JSON 数据"
-                    continue
-                }
-                val root = JSONObject(body)
-                val categories = parseVodCategories(root, siteName = siteName, mainUrl = rawBaseUrl)
-                val resPage = root.optString("page", "$safePage").trim().toIntOrNull()?.coerceAtLeast(1) ?: safePage
-                val resPageCount = root.optString("pagecount", "1").trim().toIntOrNull()?.coerceAtLeast(1) ?: 1
-                val listArr = root.optJSONArray("list") ?: JSONArray()
-                val limit = minOf(listArr.length(), safeLimit)
-                val items = ArrayList<NativeVodSearchItem>(limit)
-                for (i in 0 until limit) {
-                    val obj = listArr.optJSONObject(i) ?: continue
-                    val vodName = obj.optString("vod_name", "").trim()
-                    if (vodName.isEmpty()) continue
-                    val playLines = parseVodPlayLines(
-                        obj.optString("vod_play_from", ""),
-                        obj.optString("vod_play_url", ""),
-                    )
-                    val rawPlot = obj.optString("vod_content", "").ifBlank { obj.optString("vod_blurb", "") }
-                    val cleanPlot = stripHtmlTagsCompact(rawPlot, 600)
-                    val scoreStr = obj.optString("vod_douban_score", "")
-                        .ifBlank { obj.optString("vod_score", "") }
-                        .trim()
-                        .takeIf { it.isNotEmpty() && it != "0" && it != "0.0" } ?: ""
-                    items.add(
-                        NativeVodSearchItem(
-                            id = obj.optString("vod_id", "$i"),
-                            title = vodName,
-                            posterUrl = resolveRelativeHttpUrl(rawBaseUrl, obj.optString("vod_pic", "").trim()),
-                            remarks = obj.optString("vod_remarks", "").trim(),
-                            typeName = obj.optString("type_name", "").trim(),
-                            year = obj.optString("vod_year", "").trim(),
-                            area = obj.optString("vod_area", "").trim(),
-                            playLines = playLines,
-                            sourceSiteName = siteName.ifBlank { extractHost(rawBaseUrl) },
-                            sourceBaseUrl = rawBaseUrl,
-                            score = scoreStr,
-                            director = obj.optString("vod_director", "").trim(),
-                            actors = obj.optString("vod_actor", "").trim(),
-                            plot = cleanPlot,
-                            detailUrl = "",
-                            engineTag = "CMS",
-                        )
-                    )
-                }
-                val resTotal = root.optString("total", "${items.size}").trim().toIntOrNull()?.coerceAtLeast(items.size) ?: items.size
-                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                val msg = if (items.isEmpty()) {
-                    "未找到匹配影片"
-                } else if (resPageCount > 1) {
-                    "第 $resPage/$resPageCount 页 · 本页 ${items.size} 部 · ${latency}ms"
-                } else {
-                    "找到 ${items.size} 部 · ${latency}ms"
-                }
-                appendLog("INFO", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} p$resPage/${resPageCount} 命中 ${items.size} 部 (${latency}ms)")
-                return NativeVodSearchResult(
-                    ok = true,
-                    message = msg,
-                    endpointUrl = endpoint,
-                    latencyMs = latency,
-                    items = items,
-                    categories = categories,
-                    page = resPage,
-                    pageCount = resPageCount,
-                    total = resTotal,
-                )
-            } catch (t: Throwable) {
-                lastErr = t.message?.take(80) ?: t.javaClass.simpleName
             } finally {
-                try {
-                    conn?.disconnect()
-                } catch (_: Throwable) {
-                }
+                cmsPool.shutdownNow()
             }
+            val hit = cmsWinner.get()
+            if (hit != null) return hit
         }
-        // Fallback: Non-CMS SSR Hydration & HTML rule search engine (Phase 31)
-        if (safePage == 1 && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
+
+        // Fallback: Non-CMS SSR Hydration & HTML rule search engine (parallel + homepage form sniff)
+        var fallbackMsg = ""
+        if (!hasDirectHtmlTemplate && safePage == 1 && typeId.isBlank() && System.currentTimeMillis() <= deadlineMs) {
             val htmlFallback = searchVodHtmlOrSsrFallback(
                 siteName = siteName,
                 rawBaseUrl = rawBaseUrl,
@@ -6170,11 +7058,13 @@ class $className : MainAPI() {
             if (htmlFallback.ok && (htmlFallback.items.isNotEmpty() || htmlFallback.searchTemplateUrl.isNotBlank() || htmlFallback.endpointUrl.isNotBlank())) {
                 return htmlFallback
             }
+            fallbackMsg = htmlFallback.message
         }
-        appendLog("WARN", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$lastErr")
+        val finalReason = fallbackMsg.ifBlank { lastErr }
+        appendLog("WARN", "CMS_VOD", "${siteName.ifBlank { extractHost(rawBaseUrl) }} 搜片失败：$finalReason")
         return NativeVodSearchResult(
             ok = false,
-            message = "搜片失败：$lastErr（已尝试 CMS/SSR/HTML 引擎，可点「打开浏览」嗅探）",
+            message = "搜片失败：$finalReason",
             latencyMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L),
         )
     }
@@ -8879,9 +9769,10 @@ class $className : MainAPI() {
             .findAll(html).forEach { m ->
                 found.add("${m.groupValues[1]}{query}${m.groupValues[2].ifBlank { ".html" }}")
             }
-        Regex("(\\/(?:vodsearch|vsearch|search|so)\\/(-{5,}\\.html))", RegexOption.IGNORE_CASE)
+        Regex("(\\/(?:vodsearch|vsearch|search|so)\\/)(-{5,}\\.html?)", RegexOption.IGNORE_CASE)
             .findAll(html).forEach { m ->
-                found.add(m.groupValues[1] + "?wd={query}")
+                found.add("${m.groupValues[1]}{query}${m.groupValues[2]}")
+                found.add("${m.groupValues[1]}${m.groupValues[2]}?wd={query}")
             }
         return found.toList()
     }
@@ -10248,8 +11139,9 @@ class $className : MainAPI() {
     }
 
     /**
-     * Non-CMS fallback search engine (Phase 31):
-     * Tries SSR Hydration (__NEXT_DATA__/JSON-LD/__INITIAL_STATE__) + HTML VOD card parsing.
+     * Non-CMS fallback search engine (Web-parity fast parallel upgrade):
+     * - If no custom search template is set, sniffs homepage <form>, <a>, and inline <script> routes first.
+     * - Probes candidate GET/POST search URLs in parallel (4 threads, fast timeouts) with full browser headers.
      */
     fun searchVodHtmlOrSsrFallback(
         siteName: String,
@@ -10260,339 +11152,250 @@ class $className : MainAPI() {
         homePageUrl: String = "",
         searchTemplateLocked: Boolean = false,
         dynamicPlayerEndpoint: String? = null,
-        deadlineMs: Long = System.currentTimeMillis() + 11_000L,
+        deadlineMs: Long = System.currentTimeMillis() + 10_000L,
     ): NativeVodSearchResult {
         val base = normalizeHttpUrlInput(rawBaseUrl)
         if (base.isEmpty()) return NativeVodSearchResult(ok = false, message = "无效站点地址")
-        val origin = try {
-            val u = URL(base)
-            val portPart = if (u.port > 0 && u.port != u.defaultPort) ":${u.port}" else ""
-            "${u.protocol}://${u.host}$portPart"
-        } catch (_: Throwable) {
-            base.trimEnd('/')
-        }
+        val origin = safeOriginOf(base)
         val effectiveHome = normalizeHomePageUrl(homePageUrl, origin).ifBlank { base }
         val cleanKw = keyword.trim()
         val encoded = Uri.encode(cleanKw)
-        val candidates = ArrayList<String>(6)
-        if (cleanKw.isNotEmpty()) {
-            val hasCustomTpl = customSearchTemplate.contains("{q}") || customSearchTemplate.contains("{keyword}") || customSearchTemplate.contains("{query}")
-            if (hasCustomTpl) {
-                val built = customSearchTemplate
-                    .replace("{q}", encoded)
-                    .replace("{keyword}", encoded)
-                    .replace("{query}", encoded)
-                val abs = resolveRelativeHttpUrl(origin, built)
-                if (abs.isNotEmpty()) candidates.add(abs)
-            }
-            if (!(searchTemplateLocked && hasCustomTpl)) {
-                candidates.add("$origin/vodsearch/-------------.html?wd=$encoded")
-                candidates.add("$origin/index.php/vod/search.html?wd=$encoded")
-                candidates.add("$origin/search.php?searchword=$encoded")
-                candidates.add("$origin/?s=$encoded")
-                if (effectiveHome != origin && effectiveHome != base) candidates.add(effectiveHome)
-            }
-        } else {
-            candidates.add(effectiveHome)
-            if (effectiveHome != base) candidates.add(base)
-        }
-
         val t0 = System.currentTimeMillis()
         var gateCookie = ""
         var sawSpaShell = false
+        var sawAntiBot = false
         var detectedLoginUrl: String? = null
         val discoveredDetailUrls = ArrayList<String>(16)
-        val discoveredJsSearch = ArrayList<Pair<String, String>>(6)
-        val hrefRe = Regex("href\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
 
-        fun templateForTarget(targetUrl: String): String {
-            return if (cleanKw.isNotEmpty() && encoded.isNotEmpty() && targetUrl.contains(encoded)) {
-                targetUrl.replace(encoded, "{query}")
-            } else {
-                ""
+        val candidates = ArrayList<SearchDirSpec>(12)
+        val seenSpecs = HashSet<String>()
+        fun addSpec(spec: SearchDirSpec) {
+            val clean = spec.template.trim()
+            if (clean.isEmpty() || clean.contains("{slug}")) return
+            val key = "${spec.method}:$clean"
+            if (seenSpecs.add(key)) candidates.add(spec.copy(template = clean))
+        }
+
+        val hasCustomTpl = customSearchTemplate.contains("{q}") ||
+            customSearchTemplate.contains("{keyword}") ||
+            customSearchTemplate.contains("{query}")
+        if (hasCustomTpl) {
+            addSpec(SearchDirSpec(customSearchTemplate.trim(), "GET", "html", "wd", "已存目录", "cached"))
+        }
+
+        // If no locked template, quickly sniff homepage HTML for real <form>/<a>/<script> search routes
+        if (cleanKw.isNotEmpty() && !(searchTemplateLocked && hasCustomTpl) && !hasCustomTpl && System.currentTimeMillis() < deadlineMs - 2_200L) {
+            var hc: HttpURLConnection? = null
+            try {
+                val c = ProxyRouter.openConnection(URL(effectiveHome), useProxy)
+                hc = c
+                c.requestMethod = "GET"
+                c.instanceFollowRedirects = true
+                c.connectTimeout = 2600
+                c.readTimeout = 3500
+                applyBrowserSearchHeaders(c, effectiveHome, "$origin/", "text/html,application/xhtml+xml,*/*")
+                if (c.responseCode in 200..299) {
+                    val hBody = readBoundedDecoded(c.inputStream ?: throw RuntimeException("empty"), 420_000, c.contentType)
+                    if (looksLikeAntiBotBody(hBody)) {
+                        sawAntiBot = true
+                        markEphemeralHostSessionExpired(effectiveHome)
+                    } else {
+                        val gate = extractJsCookieGate(hBody)
+                        if (!gate.isNullOrBlank()) gateCookie = gate
+                        if (isSpaShellHtml(hBody)) sawSpaShell = true
+                        val (sniffed, _) = extractHtmlSearchCandidatesWithScripts(hBody, effectiveHome)
+                        sniffed.take(5).forEach { addSpec(it) }
+                    }
+                } else if (c.responseCode == 403 || c.responseCode == 503) {
+                    val eb = readErrorBodyBounded(c)
+                    if (looksLikeAntiBotBody(eb)) {
+                        sawAntiBot = true
+                        markEphemeralHostSessionExpired(effectiveHome)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { hc?.disconnect() } catch (_: Throwable) {}
             }
         }
 
-        for (target in candidates) {
-            if (System.currentTimeMillis() > deadlineMs) break
-            var attempt = 0
-            while (attempt < 2) {
-                if (System.currentTimeMillis() > deadlineMs) break
-                attempt++
-                var conn: HttpURLConnection? = null
-                try {
-                    val activeConn = ProxyRouter.openConnection(URL(target), useProxy)
-                    conn = activeConn
-                    activeConn.requestMethod = "GET"
-                    activeConn.instanceFollowRedirects = true
-                    activeConn.connectTimeout = 3800
-                    activeConn.readTimeout = 5200
-                    activeConn.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(target))
-                    activeConn.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/json,*/*")
-                    val effectiveCookie = gateCookie.ifBlank { getEphemeralHostSessionCookie(target) }
-                    if (effectiveCookie.isNotBlank()) activeConn.setRequestProperty("Cookie", effectiveCookie)
-                    val respCode = activeConn.responseCode
-                    if (respCode !in 200..299) {
-                        if (respCode == 403 || respCode == 503) {
-                            markEphemeralHostSessionExpired(target)
-                        }
-                        break
-                    }
-                    var body = readBoundedDecoded(activeConn.inputStream ?: break, 600_000, activeConn.contentType)
-                    if (body.length < 20) break
-                    val finalUrl = activeConn.url?.toString() ?: target
+        if (cleanKw.isNotEmpty()) {
+            if (!(searchTemplateLocked && hasCustomTpl)) {
+                addSpec(SearchDirSpec("/vodsearch/{query}-------------.html", "GET", "html", "wd", "MacCMS伪静态", "preset"))
+                addSpec(SearchDirSpec("/index.php/vod/search.html?wd={query}", "GET", "html", "wd", "MacCMS动态", "preset"))
+                addSpec(SearchDirSpec("/search.html?wd={query}", "GET", "html", "wd", "search.html", "preset"))
+                addSpec(SearchDirSpec("/search?wd={query}", "GET", "html", "wd", "search?wd", "preset"))
+                addSpec(SearchDirSpec("/search?q={query}", "GET", "html", "q", "search?q", "preset"))
+                addSpec(SearchDirSpec("/search?keyword={query}", "GET", "html", "keyword", "search?keyword", "preset"))
+                addSpec(SearchDirSpec("/search.php?searchword={query}", "GET", "html", "searchword", "search.php", "preset"))
+                addSpec(SearchDirSpec("/?s={query}", "GET", "html", "s", "WP/?s=", "preset"))
+                addSpec(SearchDirSpec("/index.php/ajax/suggest?mid=1&wd={query}", "GET", "json", "wd", "联想AJAX", "preset"))
+            }
+        } else {
+            addSpec(SearchDirSpec(effectiveHome, "GET", "html", "wd", "首页", "preset"))
+        }
 
-                    // Auto-retry /api/proxy.php arithmetic captcha challenges
-                    if (target.contains("proxy.php", ignoreCase = true)) {
-                        val (retriedBody, solved) = retryProxySearchWithMathCaptcha(target, body, origin, useProxy, gateCookie)
-                        if (solved) body = retriedBody
-                    }
+        val activeQueue = candidates.take(10)
+        val pool = Executors.newFixedThreadPool(minOf(4, maxOf(1, activeQueue.size)))
+        val winner = java.util.concurrent.atomic.AtomicReference<NativeVodSearchResult?>(null)
+        val hrefRe = Regex("""href\s*=\s*['"]([^'"]+)['"]""", RegexOption.IGNORE_CASE)
 
-                    // 0. Proxy Aggregator JSON (/api/proxy.php?action=home / search) or generic nested JSON API
-                    val trimmedBody = body.trim()
-                    if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
+        try {
+            val futures = activeQueue.map { spec ->
+                pool.submit(Callable {
+                    if (winner.get() != null || System.currentTimeMillis() > deadlineMs) return@Callable
+                    val targetUrl = buildSearchRequestUrl(spec, origin, encoded)
+                    if (targetUrl.isEmpty()) return@Callable
+                    var attempt = 0
+                    while (attempt < 2 && winner.get() == null && System.currentTimeMillis() <= deadlineMs) {
+                        attempt++
+                        var conn: HttpURLConnection? = null
                         try {
-                            val parsedAny: Any = if (trimmedBody.startsWith("{")) JSONObject(trimmedBody) else JSONArray(trimmedBody)
-                            if (parsedAny is JSONObject && trimmedBody.contains("\"categories\"")) {
-                                val proxyItems = extractProxyAggregatorItems(parsedAny, origin, siteName)
-                                if (proxyItems.isNotEmpty()) {
-                                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                                    appendLog("INFO", "PROXY_VOD", "${siteName.ifBlank { extractHost(base) }} 聚合代理命中 ${proxyItems.size} 部 (${latency}ms)")
-                                    return NativeVodSearchResult(
-                                        ok = true,
-                                        message = "聚合代理命中 ${proxyItems.size} 部 · ${latency}ms",
-                                        endpointUrl = finalUrl,
-                                        latencyMs = latency,
-                                        items = proxyItems,
-                                        total = proxyItems.size,
-                                        searchTemplateUrl = templateForTarget(target),
-                                    )
+                            val activeConn = ProxyRouter.openConnection(URL(targetUrl), useProxy)
+                            conn = activeConn
+                            activeConn.requestMethod = spec.method
+                            activeConn.instanceFollowRedirects = true
+                            activeConn.connectTimeout = 2800
+                            activeConn.readTimeout = 3800
+                            applyBrowserSearchHeaders(
+                                conn = activeConn,
+                                targetUrl = targetUrl,
+                                referer = effectiveHome.ifBlank { "$origin/" },
+                                acceptHeader = "text/html,application/xhtml+xml,application/json,*/*",
+                                cookieOverride = gateCookie,
+                                isAjax = spec.template.contains("ajax/", ignoreCase = true),
+                            )
+                            if (spec.method == "POST") {
+                                activeConn.doOutput = true
+                                activeConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                                val postBody = "${spec.paramName}=$encoded&wd=$encoded&q=$encoded&keyword=$encoded"
+                                activeConn.outputStream.use { it.write(postBody.toByteArray(Charsets.UTF_8)) }
+                            }
+                            val respCode = activeConn.responseCode
+                            if (respCode !in 200..299) {
+                                if (respCode == 403 || respCode == 503) {
+                                    val eb = readErrorBodyBounded(activeConn)
+                                    if (looksLikeAntiBotBody(eb)) {
+                                        sawAntiBot = true
+                                        markEphemeralHostSessionExpired(targetUrl)
+                                    }
+                                }
+                                break
+                            }
+                            var body = readBoundedDecoded(activeConn.inputStream ?: break, 550_000, activeConn.contentType)
+                            if (body.length < 20) break
+                            val finalUrl = activeConn.url?.toString() ?: targetUrl
+                            if (looksLikeAntiBotBody(body)) {
+                                sawAntiBot = true
+                                markEphemeralHostSessionExpired(targetUrl)
+                                break
+                            }
+                            if (targetUrl.contains("proxy.php", ignoreCase = true)) {
+                                val (retriedBody, solved) = retryProxySearchWithMathCaptcha(targetUrl, body, origin, useProxy, gateCookie)
+                                if (solved) body = retriedBody
+                            }
+                            if (attempt == 1 && gateCookie.isEmpty()) {
+                                val gate = extractJsCookieGate(body)
+                                if (!gate.isNullOrBlank()) {
+                                    gateCookie = gate
+                                    continue
                                 }
                             }
-                            val genItems = extractItemsFromGenericJson(parsedAny, origin, siteName, cleanKw)
-                            if (genItems.isNotEmpty()) {
+                            if (isSpaShellHtml(body)) sawSpaShell = true
+                            if (detectedLoginUrl == null) {
+                                detectedLoginUrl = extractLoginUrlFromResponse(body, finalUrl, origin)
+                            }
+                            synchronized(discoveredDetailUrls) {
+                                if (discoveredDetailUrls.size < 24) {
+                                    hrefRe.findAll(body).take(30).forEach { hm ->
+                                        val u = hm.groupValues[1]
+                                        if (!isNonVideoCardUrl(u) && (
+                                                u.contains("/vod") || u.contains("/video") || u.contains("/movie") ||
+                                                u.contains("/detail") || u.contains("/drama") || isDynamicCodeSlugHref(u)
+                                            )
+                                        ) {
+                                            discoveredDetailUrls.add(u)
+                                        }
+                                    }
+                                }
+                            }
+                            val (items, engTag) = evaluateSearchCandidateResponse(
+                                spec = spec,
+                                finalUrl = finalUrl,
+                                body = body,
+                                origin = origin,
+                                siteName = siteName,
+                                keyword = cleanKw,
+                            )
+                            if (items.isNotEmpty()) {
                                 val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                                appendLog("INFO", "GEN_JSON", "${siteName.ifBlank { extractHost(base) }} 通用JSON命中 ${genItems.size} 部 (${latency}ms)")
-                                return NativeVodSearchResult(
-                                    ok = true,
-                                    message = "通用 JSON 命中 ${genItems.size} 部 · ${latency}ms",
-                                    endpointUrl = finalUrl,
-                                    latencyMs = latency,
-                                    items = genItems,
-                                    total = genItems.size,
-                                    searchTemplateUrl = templateForTarget(target),
+                                val fullTpl = if (cleanKw.isNotEmpty()) {
+                                    if (spec.template.startsWith("http", ignoreCase = true)) spec.template else "$origin${spec.template}"
+                                } else {
+                                    ""
+                                }
+                                appendLog("INFO", "${engTag}_VOD", "${siteName.ifBlank { extractHost(base) }} $engTag 命中 ${items.size} 部 (${latency}ms)")
+                                winner.compareAndSet(
+                                    null,
+                                    NativeVodSearchResult(
+                                        ok = true,
+                                        message = "$engTag 规则命中 ${items.size} 部 · ${latency}ms",
+                                        endpointUrl = if (engTag == "CMS" || engTag == "PROXY") finalUrl else "",
+                                        latencyMs = latency,
+                                        items = items,
+                                        total = items.size,
+                                        searchTemplateUrl = fullTpl,
+                                    )
                                 )
                             }
+                            break
                         } catch (_: Throwable) {
+                            break
+                        } finally {
+                            try { conn?.disconnect() } catch (_: Throwable) {}
                         }
                     }
-
-                    if (body.length < 120) break
-
-                    // Auto-unlock lightweight JS cookie gates once per candidate
-                    if (attempt == 1 && gateCookie.isEmpty()) {
-                        val gate = extractJsCookieGate(body)
-                        if (!gate.isNullOrBlank()) {
-                            gateCookie = gate
-                            appendLog("INFO", "COOKIE_GATE", "${extractHost(base)} 自动提取门禁 Cookie 重试")
-                            continue
-                        }
-                    }
-
-                    if (isSpaShellHtml(body)) sawSpaShell = true
-                    if (detectedLoginUrl == null) {
-                        detectedLoginUrl = extractLoginUrlFromResponse(body, finalUrl, origin)
-                    }
-                    if (discoveredDetailUrls.size < 30) {
-                        hrefRe.findAll(body).take(40).forEach { hm ->
-                            val u = hm.groupValues[1]
-                            if (!isNonVideoCardUrl(u) && (
-                                    u.contains("/vod") || u.contains("/video") || u.contains("/movie") ||
-                                    u.contains("/detail") || u.contains("/drama") || isDynamicCodeSlugHref(u)
-                                )
-                            ) {
-                                discoveredDetailUrls.add(u)
-                            }
-                        }
-                    }
-                    if (discoveredJsSearch.size < 4 && cleanKw.isNotEmpty()) {
-                        extractJsSearchCandidates(body, origin).take(4).forEach { cand ->
-                            if (discoveredJsSearch.none { it.first == cand.first && it.second == cand.second }) {
-                                discoveredJsSearch.add(cand)
-                            }
-                        }
-                    }
-
-                    // 1. SSR Hydration first
-                    val ssrItems = extractSsrHydrationVodItems(body, siteName, finalUrl, cleanKw)
-                    if (ssrItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        appendLog("INFO", "SSR_VOD", "${siteName.ifBlank { extractHost(base) }} SSR 命中 ${ssrItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = "SSR 水合命中 ${ssrItems.size} 部 · ${latency}ms",
-                            endpointUrl = "",
-                            latencyMs = latency,
-                            items = ssrItems,
-                            total = ssrItems.size,
-                            searchTemplateUrl = templateForTarget(target),
-                        )
-                    }
-
-                    // 2. HTML rule card parser
-                    val htmlItems = parseHtmlVodCards(body, siteName, finalUrl, cleanKw)
-                    if (htmlItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        appendLog("INFO", "HTML_VOD", "${siteName.ifBlank { extractHost(base) }} HTML 命中 ${htmlItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = "HTML 规则命中 ${htmlItems.size} 部 · ${latency}ms（点详情自动解析选集）",
-                            endpointUrl = "",
-                            latencyMs = latency,
-                            items = htmlItems,
-                            total = htmlItems.size,
-                            searchTemplateUrl = templateForTarget(target),
-                        )
-                    }
-
-                    // 3. Structured JSON-LD / og:video fallback
-                    val ldItems = extractStructuredVideoItems(body, finalUrl, siteName)
-                    if (ldItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        appendLog("INFO", "JSONLD_VOD", "${siteName.ifBlank { extractHost(base) }} 结构化命中 ${ldItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = "JSON-LD 命中 ${ldItems.size} 部 · ${latency}ms",
-                            endpointUrl = "",
-                            latencyMs = latency,
-                            items = ldItems,
-                            total = ldItems.size,
-                            searchTemplateUrl = templateForTarget(target),
-                        )
-                    }
-
-                    // 4. RSS / Atom / Sitemap XML feed fallback
-                    val xmlItems = extractItemsFromXmlFeed(body, finalUrl, siteName, cleanKw)
-                    if (xmlItems.isNotEmpty()) {
-                        val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                        appendLog("INFO", "XML_VOD", "${siteName.ifBlank { extractHost(base) }} XML/RSS 命中 ${xmlItems.size} 部 (${latency}ms)")
-                        return NativeVodSearchResult(
-                            ok = true,
-                            message = "RSS/XML 命中 ${xmlItems.size} 部 · ${latency}ms",
-                            endpointUrl = "",
-                            latencyMs = latency,
-                            items = xmlItems,
-                            total = xmlItems.size,
-                            searchTemplateUrl = templateForTarget(target),
-                        )
-                    }
-                    break
-                } catch (_: Throwable) {
-                    break
-                } finally {
-                    try { conn?.disconnect() } catch (_: Throwable) {}
-                }
+                })
             }
+            for (f in futures) {
+                if (winner.get() != null) break
+                val left = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(100L)
+                try { f.get(left, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
+            }
+        } finally {
+            pool.shutdownNow()
         }
 
-        if (cleanKw.isNotEmpty() && System.currentTimeMillis() <= deadlineMs) {
-            // 4b. Hidden JS AJAX search endpoints discovered from inline scripts
-            if (discoveredJsSearch.isNotEmpty()) {
-                for ((method, tpl) in discoveredJsSearch.take(2)) {
-                    if (System.currentTimeMillis() > deadlineMs) break
-                    val pathWithQuery = tpl.replace("{q}", encoded)
-                    val apiUrl = resolveRelativeHttpUrl(origin, pathWithQuery)
-                    if (apiUrl.isEmpty()) continue
-                    var jsConn: HttpURLConnection? = null
-                    try {
-                        val activeJs = ProxyRouter.openConnection(
-                            URL(if (method == "POST") apiUrl.substringBefore('?') else apiUrl),
-                            useProxy,
-                        )
-                        jsConn = activeJs
-                        activeJs.requestMethod = method
-                        activeJs.connectTimeout = 3800
-                        activeJs.readTimeout = 5000
-                        activeJs.setRequestProperty("User-Agent", getEphemeralHostSessionUserAgent(apiUrl))
-                        activeJs.setRequestProperty("Accept", "application/json,text/html,*/*")
-                        activeJs.setRequestProperty("X-Requested-With", "XMLHttpRequest")
-                        activeJs.setRequestProperty("Referer", "$origin/")
-                        val effCk = gateCookie.ifBlank { getEphemeralHostSessionCookie(apiUrl) }
-                        if (effCk.isNotBlank()) activeJs.setRequestProperty("Cookie", effCk)
-                        if (method == "POST") {
-                            activeJs.doOutput = true
-                            activeJs.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                            val postBody = apiUrl.substringAfter('?', "q=$encoded")
-                            activeJs.outputStream.use { it.write(postBody.toByteArray(Charsets.UTF_8)) }
-                        }
-                        if (activeJs.responseCode in 200..299) {
-                            val jsBody = readBoundedDecoded(activeJs.inputStream ?: continue, 450_000, activeJs.contentType).trim()
-                            val jsItems = if (jsBody.startsWith("{") && jsBody.contains("\"categories\"")) {
-                                extractProxyAggregatorItems(JSONObject(jsBody), origin, siteName)
-                            } else if (jsBody.startsWith("<") || jsBody.contains("<a ", ignoreCase = true)) {
-                                parseHtmlVodCards(jsBody, siteName, origin, cleanKw)
-                            } else {
-                                emptyList()
-                            }
-                            if (jsItems.isNotEmpty()) {
-                                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                                appendLog("INFO", "JS_SEARCH", "${siteName.ifBlank { extractHost(base) }} JS异步接口命中 ${jsItems.size} 部 (${latency}ms)")
-                                return NativeVodSearchResult(
-                                    ok = true,
-                                    message = "JS 接口命中 ${jsItems.size} 部 · ${latency}ms",
-                                    endpointUrl = apiUrl,
-                                    latencyMs = latency,
-                                    items = jsItems,
-                                    total = jsItems.size,
-                                    searchTemplateUrl = resolveRelativeHttpUrl(origin, tpl.replace("{q}", "{query}")),
-                                )
-                            }
-                        }
-                    } catch (_: Throwable) {
-                    } finally {
-                        try { jsConn?.disconnect() } catch (_: Throwable) {}
-                    }
-                }
-            }
+        val hit = winner.get()
+        if (hit != null) return hit
 
-            if (System.currentTimeMillis() <= deadlineMs) {
-                // 5. Active RSS feed probe fallback (/rss.xml, MacCMS page 2, /feed/)
-                val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
-                if (rssItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "RSS_PROBE", "${siteName.ifBlank { extractHost(base) }} 主动 RSS 命中 ${rssItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "RSS 源命中 ${rssItems.size} 部 · ${latency}ms",
-                        endpointUrl = "$origin/rss.xml",
-                        latencyMs = latency,
-                        items = rssItems,
-                        total = rssItems.size,
-                    )
-                }
+        if (cleanKw.isNotEmpty() && System.currentTimeMillis() <= deadlineMs - 500L) {
+            // Active RSS feed probe fallback
+            val rssItems = probeRssFeedSearch(cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
+            if (rssItems.isNotEmpty()) {
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                return NativeVodSearchResult(
+                    ok = true,
+                    message = "RSS 源命中 ${rssItems.size} 部 · ${latency}ms",
+                    endpointUrl = "$origin/rss.xml",
+                    latencyMs = latency,
+                    items = rssItems,
+                    total = rssItems.size,
+                )
             }
-
-            if (System.currentTimeMillis() <= deadlineMs) {
-                // 6. Direct Slug probe fallback from inferred detail URL pattern
-                val inferredIdPattern = inferDetailUrlPatternFromSamples(discoveredDetailUrls, origin)
-                if (!inferredIdPattern.isNullOrBlank()) {
-                    appendLog("INFO", "ID_PATTERN", "${extractHost(base)} 推导数字详情模板：$inferredIdPattern")
-                }
-                val slugPattern = inferSlugDetailPatternFromUrls(discoveredDetailUrls, origin)
-                    ?: "/video/{slug}.html"
-                val slugItems = probeDirectSlugSearch(slugPattern, cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
-                if (slugItems.isNotEmpty()) {
-                    val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
-                    appendLog("INFO", "SLUG_PROBE", "${siteName.ifBlank { extractHost(base) }} Slug 直达命中 ${slugItems.size} 部 (${latency}ms)")
-                    return NativeVodSearchResult(
-                        ok = true,
-                        message = "Slug 直达命中 ${slugItems.size} 部 · ${latency}ms",
-                        endpointUrl = origin,
-                        latencyMs = latency,
-                        items = slugItems,
-                        total = slugItems.size,
-                    )
-                }
+            // Direct Slug probe fallback
+            val slugPattern = inferSlugDetailPatternFromUrls(discoveredDetailUrls, origin) ?: "/video/{slug}.html"
+            val slugItems = probeDirectSlugSearch(slugPattern, cleanKw, origin, siteName, useProxy, gateCookie.ifBlank { getEphemeralHostSessionCookie(origin) })
+            if (slugItems.isNotEmpty()) {
+                val latency = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
+                return NativeVodSearchResult(
+                    ok = true,
+                    message = "Slug 直达命中 ${slugItems.size} 部 · ${latency}ms",
+                    endpointUrl = origin,
+                    latencyMs = latency,
+                    items = slugItems,
+                    total = slugItems.size,
+                )
             }
         }
 
@@ -10601,10 +11404,11 @@ class $className : MainAPI() {
             dynamicPlayerEndpoint = dynamicPlayerEndpoint,
         )
         val hint = when {
-            preferSilentSniff -> "HTML/SSR 未命中（检测到 SPA 空壳，建议直接走静默嗅探或内置浏览器抓取）"
+            sawAntiBot -> "站点触发人机验证，请点「内置浏览器」过验证保存 Cookie 后重试"
+            preferSilentSniff -> "检测到 SPA 空壳页面，建议走「内置浏览器」抓取或静默嗅探"
             !detectedLoginUrl.isNullOrBlank() -> "站点可能需要登录（登录页：$detectedLoginUrl）"
-            System.currentTimeMillis() > deadlineMs -> "搜索超时，建议先点击「打开」过站点验证或换用其它站点"
-            else -> "HTML/SSR 未命中结果"
+            System.currentTimeMillis() > deadlineMs -> "搜索超时，可点「内置浏览器」或切换其他站点"
+            else -> "已并发探测 ${activeQueue.size} 个目录均未命中结果"
         }
         return NativeVodSearchResult(ok = false, message = hint)
     }

@@ -861,6 +861,9 @@ internal fun NativeWebParityExtractorScreen(
     var searchKeyword by remember { mutableStateOf("") }
     var isSniffingDir by remember { mutableStateOf(false) }
     var sniffStatusMsg by remember { mutableStateOf<String?>(null) }
+    var sniffTone by remember { mutableStateOf("idle") } // "idle" | "loading" | "ok" | "warn" | "error"
+    var sniffNeedsAuth by remember { mutableStateOf(false) }
+    var sniffCandidates by remember { mutableStateOf<List<NativeSearchDirCandidate>>(emptyList()) }
     var isSearchingInline by remember { mutableStateOf(false) }
     var inlineSearchStatus by remember { mutableStateOf<String?>(null) }
     var inlineSearchResults by remember { mutableStateOf<List<NativeVodSearchItem>>(emptyList()) }
@@ -918,63 +921,83 @@ internal fun NativeWebParityExtractorScreen(
         }
         val wsId = activeWs?.id ?: return
         val useProxy = site.useProxy || snapshot.proxyConfig.enabled
-        val testKw = searchKeyword.trim().ifBlank { "a" }
+        val rawKw = searchKeyword.trim()
         isSniffingDir = true
-        sniffStatusMsg = "正在嗅探 ${site.name} 的搜索目录与 CMS 接口..."
+        sniffTone = "loading"
+        sniffNeedsAuth = false
+        sniffCandidates = emptyList()
+        sniffStatusMsg = "正在并发嗅探 ${site.name} 首页表单、脚本与 CMS 接口..."
         scope.launch {
             try {
                 val res = withContext(Dispatchers.IO) {
-                    NativeStore.searchVodCatalog(
+                    NativeStore.sniffSearchDirectories(
                         siteName = site.name,
                         rawBaseUrl = site.baseUrl,
-                        keyword = testKw,
+                        keyword = rawKw,
                         useProxy = useProxy,
                         cachedCmsApiUrl = site.cmsApiUrl,
                         customSearchTemplate = site.searchUrlTemplate,
                         homePageUrl = site.homePageUrl,
                         searchTemplateLocked = site.searchTemplateLocked,
-                        dynamicPlayerEndpoint = site.dynamicPlayerEndpoint.ifBlank { null },
-                        maxItems = 12,
+                        maxItems = 18,
                     )
                 }
+                sniffCandidates = res.candidates
+                sniffNeedsAuth = res.needsBrowserAuth
                 val discoveredPlayable = res.items.any { item ->
                     item.playLines.any { line -> line.hasDirectStream }
                 }
-                if (res.ok && (res.endpointUrl.isNotBlank() || res.searchTemplateUrl.isNotBlank() || res.items.isNotEmpty())) {
+                if (res.ok && (res.bestCmsApiUrl.isNotBlank() || res.bestSearchTemplate.isNotBlank() || res.items.isNotEmpty())) {
                     val updated = withContext(Dispatchers.IO) {
                         NativeStore.saveSiteSniffResult(
                             context = context,
                             workspaceId = wsId,
                             siteId = site.id,
-                            cmsApiUrl = res.endpointUrl,
-                            searchUrlTemplate = res.searchTemplateUrl,
+                            cmsApiUrl = res.bestCmsApiUrl,
+                            searchUrlTemplate = res.bestSearchTemplate,
                             playableVerified = discoveredPlayable,
                         )
                     }
                     onSnapshotMutated(updated)
                     val savedWhat = when {
-                        res.endpointUrl.isNotBlank() -> "CMS 接口已保存"
-                        res.searchTemplateUrl.isNotBlank() -> "搜索目录模板已保存"
-                        else -> "目录状态已保存"
+                        res.bestCmsApiUrl.isNotBlank() -> "CMS 接口已保存"
+                        res.bestSearchTemplate.isNotBlank() -> "搜索目录模板已保存"
+                        else -> "目录已验证"
                     }
-                    sniffStatusMsg = "目录嗅探成功：${res.message}（$savedWhat）"
+                    sniffTone = "ok"
+                    sniffStatusMsg = "嗅探成功：${res.message} · $savedWhat"
                     if (res.items.isNotEmpty()) {
                         inlineSearchResults = res.items
                         inlineSearchStatus = "${site.name} · ${res.message}"
                     }
                 } else {
-                    val probe = withContext(Dispatchers.IO) {
-                        NativeStore.probeSiteUrl(site.homePageUrl.ifBlank { site.baseUrl }, useProxy)
-                    }
-                    sniffStatusMsg = if (probe.ok) {
-                        "站点可达（HTTP ${probe.httpCode}），${res.message}，建议点击「打开网页」保存 Cookie 后再嗅探"
-                    } else {
-                        "嗅探未命中：${res.message}"
-                    }
+                    sniffTone = if (res.needsBrowserAuth || res.homepageReachable) "warn" else "error"
+                    sniffStatusMsg = res.message
                 }
             } finally {
                 isSniffingDir = false
             }
+        }
+    }
+
+    fun applySniffedCandidate(site: NativeSiteItem, cand: NativeSearchDirCandidate) {
+        val wsId = activeWs?.id ?: return
+        val isCms = cand.kind == "cms" || cand.engineTag == "CMS" || cand.engineTag == "XML"
+        scope.launch {
+            val updated = withContext(Dispatchers.IO) {
+                NativeStore.saveSiteSniffResult(
+                    context = context,
+                    workspaceId = wsId,
+                    siteId = site.id,
+                    cmsApiUrl = if (isCms) cand.template else "",
+                    searchUrlTemplate = if (isCms) "" else cand.template,
+                    playableVerified = false,
+                )
+            }
+            onSnapshotMutated(updated)
+            sniffTone = "ok"
+            sniffStatusMsg = "已切换目录：${cand.label.ifBlank { cand.engineTag }} · ${cand.template}"
+            Toast.makeText(context, "已保存选中的搜索目录", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1451,11 +1474,15 @@ internal fun NativeWebParityExtractorScreen(
                             )
                         }
 
-                        // Directory template / CMS endpoint summary line
+                        // Directory template / CMS endpoint summary line + Cookie readiness badge
+                        val hasSiteCookie = remember(selectedSite.baseUrl, selectedSite.homePageUrl, snapshot.workspaces) {
+                            val probeTarget = selectedSite.homePageUrl.ifBlank { selectedSite.baseUrl }
+                            probeTarget.isNotBlank() && NativeStore.getEphemeralHostSessionCookie(probeTarget).isNotBlank()
+                        }
                         val dirSummary = when {
                             selectedSite.cmsApiUrl.isNotBlank() -> "CMS 接口：${selectedSite.cmsApiUrl}"
                             selectedSite.searchUrlTemplate.isNotBlank() -> "搜索目录：${selectedSite.searchUrlTemplate}"
-                            else -> "搜索目录：待嗅探（点下方「自动嗅探目录」验证）"
+                            else -> "搜索目录：待嗅探（点下方「自动嗅探目录」并发检测）"
                         }
                         Surface(
                             color = StreamForgeLightColors.Slate50,
@@ -1463,15 +1490,31 @@ internal fun NativeWebParityExtractorScreen(
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = dirSummary,
-                                fontSize = 10.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = StreamForgeLightColors.Slate700,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = dirSummary,
+                                    fontSize = 10.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = StreamForgeLightColors.Slate700,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (hasSiteCookie) {
+                                    SmallTag(
+                                        text = "已存Cookie",
+                                        bg = StreamForgeLightColors.Emerald50,
+                                        fg = StreamForgeLightColors.Emerald700,
+                                        border = StreamForgeLightColors.Emerald200,
+                                    )
+                                }
+                            }
                         }
 
                         // Workbench action row: Sniff Directory, Open Site, Deep Debug, Modal Search
@@ -1489,7 +1532,18 @@ internal fun NativeWebParityExtractorScreen(
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(32.dp),
                             ) {
-                                Text(if (isSniffingDir) "嗅探目录中..." else "自动嗅探目录", fontSize = 11.sp)
+                                if (isSniffingDir) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 1.8.dp,
+                                        color = StreamForgeLightColors.White,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                } else {
+                                    Icon(StreamForgeIcons.Search, contentDescription = null, modifier = Modifier.size(12.5.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text(if (isSniffingDir) "并发嗅探中..." else "自动嗅探目录", fontSize = 11.sp)
                             }
                             OutlinedButton(
                                 enabled = selectedSite.baseUrl.isNotBlank(),
@@ -1499,6 +1553,8 @@ internal fun NativeWebParityExtractorScreen(
                                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                                 modifier = Modifier.height(32.dp),
                             ) {
+                                Icon(StreamForgeIcons.Globe, contentDescription = null, tint = StreamForgeLightColors.Blue700, modifier = Modifier.size(12.5.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text("内置浏览器", fontSize = 11.sp, color = StreamForgeLightColors.Blue700)
                             }
                             OutlinedButton(
@@ -1508,6 +1564,8 @@ internal fun NativeWebParityExtractorScreen(
                                 contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                                 modifier = Modifier.height(32.dp),
                             ) {
+                                Icon(StreamForgeIcons.Wrench, contentDescription = null, tint = StreamForgeLightColors.Slate700, modifier = Modifier.size(12.dp))
+                                Spacer(Modifier.width(4.dp))
                                 Text("深度调试", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
                             }
                             OutlinedButton(
@@ -1521,12 +1579,138 @@ internal fun NativeWebParityExtractorScreen(
                             }
                         }
 
+                        // Color-coded Sniff Status Banner + optional 1-tap browser verification CTA
                         if (!sniffStatusMsg.isNullOrBlank()) {
-                            Text(
-                                text = sniffStatusMsg.orEmpty(),
-                                fontSize = 11.sp,
-                                color = StreamForgeLightColors.Blue700,
-                            )
+                            val bannerBg = when (sniffTone) {
+                                "ok" -> StreamForgeLightColors.Emerald50
+                                "warn" -> StreamForgeLightColors.Amber50
+                                "error" -> StreamForgeLightColors.Rose50
+                                else -> StreamForgeLightColors.Blue50
+                            }
+                            val bannerBorder = when (sniffTone) {
+                                "ok" -> StreamForgeLightColors.Emerald200
+                                "warn" -> StreamForgeLightColors.Amber200
+                                "error" -> StreamForgeLightColors.Rose200
+                                else -> StreamForgeLightColors.Blue200
+                            }
+                            val bannerFg = when (sniffTone) {
+                                "ok" -> StreamForgeLightColors.Emerald700
+                                "warn" -> StreamForgeLightColors.Amber700
+                                "error" -> StreamForgeLightColors.Rose700
+                                else -> StreamForgeLightColors.Blue700
+                            }
+                            Surface(
+                                color = bannerBg,
+                                border = BorderStroke(1.dp, bannerBorder),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (sniffTone == "loading") {
+                                        CircularProgressIndicator(
+                                            strokeWidth = 1.8.dp,
+                                            color = bannerFg,
+                                            modifier = Modifier.size(12.dp),
+                                        )
+                                    } else if (sniffTone == "ok") {
+                                        Icon(StreamForgeIcons.CheckCircle, contentDescription = null, tint = bannerFg, modifier = Modifier.size(13.dp))
+                                    }
+                                    Text(
+                                        text = sniffStatusMsg.orEmpty(),
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                        color = bannerFg,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (sniffNeedsAuth && selectedSite.baseUrl.isNotBlank()) {
+                                        Surface(
+                                            color = StreamForgeLightColors.White,
+                                            border = BorderStroke(1.dp, bannerBorder),
+                                            shape = RoundedCornerShape(6.dp),
+                                            modifier = Modifier.clickable {
+                                                onOpenBrowser(selectedSite.homePageUrl.ifBlank { selectedSite.baseUrl })
+                                            },
+                                        ) {
+                                            Text(
+                                                text = "去验证",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = bannerFg,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Clickable Candidate Directory Pills (1-tap switch & persist)
+                        if (sniffCandidates.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "候选目录（点击切换并保存）",
+                                    fontSize = 10.sp,
+                                    color = StreamForgeLightColors.Slate500,
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    sniffCandidates.take(6).forEach { cand ->
+                                        val activeTpl = selectedSite.cmsApiUrl == cand.template || selectedSite.searchUrlTemplate == cand.template
+                                        val chipBg = when {
+                                            activeTpl -> StreamForgeLightColors.Blue50
+                                            cand.ok -> StreamForgeLightColors.Emerald50
+                                            else -> StreamForgeLightColors.Slate50
+                                        }
+                                        val chipBorder = when {
+                                            activeTpl -> StreamForgeLightColors.Blue600
+                                            cand.ok -> StreamForgeLightColors.Emerald200
+                                            else -> StreamForgeLightColors.Slate200
+                                        }
+                                        val chipFg = when {
+                                            activeTpl -> StreamForgeLightColors.Blue700
+                                            cand.ok -> StreamForgeLightColors.Emerald700
+                                            else -> StreamForgeLightColors.Slate600
+                                        }
+                                        val shortTag = buildString {
+                                            append(cand.engineTag.ifBlank { cand.label.ifBlank { "DIR" } }.take(8))
+                                            if (cand.ok) {
+                                                append(" · ").append(cand.itemCount).append("部")
+                                                if (cand.latencyMs > 0L) append(" ").append(cand.latencyMs).append("ms")
+                                            } else if (cand.httpCode > 0) {
+                                                append(" · ").append(cand.httpCode)
+                                            }
+                                        }
+                                        Surface(
+                                            color = chipBg,
+                                            border = BorderStroke(if (activeTpl) 1.2.dp else 1.dp, chipBorder),
+                                            shape = RoundedCornerShape(7.dp),
+                                            modifier = Modifier.clickable {
+                                                applySniffedCandidate(selectedSite, cand)
+                                            },
+                                        ) {
+                                            Text(
+                                                text = shortTag,
+                                                fontSize = 10.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = if (activeTpl || cand.ok) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = chipFg,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         HorizontalDivider(color = StreamForgeLightColors.Slate100)
@@ -1542,6 +1726,11 @@ internal fun NativeWebParityExtractorScreen(
                                 onValueChange = { searchKeyword = it },
                                 placeholder = "输入片名搜本站或全站...",
                                 leadingIcon = StreamForgeIcons.Search,
+                                onSearch = {
+                                    if (!isSearchingInline && searchKeyword.isNotBlank()) {
+                                        runInlineSearch("site")
+                                    }
+                                },
                                 modifier = Modifier.weight(1f),
                             )
                             Button(
@@ -1904,6 +2093,9 @@ internal fun NativeWebParityExtractorScreen(
                             .clickable {
                                 selectedSiteId = site.id
                                 sniffStatusMsg = null
+                                sniffTone = "idle"
+                                sniffNeedsAuth = false
+                                sniffCandidates = emptyList()
                             },
                     ) {
                         Row(

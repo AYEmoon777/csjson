@@ -41,6 +41,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -83,6 +85,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -9390,6 +9393,7 @@ internal fun CompactTextField(
     placeholder: String,
     leadingIcon: ImageVector,
     modifier: Modifier = Modifier,
+    onSearch: (() -> Unit)? = null,
 ) {
     Surface(
         color = StreamForgeLightColors.White,
@@ -9431,6 +9435,16 @@ internal fun CompactTextField(
                         fontSize = 12.sp,
                         color = StreamForgeLightColors.Slate900,
                     ),
+                    keyboardOptions = if (onSearch != null) {
+                        KeyboardOptions(imeAction = ImeAction.Search)
+                    } else {
+                        KeyboardOptions.Default
+                    },
+                    keyboardActions = if (onSearch != null) {
+                        KeyboardActions(onSearch = { onSearch() })
+                    } else {
+                        KeyboardActions.Default
+                    },
                     cursorBrush = SolidColor(StreamForgeLightColors.Blue600),
                     modifier = Modifier.fillMaxWidth(),
                 )
