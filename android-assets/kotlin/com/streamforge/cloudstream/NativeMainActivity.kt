@@ -13,10 +13,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -534,8 +536,8 @@ private fun NativeMainShell(
         val savedItem = snapshot.watchHistory.firstOrNull { it.key == s.historyKey }
         activePlaybackDurationMs = ((savedItem?.durationSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L)
         val headersObj = org.json.JSONObject().apply {
-            if (s.referer.isNotBlank()) put("Referer", s.referer)
-            if (s.origin.isNotBlank()) put("Origin", s.origin)
+            if (!s.preferNoReferer && s.referer.isNotBlank()) put("Referer", s.referer)
+            if (!s.preferNoReferer && s.origin.isNotBlank()) put("Origin", s.origin)
             if (s.userAgent.isNotBlank()) put("User-Agent", s.userAgent)
             if (s.cookie.isNotBlank()) put("Cookie", s.cookie)
         }
@@ -547,6 +549,7 @@ private fun NativeMainShell(
             putExtra(NativeComposePlayerActivity.EXTRA_PAGE_URL, s.pageUrl.ifBlank { s.detailUrl })
             putExtra(NativeComposePlayerActivity.EXTRA_USE_PROXY, s.useProxy)
             putExtra(NativeComposePlayerActivity.EXTRA_IS_HLS, s.isHls)
+            putExtra(NativeComposePlayerActivity.EXTRA_PREFER_NO_REFERER, s.preferNoReferer)
             if (s.playlistJson.isNotBlank()) {
                 putExtra(NativeComposePlayerActivity.EXTRA_PLAYLIST_JSON, s.playlistJson)
                 putExtra(NativeComposePlayerActivity.EXTRA_EPISODE_INDEX, s.episodeIndex)
@@ -670,6 +673,7 @@ private fun NativeMainShell(
                     originTabName = activeTab.name,
                     minimized = false,
                     enterNonce = System.currentTimeMillis(),
+                    preferNoReferer = preferNoReferer,
                 )
             }
         }
@@ -735,10 +739,15 @@ private fun NativeMainShell(
                             else -> s.streamType.uppercase()
                         }
                         val resTag = s.resolutionLabel.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+                        val sRef = s.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                        val sOrigin = s.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
                         NativeVodEpisode(
                             name = "线路${idx + 1} · $statusTag · $fmtTag$resTag",
                             url = s.url,
                             isHls = sIsHls,
+                            referer = sRef,
+                            origin = sOrigin,
+                            preferNoReferer = s.preferNoReferer,
                         )
                     }
                     NativeStore.buildPlayLinesJson(
@@ -754,10 +763,15 @@ private fun NativeMainShell(
                 val capturedPlaylistJson = if (orderedForPlayer.size >= 2) {
                     NativeStore.buildPlaylistJson(
                         orderedForPlayer.mapIndexed { idx, s ->
+                            val sRef = s.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                            val sOrigin = s.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
                             NativeVodEpisode(
                                 name = "线路${idx + 1}",
                                 url = s.url,
                                 isHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url),
+                                referer = sRef,
+                                origin = sOrigin,
+                                preferNoReferer = s.preferNoReferer,
                             )
                         }
                     )
@@ -830,7 +844,7 @@ private fun NativeMainShell(
         val effectivePageUrl = realPlayPageUrl.ifBlank { realDetailUrl }.ifBlank { item.sourceBaseUrl.trim() }
         val effectiveSiteUrl = item.sourceBaseUrl.trim()
 
-        if (NativeStore.isDirectMediaUrl(rawEpUrl)) {
+        if (NativeStore.isDirectMediaUrl(rawEpUrl) || NativeStore.isHlsStreamUrl(rawEpUrl)) {
             launchPlayerWithHistory(
                 title = item.title,
                 siteName = item.sourceSiteName,
@@ -850,26 +864,29 @@ private fun NativeMainShell(
                 plot = item.plot,
                 releaseDate = item.releaseDate,
                 score = item.score,
+                refererOverride = episode.referer,
+                originOverride = episode.origin,
+                preferNoReferer = episode.preferNoReferer,
             )
         } else {
             Toast.makeText(context, "正在自动解析播放流...", Toast.LENGTH_SHORT).show()
             scope.launch {
                 val resolved = withContext(Dispatchers.IO) {
-                    NativeStore.resolveEpisodeStreamUrl(
+                    NativeStore.resolveEpisodeStreamDetail(
                         epUrl = rawEpUrl,
-                        referer = realDetailUrl.ifBlank { effectiveSiteUrl },
+                        referer = episode.referer.ifBlank { realDetailUrl.ifBlank { effectiveSiteUrl } },
                         useProxy = useProxy,
                     )
                 }
-                if (resolved.isNotBlank() && NativeStore.isDirectMediaUrl(resolved)) {
+                if (resolved.url.isNotBlank() && (NativeStore.isDirectMediaUrl(resolved.url) || NativeStore.isHlsStreamUrl(resolved.url))) {
                     launchPlayerWithHistory(
                         title = item.title,
                         siteName = item.sourceSiteName,
                         pageUrl = effectivePageUrl,
-                        streamUrl = resolved,
+                        streamUrl = resolved.url,
                         posterUrl = item.posterUrl,
                         episodeLabel = episode.name,
-                        isHls = NativeStore.isHlsStreamUrl(resolved),
+                        isHls = NativeStore.isHlsStreamUrl(resolved.url),
                         useProxy = useProxy,
                         playlistJson = playlistJson,
                         episodeIndex = epIndex,
@@ -881,6 +898,9 @@ private fun NativeMainShell(
                         plot = item.plot,
                         releaseDate = item.releaseDate,
                         score = item.score,
+                        refererOverride = resolved.referer,
+                        originOverride = resolved.origin,
+                        preferNoReferer = resolved.preferNoReferer,
                     )
                 } else {
                     val recaptureTarget = rawEpUrl.ifBlank { effectivePageUrl }
@@ -920,16 +940,25 @@ private fun NativeMainShell(
                                             s.errorHint.isNotBlank() -> s.errorHint
                                             else -> "备用"
                                         }
+                                        val sRef = s.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                                        val sOrigin = s.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
                                         NativeVodEpisode(
                                             name = "线路${idx + 1} · $st · $fmt",
                                             url = s.url,
                                             isHls = sIsHls,
+                                            referer = sRef,
+                                            origin = sOrigin,
+                                            preferNoReferer = s.preferNoReferer,
                                         )
                                     }
                                     NativeStore.buildPlayLinesJson(
                                         listOf(NativeVodPlayLine(lineName = "捕获线路", episodes = altEps, hasDirectStream = true))
                                     )
                                 } else playLinesJson
+                                val pickedRef = picked.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                                val pickedOrigin = picked.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
+                                val pickedUa = picked.headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value.orEmpty().ifBlank { captured?.userAgent.orEmpty() }
+                                val pickedCk = picked.headers.entries.firstOrNull { it.key.equals("cookie", true) }?.value.orEmpty().ifBlank { captured?.cookies.orEmpty() }
                                 launchPlayerWithHistory(
                                     title = item.title,
                                     siteName = item.sourceSiteName,
@@ -949,6 +978,10 @@ private fun NativeMainShell(
                                     plot = item.plot,
                                     releaseDate = item.releaseDate,
                                     score = item.score,
+                                    refererOverride = pickedRef,
+                                    originOverride = pickedOrigin,
+                                    userAgentOverride = pickedUa,
+                                    cookieOverride = pickedCk,
                                     preferNoReferer = picked.preferNoReferer,
                                 )
                             }
@@ -1121,6 +1154,25 @@ private fun NativeMainShell(
             putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, true)
         }
         browserCaptureLauncher.launch(intent)
+    }
+
+    fun openHistoryPlayPage(item: NativeWatchHistoryItem) {
+        val page = item.pageUrl.trim()
+        val detail = item.detailUrl.trim()
+        val site = item.siteUrl.trim()
+        val target = when {
+            page.isNotBlank() && !NativeStore.isDirectMediaUrl(page) -> page
+            detail.isNotBlank() && !NativeStore.isDirectMediaUrl(detail) -> detail
+            page.isNotBlank() -> page
+            detail.isNotBlank() -> detail
+            site.isNotBlank() -> site
+            else -> ""
+        }
+        if (target.isNotBlank()) {
+            launchPlayableInAppBrowser(target)
+        } else {
+            Toast.makeText(context, "该历史记录暂无播放页地址", Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun resumeHistoryItem(item: NativeWatchHistoryItem, fromStart: Boolean = false, skipAutoSniff: Boolean = false) {
@@ -1538,6 +1590,7 @@ private fun NativeMainShell(
                     onConsumePrefilledUrl = { prefilledQuickUrl = null },
                     isProbingUrl = isProbingUrl,
                     onResumeHistory = { item -> resumeHistoryItem(item) },
+                    onOpenHistoryPlayPage = { item -> openHistoryPlayPage(item) },
                     onPlayNextHistoryEpisode = { item -> playNextHistoryEpisode(item) },
                     onSelectWorkspace = { wsId ->
                         scope.launch {
@@ -1658,6 +1711,7 @@ private fun NativeMainShell(
                     favorites = favorites,
                     favoriteKeySet = favoriteKeySet,
                     onResumeHistory = { item -> resumeHistoryItem(item) },
+                    onOpenHistoryPlayPage = { item -> openHistoryPlayPage(item) },
                     onPlayNextHistoryEpisode = { item -> playNextHistoryEpisode(item) },
                     onToggleHistoryFavorite = { item ->
                         scope.launch {
@@ -2278,6 +2332,9 @@ private fun NativeMainShell(
                 },
                 onSwitchHistoryItem = { nextItem ->
                     resumeHistoryItem(nextItem, fromStart = false)
+                },
+                onOpenHistoryPlayPage = { nextItem ->
+                    openHistoryPlayPage(nextItem)
                 },
                 onOpenLandscapeFullscreen = { curSession, curPosMs ->
                     openLandscapeComposePlayer(curSession, curPosMs)
@@ -4566,6 +4623,7 @@ private fun NativeMemoryAndHistoryScreen(
     favorites: List<NativeFavoriteItem>,
     favoriteKeySet: Set<String>,
     onResumeHistory: (NativeWatchHistoryItem) -> Unit,
+    onOpenHistoryPlayPage: (NativeWatchHistoryItem) -> Unit = {},
     onPlayNextHistoryEpisode: (NativeWatchHistoryItem) -> Unit,
     onToggleHistoryFavorite: (NativeWatchHistoryItem) -> Unit,
     onPlayFavorite: (NativeFavoriteItem) -> Unit,
@@ -5023,6 +5081,14 @@ private fun NativeMemoryAndHistoryScreen(
                         }
                     }
                 }
+                if (snapshot.watchHistory.isNotEmpty()) {
+                    Text(
+                        text = "提示：双击历史卡片直接打开原播放页 · 单击卡片或点「续播」进入顶格播放",
+                        fontSize = 10.sp,
+                        color = StreamForgeLightColors.Slate400,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                }
 
                 // Site source quick filter row
                 if (availableSites.isNotEmpty()) {
@@ -5324,6 +5390,7 @@ private fun NativeMemoryAndHistoryScreen(
                                         selectedHistoryKeys = if (isSelected) selectedHistoryKeys - item.key else selectedHistoryKeys + item.key
                                     },
                                     onResume = { onResumeHistory(item) },
+                                    onOpenPlayPage = { onOpenHistoryPlayPage(item) },
                                     onPlayNextEpisode = { onPlayNextHistoryEpisode(item) },
                                     onToggleFavorite = { onToggleHistoryFavorite(item) },
                                     onManage = { onManageHistory(item) },
@@ -5359,6 +5426,7 @@ private fun NativeMemoryAndHistoryScreen(
                                 }
                             },
                             onResume = { onResumeHistory(item) },
+                            onOpenPlayPage = { onOpenHistoryPlayPage(item) },
                             onPlayNextEpisode = { onPlayNextHistoryEpisode(item) },
                             onToggleFavorite = { onToggleHistoryFavorite(item) },
                             onManage = { onManageHistory(item) },
@@ -6075,6 +6143,7 @@ private fun NativeMemoryAndHistoryScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun WatchHistoryRowCard(
     item: NativeWatchHistoryItem,
@@ -6085,6 +6154,7 @@ private fun WatchHistoryRowCard(
     selected: Boolean = false,
     onToggleSelect: () -> Unit = {},
     onResume: () -> Unit,
+    onOpenPlayPage: () -> Unit = {},
     onPlayNextEpisode: () -> Unit = {},
     onToggleFavorite: () -> Unit = {},
     onManage: () -> Unit,
@@ -6137,9 +6207,14 @@ private fun WatchHistoryRowCard(
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable {
-                if (selectionMode) onToggleSelect() else onResume()
-            },
+            .combinedClickable(
+                onClick = {
+                    if (selectionMode) onToggleSelect() else onResume()
+                },
+                onDoubleClick = {
+                    if (selectionMode) onToggleSelect() else onOpenPlayPage()
+                },
+            ),
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
@@ -6414,11 +6489,26 @@ private fun WatchHistoryRowCard(
                             )
                         }
                     }
+                    Surface(
+                        color = StreamForgeLightColors.Slate100,
+                        border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.clickable { onOpenPlayPage() },
+                    ) {
+                        Text(
+                            text = "播放页",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = StreamForgeLightColors.Slate700,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                     Text(
                         text = if (item.streamUrl.isNotBlank()) "原生续播 ›" else "打开原页 ›",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         color = StreamForgeLightColors.Blue600,
+                        modifier = Modifier.clickable { onResume() },
                     )
                 }
             }

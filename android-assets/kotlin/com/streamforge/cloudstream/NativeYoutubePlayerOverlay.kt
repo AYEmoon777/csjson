@@ -141,6 +141,7 @@ data class NativeYoutubePlayerSession(
     val originTabName: String = "EXTRACTOR",
     val minimized: Boolean = false,
     val enterNonce: Long = System.currentTimeMillis(),
+    val preferNoReferer: Boolean = false,
 )
 
 /**
@@ -163,6 +164,7 @@ fun NativeYoutubePlayerOverlay(
     onPersistProgress: (historyKey: String, posMs: Long, durMs: Long, episodeLabel: String, streamUrl: String, isHls: Boolean) -> Unit,
     onUpdateTags: (String, List<String>) -> Unit,
     onSwitchHistoryItem: (NativeWatchHistoryItem) -> Unit,
+    onOpenHistoryPlayPage: (NativeWatchHistoryItem) -> Unit = {},
     onOpenLandscapeFullscreen: (NativeYoutubePlayerSession, Long) -> Unit,
     onOpenAsrSettings: () -> Unit,
     onOpenInBrowser: (String) -> Unit,
@@ -220,6 +222,9 @@ fun NativeYoutubePlayerOverlay(
     var retryStage by remember { mutableIntStateOf(0) }
     var activeForceHls by remember { mutableStateOf(false) }
     var activeStripReferer by remember { mutableStateOf(false) }
+    var activeForceLocalProxy by remember { mutableStateOf(false) }
+    var loadGeneration by remember { mutableIntStateOf(0) }
+    var overlayDisposed by remember { mutableStateOf(false) }
 
     // Lossless video slices, highlight preview reel, and multi-line episode resolving state
     var showSlicesSheet by remember { mutableStateOf(false) }
@@ -332,47 +337,35 @@ fun NativeYoutubePlayerOverlay(
         return error.message ?: error.errorCodeName
     }
 
+    fun isDisguisedHlsUrl(rawUrl: String): Boolean {
+        val low = rawUrl.trim().lowercase(Locale.US)
+        if (low.isEmpty()) return false
+        val path = low.substringBefore('?').substringBefore('#')
+        if (path.contains("f4splay.") || path.contains("/u/") || path.contains("/v/eyj") || Regex("/hls\\d*/").containsMatchIn(path)) {
+            return true
+        }
+        if (path.endsWith(".txt") && !path.endsWith(".vtt") && !path.endsWith(".srt")) {
+            return true
+        }
+        val hasKnownStdExt = path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") || path.endsWith(".flv")
+        return !hasKnownStdExt
+    }
+
     fun buildYoutubeMediaSource(
-        s: NativeYoutubePlayerSession,
-        stripReferer: Boolean,
-        forceHls: Boolean = false,
+        resolvedUrl: String,
+        likelyHls: Boolean,
+        usingLocalProxy: Boolean,
+        effectiveReferer: String,
+        effectiveOrigin: String,
+        effectiveUa: String,
+        effectiveCookie: String,
         allowChunkless: Boolean = true,
     ): MediaSource {
-        val cleanUrl = s.streamUrl.trim()
-        val effectiveReferer = if (stripReferer) "" else s.referer.trim()
-        val effectiveOrigin = if (stripReferer) "" else s.origin.trim()
-        val effectiveUa = s.userAgent.trim()
-        val effectiveCookie = s.cookie.trim()
-        val likelyHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
-
-        // IMPORTANT: LocalMediaProxy.register() is a progressive single-URL proxy and does NOT
-        // rewrite relative .ts segment URLs inside .m3u8 playlists. Pass Referer/Origin/Cookie/UA
-        // directly via DefaultHttpDataSource.Factory (exact proven pipeline of NativeComposePlayerActivity)
-        // and only tunnel progressive MP4 streams when SOCKS5 proxy is actively enabled.
-        val useProgressiveTunnel = !likelyHls && s.useProxy && ProxyRouter.isEnabled()
-        val finalUrl = if (useProgressiveTunnel) {
-            try {
-                LocalMediaProxy.getInstance().register(
-                    cleanUrl,
-                    effectiveReferer,
-                    effectiveOrigin,
-                    effectiveUa,
-                    effectiveCookie,
-                    true,
-                    "stream.mp4",
-                ).ifBlank { cleanUrl }
-            } catch (_: Throwable) {
-                cleanUrl
-            }
-        } else {
-            cleanUrl
-        }
-
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(12000)
-            .setReadTimeoutMs(18000)
-        if (!useProgressiveTunnel) {
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(22000)
+        if (!usingLocalProxy) {
             val hdrs = LinkedHashMap<String, String>()
             if (effectiveReferer.isNotBlank()) hdrs["Referer"] = effectiveReferer
             if (effectiveOrigin.isNotBlank()) hdrs["Origin"] = effectiveOrigin
@@ -384,7 +377,7 @@ fun NativeYoutubePlayerOverlay(
             if (hdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(hdrs)
         }
 
-        val itemBuilder = MediaItem.Builder().setUri(Uri.parse(finalUrl))
+        val itemBuilder = MediaItem.Builder().setUri(Uri.parse(resolvedUrl))
         if (likelyHls) {
             itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             return HlsMediaSource.Factory(httpFactory)
@@ -401,37 +394,102 @@ fun NativeYoutubePlayerOverlay(
         stripReferer: Boolean = false,
         forceHls: Boolean = false,
         allowChunkless: Boolean = true,
+        forceLocalProxy: Boolean = false,
         stage: Int = 0,
     ) {
+        val gen = ++loadGeneration
         playbackError = ""
         isBuffering = true
         retryStage = stage
         activeForceHls = forceHls
         activeStripReferer = stripReferer
+        activeForceLocalProxy = forceLocalProxy
         subtitleOriginal = ""
         subtitleTranslated = ""
         if (stage == 0) {
             durationMs = 0L
         }
-        try {
-            val effectiveHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(s.streamUrl)
-            val ms = buildYoutubeMediaSource(s, stripReferer, forceHls = effectiveHls, allowChunkless = allowChunkless)
-            exoPlayer.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
-            exoPlayer.volume = if (isMuted) 0f else 1f
-            exoPlayer.setMediaSource(ms)
-            if (s.startPositionMs > 0L) {
-                exoPlayer.seekTo(s.startPositionMs)
-                positionMs = s.startPositionMs
-            } else {
-                positionMs = 0L
-            }
-            exoPlayer.playWhenReady = true
-            exoPlayer.prepare()
-            subtitleEngine.onSeek()
-        } catch (t: Throwable) {
-            playbackError = t.message ?: "播放器加载失败"
+        val cleanUrl = s.streamUrl.trim()
+        if (cleanUrl.isEmpty()) {
+            playbackError = "播放失败：无效的视频地址"
             isBuffering = false
+            return
+        }
+        val effectiveStripRef = stripReferer || s.preferNoReferer
+        val effectiveReferer = if (effectiveStripRef) "" else s.referer.trim()
+        val effectiveOrigin = if (effectiveStripRef) "" else s.origin.trim()
+        val effectiveUa = s.userAgent.trim()
+        val effectiveCookie = s.cookie.trim()
+        val effectiveHls = forceHls || s.isHls || NativeStore.isHlsStreamUrl(cleanUrl)
+        val useUpstreamSocks = s.useProxy && ProxyRouter.isEnabled()
+        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || isDisguisedHlsUrl(cleanUrl))
+        val useProgressiveLoopback = !effectiveHls && useUpstreamSocks
+        val usingLocalProxy = useHlsLoopback || useProgressiveLoopback
+
+        scope.launch {
+            val resolvedUrl = withContext(Dispatchers.IO) {
+                if (useHlsLoopback) {
+                    try {
+                        LocalMediaProxy.getInstance().registerHls(
+                            cleanUrl,
+                            effectiveReferer,
+                            effectiveOrigin,
+                            effectiveUa,
+                            effectiveCookie,
+                            useUpstreamSocks,
+                            s.pageUrl,
+                            effectiveStripRef,
+                        ).ifBlank { cleanUrl }
+                    } catch (_: Throwable) {
+                        cleanUrl
+                    }
+                } else if (useProgressiveLoopback) {
+                    try {
+                        LocalMediaProxy.getInstance().register(
+                            cleanUrl,
+                            effectiveReferer,
+                            effectiveOrigin,
+                            effectiveUa,
+                            effectiveCookie,
+                            true,
+                            "stream.mp4",
+                        ).ifBlank { cleanUrl }
+                    } catch (_: Throwable) {
+                        cleanUrl
+                    }
+                } else {
+                    cleanUrl
+                }
+            }
+            if (overlayDisposed || gen != loadGeneration) return@launch
+            try {
+                val ms = buildYoutubeMediaSource(
+                    resolvedUrl = resolvedUrl,
+                    likelyHls = effectiveHls,
+                    usingLocalProxy = usingLocalProxy && resolvedUrl != cleanUrl,
+                    effectiveReferer = effectiveReferer,
+                    effectiveOrigin = effectiveOrigin,
+                    effectiveUa = effectiveUa,
+                    effectiveCookie = effectiveCookie,
+                    allowChunkless = allowChunkless,
+                )
+                exoPlayer.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+                exoPlayer.setPlaybackSpeed(currentPlaybackSpeed.coerceIn(0.5f, 2.0f))
+                exoPlayer.volume = if (isMuted) 0f else 1f
+                exoPlayer.setMediaSource(ms)
+                if (s.startPositionMs > 0L) {
+                    exoPlayer.seekTo(s.startPositionMs)
+                    positionMs = s.startPositionMs
+                } else {
+                    positionMs = 0L
+                }
+                exoPlayer.playWhenReady = true
+                exoPlayer.prepare()
+                subtitleEngine.onSeek()
+            } catch (t: Throwable) {
+                playbackError = t.message ?: "播放器加载失败"
+                isBuffering = false
+            }
         }
     }
 
@@ -445,7 +503,14 @@ fun NativeYoutubePlayerOverlay(
             subtitleEngine.setEnabled(subtitleEnabled)
         } catch (_: Throwable) {
         }
-        loadSessionIntoPlayer(session, stripReferer = false, forceHls = false, allowChunkless = true, stage = 0)
+        loadSessionIntoPlayer(
+            session,
+            stripReferer = session.preferNoReferer,
+            forceHls = false,
+            allowChunkless = true,
+            forceLocalProxy = false,
+            stage = 0,
+        )
     }
 
     // Sync external minimized requests (e.g. switching tabs auto-minimizes to mini window)
@@ -514,35 +579,38 @@ fun NativeYoutubePlayerOverlay(
                 val curHls = activeForceHls || latestSession.isHls || NativeStore.isHlsStreamUrl(latestSession.streamUrl)
                 val hasRefOrOrigin = latestSession.referer.isNotBlank() || latestSession.origin.isNotBlank()
                 when {
-                    // Stage 1: If non-HLS failed, retry forcing HLS MIME (handles disguised playlist.txt / /u/... streams)
-                    retryStage < 1 && !curHls -> {
+                    // Stage 1: If non-HLS failed or HLS not yet routed via LocalMediaProxy.registerHls (supports 7-mode Referer ladder + disguised PNG/BMP TS unwrapping)
+                    retryStage < 1 && (!curHls || !activeForceLocalProxy) -> {
                         loadSessionIntoPlayer(
                             latestSession,
                             stripReferer = activeStripReferer,
                             forceHls = true,
-                            allowChunkless = true,
+                            allowChunkless = false,
+                            forceLocalProxy = true,
                             stage = 1,
                         )
                         return
                     }
-                    // Stage 2: Retry stripping Referer/Origin (fixes anti-hotlink 403 / Origin rejection)
+                    // Stage 2: Retry stripping Referer/Origin via LocalMediaProxy (fixes anti-hotlink 403 / Origin rejection)
                     retryStage < 2 && hasRefOrOrigin && !activeStripReferer -> {
                         loadSessionIntoPlayer(
                             latestSession,
                             stripReferer = true,
-                            forceHls = activeForceHls,
-                            allowChunkless = true,
+                            forceHls = curHls || !latestSession.streamUrl.contains(".mp4", ignoreCase = true),
+                            allowChunkless = false,
+                            forceLocalProxy = true,
                             stage = 2,
                         )
                         return
                     }
-                    // Stage 3: Retry HLS with chunkless preparation disabled (handles disguised segments)
-                    retryStage < 3 && (curHls || !latestSession.streamUrl.contains(".mp4", ignoreCase = true)) -> {
+                    // Stage 3: Final retry forcing HLS with chunkless preparation disabled via LocalMediaProxy
+                    retryStage < 3 && !latestSession.streamUrl.contains(".mp4", ignoreCase = true) -> {
                         loadSessionIntoPlayer(
                             latestSession,
                             stripReferer = hasRefOrOrigin,
                             forceHls = true,
                             allowChunkless = false,
+                            forceLocalProxy = true,
                             stage = 3,
                         )
                         return
@@ -554,6 +622,7 @@ fun NativeYoutubePlayerOverlay(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            overlayDisposed = true
             try {
                 val pos = max(0L, exoPlayer.currentPosition)
                 val dur = max(0L, exoPlayer.duration)
@@ -885,6 +954,12 @@ fun NativeYoutubePlayerOverlay(
                         onSelectItem = { nextItem ->
                             if (sheetInteractive) onSwitchHistoryItem(nextItem)
                         },
+                        onOpenPlayPage = { nextItem ->
+                            if (sheetInteractive) {
+                                animateYoutubeTo(1f)
+                                onOpenHistoryPlayPage(nextItem)
+                            }
+                        },
                         onOpenInBrowser = onOpenInBrowser,
                         modifier = Modifier.weight(1f),
                     )
@@ -942,8 +1017,9 @@ fun NativeYoutubePlayerOverlay(
                             val cleanUrl = epUrl.trim()
                             if (cleanUrl.isEmpty() || resolvingEpUrl.isNotEmpty()) return@NativeDockedVideoDetailDrawer
                             val nextPlaylistJson = NativeStore.buildPlaylistJson(lineEps)
-                            val switchWithResolvedUrl: (String, String) -> Unit = { directUrl, pageRef ->
-                                val nextIsHls = (lineEps.getOrNull(epIdx)?.isHls == true) ||
+                            val targetEp = lineEps.getOrNull(epIdx)
+                            val switchWithResolvedUrl: (String, String, String, String, Boolean) -> Unit = { directUrl, pageRef, epRef, epOrig, epNoRef ->
+                                val nextIsHls = (targetEp?.isHls == true) ||
                                     NativeStore.isHlsStreamUrl(directUrl) ||
                                     epName.contains("HLS", ignoreCase = true)
                                 val base = session.baseTitle.ifBlank { session.title }
@@ -969,9 +1045,20 @@ fun NativeYoutubePlayerOverlay(
                                         )
                                     }
                                 }
+                                val nextPageRef = pageRef.ifBlank { session.pageUrl }
+                                val bestHeaders = NativeStore.resolveBestBrowserStreamHeaders(
+                                    streamUrl = directUrl,
+                                    rawReferer = epRef.ifBlank { session.referer },
+                                    rawOrigin = epOrig.ifBlank { session.origin },
+                                    pageUrl = nextPageRef.ifBlank { session.detailUrl },
+                                    userAgent = session.userAgent,
+                                )
                                 val updated = session.copy(
                                     streamUrl = directUrl,
-                                    pageUrl = pageRef.ifBlank { session.pageUrl },
+                                    pageUrl = nextPageRef,
+                                    referer = if (epNoRef) "" else bestHeaders["Referer"].orEmpty(),
+                                    origin = if (epNoRef) "" else bestHeaders["Origin"].orEmpty(),
+                                    preferNoReferer = epNoRef,
                                     title = "$base · $epName",
                                     episodeLabel = epName,
                                     playlistJson = nextPlaylistJson,
@@ -986,23 +1073,36 @@ fun NativeYoutubePlayerOverlay(
                                 onUpdateSession(updated)
                             }
                             val isCapturedDirect = nextLineName.startsWith("捕获线路") ||
-                                lineEps.getOrNull(epIdx)?.isHls == true ||
+                                targetEp?.isHls == true ||
                                 lineEps.any { it.isHls || NativeStore.isDirectMediaUrl(it.url) }
-                            if (NativeStore.isDirectMediaUrl(cleanUrl) || isCapturedDirect) {
-                                switchWithResolvedUrl(cleanUrl, session.pageUrl)
+                            if (NativeStore.isDirectMediaUrl(cleanUrl) || NativeStore.isHlsStreamUrl(cleanUrl) || isCapturedDirect) {
+                                switchWithResolvedUrl(
+                                    cleanUrl,
+                                    session.pageUrl,
+                                    targetEp?.referer.orEmpty(),
+                                    targetEp?.origin.orEmpty(),
+                                    targetEp?.preferNoReferer ?: false,
+                                )
                             } else {
                                 resolvingEpUrl = cleanUrl
                                 scope.launch {
                                     val resolved = withContext(Dispatchers.IO) {
-                                        NativeStore.resolveEpisodeStreamUrl(
+                                        NativeStore.resolveEpisodeStreamDetail(
                                             epUrl = cleanUrl,
-                                            referer = session.detailUrl.ifBlank { session.pageUrl },
+                                            referer = targetEp?.referer?.ifBlank { session.detailUrl.ifBlank { session.pageUrl } }
+                                                ?: session.detailUrl.ifBlank { session.pageUrl },
                                             useProxy = session.useProxy,
                                         )
                                     }
                                     resolvingEpUrl = ""
-                                    if (resolved.isNotBlank() && NativeStore.isDirectMediaUrl(resolved)) {
-                                        switchWithResolvedUrl(resolved, cleanUrl)
+                                    if (resolved.url.isNotBlank() && (NativeStore.isDirectMediaUrl(resolved.url) || NativeStore.isHlsStreamUrl(resolved.url))) {
+                                        switchWithResolvedUrl(
+                                            resolved.url,
+                                            cleanUrl,
+                                            resolved.referer,
+                                            resolved.origin,
+                                            resolved.preferNoReferer,
+                                        )
                                     } else {
                                         Toast.makeText(context, "未发现直链，已转浏览器打开该集", Toast.LENGTH_SHORT).show()
                                         detailDrawerOpen = false

@@ -199,6 +199,16 @@ data class NativeVodEpisode(
     val name: String,
     val url: String,
     val isHls: Boolean,
+    val referer: String = "",
+    val origin: String = "",
+    val preferNoReferer: Boolean = false,
+)
+
+data class NativeResolvedEpisodeStream(
+    val url: String,
+    val referer: String = "",
+    val origin: String = "",
+    val preferNoReferer: Boolean = false,
 )
 
 data class NativeVodPlayLine(
@@ -2111,10 +2121,14 @@ object NativeStore {
             "(?:url\\s*:\\s*|fetch\\s*\\(\\s*|\\$\\.?(?:post|ajax|get)\\s*\\(\\s*|(?:var|let|const)\\s+[a-zA-Z0-9_]*(?:url|api|endpoint)[a-zA-Z0-9_]*\\s*=\\s*|data-(?:url|api|endpoint)\\s*=\\s*)['\"](\\/(?:ajax|api|player)\\/(?:v\\d+\\/)?(?:(?:get|new|load|fetch|show|switch|v\\d+)[_-]?)?(?:player|play|episode|episodes|server|servers|source|sources|video|embed|stream|link|links)[a-z0-9/_-]*)['\"]",
             RegexOption.IGNORE_CASE,
         )
-        val endpointMatch = endpointRe.find(combined) ?: return null
+        val secondaryEndpointRe = Regex(
+            "(?:url\\s*:\\s*|fetch\\s*\\(\\s*|\\$\\.?(?:post|ajax|get)\\s*\\(\\s*)['\"](\\/[^'\"\\s?#]*(?:ajax|player|server|source|embed|stream)[^'\"\\s?#]*)(?<!\\.js)(?<!\\.css)(?<!\\.png)['\"]",
+            RegexOption.IGNORE_CASE,
+        )
+        val endpointMatch = endpointRe.find(combined) ?: secondaryEndpointRe.find(combined) ?: return null
         val endpoint = endpointMatch.groupValues[1]
-        val start = (endpointMatch.range.first - 200).coerceAtLeast(0)
-        val end = (endpointMatch.range.first + 900).coerceAtMost(combined.length)
+        val start = (endpointMatch.range.first - 250).coerceAtLeast(0)
+        val end = (endpointMatch.range.first + 1100).coerceAtMost(combined.length)
         val ctx = combined.substring(start, end)
         val method = if (Regex("\\b(?:type|method)\\s*:\\s*['\"]GET['\"]", RegexOption.IGNORE_CASE).containsMatchIn(ctx)) "GET" else "POST"
         val tokenParamMatch =
@@ -2125,6 +2139,16 @@ object NativeStore {
             ?: htmlTokenVarMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         val tokenParam = tokenParamMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
             ?: if (tokenVar != null) "pt" else null
+        val needsCsrfHeader = Regex("X-CSRF-TOKEN", RegexOption.IGNORE_CASE).containsMatchIn(combined)
+        val csrfMetaToken = Regex("<meta[^>]+name\\s*=\\s*['\"]csrf-token['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+            .find(detailHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        val extraParamParts = LinkedHashSet<String>()
+        Regex("\\b(ab|adblock)\\s*:\\s*(['\"]?[01]['\"]?)", RegexOption.IGNORE_CASE).findAll(ctx).take(3).forEach { m ->
+            val k = m.groupValues[1]
+            val v = m.groupValues[2].trim('"', '\'')
+            extraParamParts.add("${Uri.encode(k)}=${Uri.encode(v)}")
+        }
+        val extraParams = extraParamParts.joinToString("&")
         val usesXor = Regex("xorDecrypt|charCodeAt\\s*\\([^)]+\\)\\s*\\^", RegexOption.IGNORE_CASE).containsMatchIn(combined) &&
             Regex("atob\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(combined)
         val usesBase64 = !usesXor && Regex("atob\\s*\\(", RegexOption.IGNORE_CASE).containsMatchIn(ctx)
@@ -2166,6 +2190,9 @@ object NativeStore {
             put("episodeParam", episodeParam)
             put("filmIdAttr", filmIdAttr)
             put("episodeAttr", episodeAttr)
+            if (needsCsrfHeader) put("needsCsrfHeader", true)
+            if (csrfMetaToken.isNotEmpty()) put("csrfToken", csrfMetaToken)
+            if (extraParams.isNotEmpty()) put("extraParams", extraParams)
             if (tokenVar != null) put("tokenVar", tokenVar)
             if (tokenParam != null) put("tokenParam", tokenParam)
             if (keyVar != null) put("keyVar", keyVar)
@@ -2344,6 +2371,9 @@ object NativeStore {
                             put("name", ep.name)
                             put("url", ep.url)
                             put("isHls", ep.isHls)
+                            if (ep.referer.isNotBlank()) put("referer", ep.referer)
+                            if (ep.origin.isNotBlank()) put("origin", ep.origin)
+                            if (ep.preferNoReferer) put("preferNoReferer", true)
                         }
                     )
                 }
@@ -2384,6 +2414,9 @@ object NativeStore {
                             name = eo.optString("name", "第${j + 1}集").ifBlank { "第${j + 1}集" },
                             url = u,
                             isHls = eo.optBoolean("isHls", isHlsStreamUrl(u)),
+                            referer = eo.optString("referer", "").trim(),
+                            origin = eo.optString("origin", "").trim(),
+                            preferNoReferer = eo.optBoolean("preferNoReferer", false),
                         )
                     )
                 }
@@ -3450,6 +3483,9 @@ object NativeStore {
                 .put("name", ep.name)
                 .put("url", ep.url)
                 .put("isHls", ep.isHls)
+            if (ep.referer.isNotBlank()) obj.put("referer", ep.referer)
+            if (ep.origin.isNotBlank()) obj.put("origin", ep.origin)
+            if (ep.preferNoReferer) obj.put("preferNoReferer", true)
             val entry = obj.toString()
             if (approxBytes + entry.length + 1 > 96_000) break
             arr.put(obj)
@@ -12464,12 +12500,42 @@ class $className : MainAPI() {
                     )
                 }
                 newLines.add(0, NativeVodPlayLine("自动解密直链", eps, hasDirectStream = true))
-            } else if (allowWebViewRelay && newLines.isEmpty()) {
-                val dynCfg = detectDynamicPlayerConfig(html)
+            } else if (allowWebViewRelay && newLines.none { it.hasDirectStream }) {
+                val extraScriptText = fetchExternalPlayerScriptsForDetail(html, finalUrl, useProxy)
+                val dynCfg = detectDynamicPlayerConfig(html, extraScriptText)
                 if (dynCfg != null) {
-                    val dynEps = executeDynamicPlayerConfig(html, finalUrl, dynCfg, useProxy)
+                    val dynEps = executeDynamicPlayerConfig(
+                        detailHtml = html,
+                        pageUrl = finalUrl,
+                        dynCfg = dynCfg,
+                        useProxy = useProxy,
+                        extraScriptText = extraScriptText,
+                    )
                     if (dynEps.isNotEmpty()) {
                         newLines.add(0, NativeVodPlayLine("动态接口解密直链", dynEps, hasDirectStream = true))
+                    }
+                }
+                if (newLines.none { it.hasDirectStream }) {
+                    val embedUrls = extractCandidateEmbedUrlsFromHtml(html, finalUrl).take(3)
+                    val embedEps = ArrayList<NativeVodEpisode>(3)
+                    val seenEmbedStreams = HashSet<String>()
+                    for ((eIdx, embUrl) in embedUrls.withIndex()) {
+                        val resolved = resolveEmbedIframeToDirectStream(embUrl, finalUrl, useProxy, hop = 0)
+                        if (resolved != null && resolved.url.isNotBlank() && seenEmbedStreams.add(resolved.url)) {
+                            embedEps.add(
+                                NativeVodEpisode(
+                                    name = if (embedUrls.size == 1) "嵌入式直链" else "嵌入线路 ${eIdx + 1}",
+                                    url = resolved.url,
+                                    isHls = isHlsStreamUrl(resolved.url),
+                                    referer = resolved.referer,
+                                    origin = resolved.origin,
+                                    preferNoReferer = resolved.preferNoReferer,
+                                )
+                            )
+                        }
+                    }
+                    if (embedEps.isNotEmpty()) {
+                        newLines.add(0, NativeVodPlayLine("嵌入式直链", embedEps, hasDirectStream = true))
                     }
                 }
             }
@@ -12575,13 +12641,160 @@ class $className : MainAPI() {
         )
     }
 
+    private fun fetchExternalPlayerScriptsForDetail(html: String, baseUrl: String, useProxy: Boolean): String {
+        if (html.isBlank()) return ""
+        val baseHost = extractHost(baseUrl).lowercase(Locale.US)
+        val scriptSrcRegex = Regex("<script[^>]+\\bsrc\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+        val skipVendorRe = Regex("jquery|bootstrap|swiper|slick|lazyload|analytics|gtag|googletagmanager|googlesyndication|doubleclick|cloudflare|turnstile|recaptcha|hcaptcha|adsbygoogle|popads|exoclick|chnsrv|fontawesome", RegexOption.IGNORE_CASE)
+        val candidates = LinkedHashSet<String>()
+        scriptSrcRegex.findAll(html).forEach { m ->
+            if (candidates.size >= 4) return@forEach
+            val rawSrc = m.groupValues[1].trim()
+            if (rawSrc.isEmpty() || skipVendorRe.containsMatchIn(rawSrc)) return@forEach
+            val abs = resolveRelativeHttpUrl(baseUrl, rawSrc)
+            if (abs.isEmpty()) return@forEach
+            val host = extractHost(abs).lowercase(Locale.US)
+            val sameSite = host == baseHost ||
+                (baseHost.isNotEmpty() && host.endsWith(".$baseHost")) ||
+                (host.isNotEmpty() && baseHost.endsWith(".$host"))
+            if (sameSite || rawSrc.startsWith("/") || Regex("player|app|main|custom|site|video|play", RegexOption.IGNORE_CASE).containsMatchIn(abs)) {
+                candidates.add(abs)
+            }
+        }
+        if (candidates.isEmpty()) return ""
+        val sb = StringBuilder()
+        val origin = safeOriginOf(baseUrl)
+        for (jsUrl in candidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = ProxyRouter.openConnection(URL(jsUrl), useProxy)
+                conn.requestMethod = "GET"
+                conn.instanceFollowRedirects = true
+                conn.connectTimeout = 3500
+                conn.readTimeout = 4500
+                applyBrowserSearchHeaders(
+                    conn = conn,
+                    targetUrl = jsUrl,
+                    referer = baseUrl.ifBlank { "$origin/" },
+                    acceptHeader = "*/*",
+                )
+                if (conn.responseCode in 200..299) {
+                    val body = readBoundedDecoded(conn.inputStream ?: continue, 120_000, conn.contentType)
+                    if (body.isNotBlank()) {
+                        sb.append('\n').append(body)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun extractCandidateEmbedUrlsFromHtml(html: String, baseUrl: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val skipEmbedRe = Regex("doubleclick|googlesyndication|adservice|juicyads|exoclick|trafficjunky|popads|chnsrv|recaptcha|hcaptcha|turnstile|challenge|about:blank|facebook\\.com/plugins|platform\\.twitter", RegexOption.IGNORE_CASE)
+        val out = LinkedHashSet<String>()
+        val iframeAnySrcRegex = Regex("<iframe[^>]+\\b(?:src|data-src|data-lazy-src)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+        iframeAnySrcRegex.findAll(html).forEach { m ->
+            val raw = m.groupValues[1].trim()
+            if (raw.isEmpty() || skipEmbedRe.containsMatchIn(raw)) return@forEach
+            val abs = resolveRelativeHttpUrl(baseUrl, raw)
+            if (abs.isNotEmpty() && !skipEmbedRe.containsMatchIn(abs)) out.add(abs)
+        }
+        Regex("https?://[^\\s'\"<>\\\\]+/(?:e|embed|player|v)/[a-zA-Z0-9_-]{4,}[^\\s'\"<>\\\\]*", RegexOption.IGNORE_CASE)
+            .findAll(html).take(8).forEach { m ->
+                val raw = m.value.trim().trimEnd('"', '\'', ',', ';', ')', '}')
+                if (!skipEmbedRe.containsMatchIn(raw)) out.add(raw)
+            }
+        return out.toList()
+    }
+
+    private fun resolveEmbedIframeToDirectStream(
+        embedUrl: String,
+        refererUrl: String,
+        useProxy: Boolean,
+        hop: Int,
+    ): NativeResolvedEpisodeStream? {
+        val clean = embedUrl.trim()
+        if (clean.isEmpty() || hop > 2) return null
+        if (isDirectMediaUrl(clean) || isHlsStreamUrl(clean)) {
+            return NativeResolvedEpisodeStream(
+                url = clean,
+                referer = refererUrl,
+                origin = safeOriginOf(refererUrl),
+            )
+        }
+        var html = ""
+        var finalEmbedUrl = clean
+        val targetOrigin = safeOriginOf(clean)
+        var needRelay = false
+        var conn: HttpURLConnection? = null
+        try {
+            val activeConn = ProxyRouter.openConnection(URL(clean), useProxy)
+            conn = activeConn
+            activeConn.requestMethod = "GET"
+            activeConn.instanceFollowRedirects = true
+            activeConn.connectTimeout = 4500
+            activeConn.readTimeout = 6000
+            applyBrowserSearchHeaders(
+                conn = activeConn,
+                targetUrl = clean,
+                referer = refererUrl.ifBlank { "$targetOrigin/" },
+                acceptHeader = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            val code = activeConn.responseCode
+            if (code in 200..299) {
+                val body = readBoundedDecoded(activeConn.inputStream ?: return null, 360_000, activeConn.contentType)
+                if (looksLikeAntiBotBody(body, code)) {
+                    needRelay = true
+                } else {
+                    html = body
+                    finalEmbedUrl = activeConn.url?.toString() ?: clean
+                }
+            } else if (code == 403 || code == 503) {
+                needRelay = true
+            }
+        } catch (_: Throwable) {
+            needRelay = true
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
+        }
+
+        if (needRelay) {
+            val relayRes = fetchHtmlViaWebViewRelay(clean, refererUrl.ifBlank { targetOrigin }, timeoutMs = 8_500)
+            if (relayRes != null && relayRes.first in 200..299 && relayRes.second.length >= 100 && !looksLikeAntiBotBody(relayRes.second, relayRes.first)) {
+                html = relayRes.second
+                finalEmbedUrl = relayRes.third.ifBlank { clean }
+            }
+        }
+        if (html.isBlank()) return null
+
+        val streams = extractEmbeddedStreamsFromHtml(html, finalEmbedUrl)
+        val direct = streams.firstOrNull { isDirectMediaUrl(it) || isHlsStreamUrl(it) }
+        if (direct != null) {
+            return NativeResolvedEpisodeStream(
+                url = direct,
+                referer = finalEmbedUrl,
+                origin = safeOriginOf(finalEmbedUrl),
+            )
+        }
+        if (hop < 2) {
+            val nestedEmbeds = extractCandidateEmbedUrlsFromHtml(html, finalEmbedUrl)
+                .filter { it != finalEmbedUrl && it != clean }
+                .take(2)
+            for (nested in nestedEmbeds) {
+                val res = resolveEmbedIframeToDirectStream(nested, finalEmbedUrl, useProxy, hop + 1)
+                if (res != null && res.url.isNotBlank()) return res
+            }
+        }
+        return null
+    }
+
     /**
-     * Resolves an episode URL (direct stream OR HTML play page with encrypted player_aaaa / iframe)
-     * into a playable media stream URL using pure-native AutoDecrypt.
-     */
-    /**
-     * Executes a detected dynamicPlayer AJAX endpoint (POST/GET) with rotating token/key fields
-     * and XOR/Base64 response decryption, returning resolved playable episodes.
+     * Executes a detected dynamicPlayer AJAX endpoint (POST/GET) with rotating token/key fields,
+     * optional CSRF header/extra static flags, and XOR/Base64 response decryption + 2-hop iframe embed drill.
      */
     fun executeDynamicPlayerConfig(
         detailHtml: String,
@@ -12589,6 +12802,7 @@ class $className : MainAPI() {
         dynCfg: JSONObject,
         useProxy: Boolean,
         extraCookie: String = "",
+        extraScriptText: String = "",
     ): List<NativeVodEpisode> {
         val endpoint = dynCfg.optString("endpoint", "").trim()
         if (endpoint.isEmpty()) return emptyList()
@@ -12606,18 +12820,29 @@ class $className : MainAPI() {
         val keyVar = dynCfg.optString("keyVar", "").trim()
         val nextTokenField = dynCfg.optString("nextTokenField", "").trim()
         val nextKeyField = dynCfg.optString("nextKeyField", "").trim()
+        val extraParams = dynCfg.optString("extraParams", "").trim()
+        val needsCsrfHeader = dynCfg.optBoolean("needsCsrfHeader", false)
+        val csrfToken = dynCfg.optString("csrfToken", "").trim().ifBlank {
+            Regex("<meta[^>]+name\\s*=\\s*['\"]csrf-token['\"][^>]+content\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+                .find(detailHtml)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        }
 
+        val combinedJsSource = if (extraScriptText.isNotEmpty()) "$detailHtml\n$extraScriptText" else detailHtml
         fun extractJsVar(varName: String): String {
             if (varName.isEmpty()) return ""
             val re = Regex("(?:window\\.|var\\s+|let\\s+|const\\s+)" + Regex.escape(varName) + "\\s*=\\s*['\"]([^'\"]+)['\"]")
-            return re.find(detailHtml)?.groupValues?.getOrNull(1).orEmpty()
+            return re.find(combinedJsSource)?.groupValues?.getOrNull(1).orEmpty()
         }
 
         var currentToken = extractJsVar(tokenVar)
         var currentKey = extractJsVar(keyVar)
         val filmRe = Regex(Regex.escape(filmIdAttr) + "\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
         val epRe = Regex(Regex.escape(episodeAttr) + "\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
-        val filmIds = filmRe.findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
+        var filmIds = filmRe.findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
+        if (filmIds.isEmpty()) {
+            filmIds = Regex("data-(?:source|film|movie|video|id)\\s*=\\s*['\"]([^'\"]+)['\"]", RegexOption.IGNORE_CASE)
+                .findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
+        }
         val epIds = epRe.findAll(detailHtml).map { it.groupValues[1] }.filter { it.isNotBlank() }.distinct().take(6).toList()
         val pairs = ArrayList<Pair<String, String>>(6)
         if (filmIds.isNotEmpty()) {
@@ -12641,10 +12866,11 @@ class $className : MainAPI() {
         for ((idx, pair) in pairs.withIndex()) {
             var conn: HttpURLConnection? = null
             try {
-                val queryParts = ArrayList<String>(3)
+                val queryParts = ArrayList<String>(4)
                 queryParts.add("${Uri.encode(filmIdParam)}=${Uri.encode(pair.first)}")
                 queryParts.add("${Uri.encode(episodeParam)}=${Uri.encode(pair.second)}")
                 if (currentToken.isNotEmpty()) queryParts.add("${Uri.encode(tokenParam)}=${Uri.encode(currentToken)}")
+                if (extraParams.isNotEmpty()) queryParts.add(extraParams)
                 val payload = queryParts.joinToString("&")
                 val reqUrl = if (method == "GET") {
                     if (apiUrl.contains("?")) "$apiUrl&$payload" else "$apiUrl?$payload"
@@ -12661,6 +12887,9 @@ class $className : MainAPI() {
                 conn.setRequestProperty("Referer", pageUrl)
                 if (origin.isNotEmpty()) conn.setRequestProperty("Origin", origin)
                 if (resolvedCookie.isNotEmpty()) conn.setRequestProperty("Cookie", resolvedCookie)
+                if ((needsCsrfHeader || csrfToken.isNotEmpty()) && csrfToken.isNotEmpty()) {
+                    conn.setRequestProperty("X-CSRF-TOKEN", csrfToken)
+                }
                 if (method != "GET") {
                     conn.doOutput = true
                     conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
@@ -12707,9 +12936,37 @@ class $className : MainAPI() {
                     body
                 }
                 val streams = extractEmbeddedStreamsFromHtml(decodedText, pageUrl)
-                val firstStream = streams.firstOrNull { isDirectMediaUrl(it) } ?: streams.firstOrNull()
-                if (!firstStream.isNullOrBlank() && seenUrls.add(firstStream)) {
-                    out.add(NativeVodEpisode("动态线路 ${idx + 1}", firstStream, isHlsStreamUrl(firstStream)))
+                val directStream = streams.firstOrNull { isDirectMediaUrl(it) || isHlsStreamUrl(it) }
+                if (!directStream.isNullOrBlank()) {
+                    if (seenUrls.add(directStream)) {
+                        out.add(
+                            NativeVodEpisode(
+                                name = "动态线路 ${idx + 1}",
+                                url = directStream,
+                                isHls = isHlsStreamUrl(directStream),
+                                referer = pageUrl,
+                                origin = origin,
+                            )
+                        )
+                    }
+                } else {
+                    val embedUrls = extractCandidateEmbedUrlsFromHtml(decodedText, pageUrl).take(2)
+                    for (embUrl in embedUrls) {
+                        val resolved = resolveEmbedIframeToDirectStream(embUrl, pageUrl, useProxy, hop = 0)
+                        if (resolved != null && resolved.url.isNotBlank() && seenUrls.add(resolved.url)) {
+                            out.add(
+                                NativeVodEpisode(
+                                    name = "动态线路 ${idx + 1}",
+                                    url = resolved.url,
+                                    isHls = isHlsStreamUrl(resolved.url),
+                                    referer = resolved.referer,
+                                    origin = resolved.origin,
+                                    preferNoReferer = resolved.preferNoReferer,
+                                )
+                            )
+                            break
+                        }
+                    }
                 }
             } catch (_: Throwable) {
             } finally {
@@ -12719,14 +12976,30 @@ class $className : MainAPI() {
         return out
     }
 
-    fun resolveEpisodeStreamUrl(epUrl: String, referer: String = "", useProxy: Boolean = false): String {
+    fun resolveEpisodeStreamDetail(
+        epUrl: String,
+        referer: String = "",
+        useProxy: Boolean = false,
+    ): NativeResolvedEpisodeStream {
         val clean = epUrl.trim()
-        if (clean.isEmpty()) return ""
-        if (isDirectMediaUrl(clean)) return clean
+        if (clean.isEmpty()) return NativeResolvedEpisodeStream("")
+        if (isDirectMediaUrl(clean) || isHlsStreamUrl(clean)) {
+            return NativeResolvedEpisodeStream(
+                url = clean,
+                referer = referer,
+                origin = safeOriginOf(referer),
+            )
+        }
         val decryptedDirect = autoDecryptPlayUrl(clean)
-        if (decryptedDirect.isNotEmpty() && isDirectMediaUrl(decryptedDirect)) return decryptedDirect
+        if (decryptedDirect.isNotEmpty() && (isDirectMediaUrl(decryptedDirect) || isHlsStreamUrl(decryptedDirect))) {
+            return NativeResolvedEpisodeStream(
+                url = decryptedDirect,
+                referer = clean,
+                origin = safeOriginOf(clean),
+            )
+        }
 
-        fun fetchAndExtract(targetUrl: String, ref: String, hop: Int): String {
+        fun fetchAndExtract(targetUrl: String, ref: String, hop: Int): NativeResolvedEpisodeStream {
             val targetOrigin = safeOriginOf(targetUrl)
             var conn: HttpURLConnection? = null
             return try {
@@ -12751,9 +13024,9 @@ class $className : MainAPI() {
                     if (respCode == 403 || respCode == 503) {
                         needRelay = true
                     } else if (respCode !in 200..299) {
-                        return ""
+                        return NativeResolvedEpisodeStream("")
                     } else {
-                        val body = readBoundedDecoded(activeConn.inputStream ?: return "", 360_000, activeConn.contentType)
+                        val body = readBoundedDecoded(activeConn.inputStream ?: return NativeResolvedEpisodeStream(""), 360_000, activeConn.contentType)
                         if (looksLikeAntiBotBody(body, respCode) || isSpaShellHtml(body)) {
                             needRelay = true
                         } else {
@@ -12769,11 +13042,11 @@ class $className : MainAPI() {
                 }
 
                 if (needRelay) {
-                    val relayRes = fetchHtmlViaWebViewRelay(targetUrl, targetOrigin, timeoutMs = 9_500)
+                    val relayRes = fetchHtmlViaWebViewRelay(targetUrl, ref.ifBlank { targetOrigin }, timeoutMs = 9_500)
                     if (relayRes != null && relayRes.first in 200..299 && relayRes.second.length >= 120) {
                         if (looksLikeAntiBotBody(relayRes.second, relayRes.first)) {
                             markEphemeralHostSessionExpired(targetUrl)
-                            return ""
+                            return NativeResolvedEpisodeStream("")
                         }
                         html = relayRes.second
                         finalU = relayRes.third.ifBlank { targetUrl }
@@ -12782,34 +13055,64 @@ class $className : MainAPI() {
                         if (relayRes != null && (relayRes.first == 403 || relayRes.first == 503)) {
                             markEphemeralHostSessionExpired(targetUrl)
                         }
-                        return ""
+                        return NativeResolvedEpisodeStream("")
                     }
                 }
-                if (html.isBlank()) return ""
+                if (html.isBlank()) return NativeResolvedEpisodeStream("")
 
                 val streams = extractEmbeddedStreamsFromHtml(html, finalU)
-                streams.firstOrNull { isDirectMediaUrl(it) }?.let { return it }
-                val dynCfg = detectDynamicPlayerConfig(html)
-                if (dynCfg != null) {
-                    val dynEps = executeDynamicPlayerConfig(html, finalU, dynCfg, useProxy, ephCookie)
-                    dynEps.firstOrNull()?.url?.takeIf { it.isNotBlank() }?.let { return it }
+                val direct = streams.firstOrNull { isDirectMediaUrl(it) || isHlsStreamUrl(it) }
+                if (direct != null) {
+                    return NativeResolvedEpisodeStream(
+                        url = direct,
+                        referer = finalU,
+                        origin = safeOriginOf(finalU),
+                    )
                 }
-                if (hop == 0) {
-                    IFRAME_SRC_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { ifr ->
-                        val absIfr = resolveRelativeHttpUrl(finalU, ifr)
-                        if (absIfr.isNotEmpty() && absIfr != finalU) {
-                            return fetchAndExtract(absIfr, finalU, 1)
-                        }
+                val extraScripts = fetchExternalPlayerScriptsForDetail(html, finalU, useProxy)
+                val dynCfg = detectDynamicPlayerConfig(html, extraScripts)
+                if (dynCfg != null) {
+                    val dynEps = executeDynamicPlayerConfig(html, finalU, dynCfg, useProxy, ephCookie, extraScripts)
+                    val firstDyn = dynEps.firstOrNull { it.url.isNotBlank() }
+                    if (firstDyn != null) {
+                        return NativeResolvedEpisodeStream(
+                            url = firstDyn.url,
+                            referer = firstDyn.referer.ifBlank { finalU },
+                            origin = firstDyn.origin.ifBlank { safeOriginOf(finalU) },
+                            preferNoReferer = firstDyn.preferNoReferer,
+                        )
                     }
                 }
-                streams.firstOrNull() ?: ""
+                if (hop < 2) {
+                    val embedUrls = extractCandidateEmbedUrlsFromHtml(html, finalU)
+                        .filter { it != finalU && it != targetUrl }
+                        .take(3)
+                    for (absIfr in embedUrls) {
+                        val sub = fetchAndExtract(absIfr, finalU, hop + 1)
+                        if (sub.url.isNotBlank()) return sub
+                    }
+                }
+                val fallbackStream = streams.firstOrNull().orEmpty()
+                if (fallbackStream.isNotBlank()) {
+                    NativeResolvedEpisodeStream(
+                        url = fallbackStream,
+                        referer = finalU,
+                        origin = safeOriginOf(finalU),
+                    )
+                } else {
+                    NativeResolvedEpisodeStream("")
+                }
             } catch (_: Throwable) {
-                ""
+                NativeResolvedEpisodeStream("")
             } finally {
                 try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }
         return fetchAndExtract(clean, referer, 0)
+    }
+
+    fun resolveEpisodeStreamUrl(epUrl: String, referer: String = "", useProxy: Boolean = false): String {
+        return resolveEpisodeStreamDetail(epUrl, referer, useProxy).url
     }
 
     private fun sniffContainerMagic(bytes: ByteArray, length: Int, contentType: String, url: String): String {

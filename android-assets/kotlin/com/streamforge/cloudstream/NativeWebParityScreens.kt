@@ -4,9 +4,11 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -937,6 +939,7 @@ internal fun NativeGitHubDeviceAuthCard(
  * 1) Workspace switcher bar -> 2) Site extraction input -> 3) Site selector cards (with real URLs)
  * -> 4) Active site directory sniffing & inline search -> 5) Inline search results & episodes -> 6) Docked YouTube player.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun NativeWebParityExtractorScreen(
     snapshot: NativeAppSnapshot,
@@ -945,6 +948,7 @@ internal fun NativeWebParityExtractorScreen(
     onConsumePrefilledUrl: () -> Unit,
     isProbingUrl: Boolean,
     onResumeHistory: (NativeWatchHistoryItem) -> Unit,
+    onOpenHistoryPlayPage: (NativeWatchHistoryItem) -> Unit = {},
     onPlayNextHistoryEpisode: (NativeWatchHistoryItem) -> Unit,
     onSelectWorkspace: (String) -> Unit,
     onOpenBrowser: (String) -> Unit,
@@ -1301,7 +1305,10 @@ internal fun NativeWebParityExtractorScreen(
                     shape = RoundedCornerShape(11.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onResumeHistory(quickResumeItem) },
+                        .combinedClickable(
+                            onClick = { onResumeHistory(quickResumeItem) },
+                            onDoubleClick = { onOpenHistoryPlayPage(quickResumeItem) },
+                        ),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1376,6 +1383,16 @@ internal fun NativeWebParityExtractorScreen(
                                     modifier = Modifier.height(30.dp),
                                 ) {
                                     Text("下集", fontSize = 10.5.sp, color = StreamForgeLightColors.Blue700)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onOpenHistoryPlayPage(quickResumeItem) },
+                                    border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                    shape = RoundedCornerShape(7.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp),
+                                ) {
+                                    Text("播放页", fontSize = 10.5.sp, color = StreamForgeLightColors.Slate700)
                                 }
                             }
                         }

@@ -6,10 +6,12 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -1812,7 +1814,7 @@ fun NativeFullBackupRestoreDialog(
 // 4. WatchHistory 2-Column Grid Card (for "双列" View Parity)
 // =============================================================================
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun WatchHistoryGridCard(
     item: NativeWatchHistoryItem,
@@ -1823,6 +1825,7 @@ fun WatchHistoryGridCard(
     selected: Boolean = false,
     onToggleSelect: () -> Unit = {},
     onResume: () -> Unit,
+    onOpenPlayPage: () -> Unit = {},
     onPlayNextEpisode: () -> Unit = {},
     onToggleFavorite: () -> Unit = {},
     onManage: () -> Unit,
@@ -1864,9 +1867,14 @@ fun WatchHistoryGridCard(
             if (selectionMode && selected) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
         ),
         shape = RoundedCornerShape(11.dp),
-        modifier = modifier.clickable {
-            if (selectionMode) onToggleSelect() else onResume()
-        },
+        modifier = modifier.combinedClickable(
+            onClick = {
+                if (selectionMode) onToggleSelect() else onResume()
+            },
+            onDoubleClick = {
+                if (selectionMode) onToggleSelect() else onOpenPlayPage()
+            },
+        ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Box(
@@ -2067,21 +2075,33 @@ fun WatchHistoryGridCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (playlistInfo != null && playlistInfo.second > 1) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (playlistInfo != null && playlistInfo.second > 1) {
+                            Text(
+                                text = "下集 (${playlistInfo.first + 1}/${playlistInfo.second})",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.clickable { onPlayNextEpisode() },
+                            )
+                        } else {
+                            Text(
+                                text = if (item.completed) "重播" else "续播",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = StreamForgeLightColors.Blue700,
+                                modifier = Modifier.clickable { onResume() },
+                            )
+                        }
                         Text(
-                            text = "下集 (${playlistInfo.first + 1}/${playlistInfo.second})",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = StreamForgeLightColors.Blue700,
-                            modifier = Modifier.clickable { onPlayNextEpisode() },
-                        )
-                    } else {
-                        Text(
-                            text = if (item.completed) "重播" else "继续",
+                            text = "播放页",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Medium,
-                            color = StreamForgeLightColors.Blue700,
-                            modifier = Modifier.clickable { onResume() },
+                            color = StreamForgeLightColors.Slate500,
+                            modifier = Modifier.clickable { onOpenPlayPage() },
                         )
                     }
                     Row(

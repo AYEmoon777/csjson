@@ -1,6 +1,8 @@
 package com.streamforge.cloudstream;
 
+import android.os.Build;
 import android.util.Log;
+import android.webkit.CookieManager;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -19,9 +21,13 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Lightweight loopback HTTP/1.1 streaming proxy (127.0.0.1 only) for progressive
@@ -33,12 +39,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class LocalMediaProxy {
     private static final String TAG = "StreamForgeLocalProxy";
-    private static final int MAX_ENTRIES = 64;
+    private static final int MAX_ENTRIES = 512;
     private static final int MAX_REDIRECTS = 6;
     private static final int CONNECT_TIMEOUT_MS = 12000;
-    private static final int READ_TIMEOUT_MS = 25000;
+    private static final int READ_TIMEOUT_MS = 28000;
     private static final int STREAM_BUFFER_SIZE = 65536;
     private static final int MAX_REQUEST_HEADER_BYTES = 32768;
+    private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
+    private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
+    private static final String DEFAULT_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
     private static final LocalMediaProxy INSTANCE = new LocalMediaProxy();
 
@@ -46,6 +56,8 @@ public final class LocalMediaProxy {
     private final Object entriesLock = new Object();
     private final LinkedHashMap<String, ProxyEntry> entries = new LinkedHashMap<>();
     private final LinkedHashMap<String, String> keyToId = new LinkedHashMap<>();
+    private final ConcurrentHashMap<String, Integer> winningHeaderModeByHost = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> hlsDetectedMimeByUrl = new ConcurrentHashMap<>();
     private final AtomicInteger nextId = new AtomicInteger(1);
     private final SecureRandom secureRandom = new SecureRandom();
 
@@ -73,6 +85,10 @@ public final class LocalMediaProxy {
         final boolean useProxy;
         final String fileName;
         final String defaultContentType;
+        final boolean isHls;
+        final String pageUrl;
+        final boolean preferNoReferer;
+        final AtomicBoolean aes128Flag;
         volatile String detectedMime = "";
         volatile String detectedContainer = "";
 
@@ -88,6 +104,25 @@ public final class LocalMediaProxy {
                 String fileName,
                 String defaultContentType
         ) {
+            this(id, key, url, referer, origin, userAgent, cookie, useProxy, fileName, defaultContentType, false, "", false, new AtomicBoolean(false));
+        }
+
+        ProxyEntry(
+                String id,
+                String key,
+                String url,
+                String referer,
+                String origin,
+                String userAgent,
+                String cookie,
+                boolean useProxy,
+                String fileName,
+                String defaultContentType,
+                boolean isHls,
+                String pageUrl,
+                boolean preferNoReferer,
+                AtomicBoolean aes128Flag
+        ) {
             this.id = id;
             this.key = key;
             this.url = url;
@@ -98,6 +133,10 @@ public final class LocalMediaProxy {
             this.useProxy = useProxy;
             this.fileName = fileName;
             this.defaultContentType = defaultContentType;
+            this.isHls = isHls;
+            this.pageUrl = pageUrl != null ? pageUrl : "";
+            this.preferNoReferer = preferNoReferer;
+            this.aes128Flag = aes128Flag != null ? aes128Flag : new AtomicBoolean(false);
         }
     }
 
@@ -224,6 +263,92 @@ public final class LocalMediaProxy {
         return "http://127.0.0.1:" + listenPort + "/" + sessionToken + "/" + id + "/" + fileName;
     }
 
+    /**
+     * Registers a remote HLS playlist (.m3u8, disguised .txt, or extensionless URL) and returns its
+     * rewritten loopback proxy URL with Referer/Origin/Cookie 7-mode ladder and disguised TS unwrapping.
+     */
+    public String registerHls(
+            String rawUrl,
+            String rawReferer,
+            String rawOrigin,
+            String rawUserAgent,
+            String rawCookie,
+            boolean useProxy,
+            String rawPageUrl,
+            boolean preferNoReferer
+    ) throws IOException {
+        if (!isAllowedRemoteHttpUrl(rawUrl)) {
+            throw new IOException("Only remote http/https stream URLs are allowed");
+        }
+        ensureStarted();
+
+        String cleanUrl = rawUrl.trim();
+        String referer = preferNoReferer ? "" : sanitizeHeaderValue(rawReferer);
+        String origin = preferNoReferer ? "" : sanitizeHeaderValue(rawOrigin);
+        String userAgent = sanitizeHeaderValue(rawUserAgent);
+        String cookie = sanitizeHeaderValue(rawCookie);
+        String pageUrl = preferNoReferer ? "" : sanitizeHeaderValue(rawPageUrl);
+        return registerHlsInternal(cleanUrl, referer, origin, userAgent, cookie, useProxy, pageUrl, preferNoReferer, "playlist.m3u8", new AtomicBoolean(false));
+    }
+
+    private String registerHlsInternal(
+            String cleanUrl,
+            String referer,
+            String origin,
+            String userAgent,
+            String cookie,
+            boolean useProxy,
+            String pageUrl,
+            boolean preferNoReferer,
+            String fileName,
+            AtomicBoolean aes128Flag
+    ) {
+        String safeName = (fileName != null && !fileName.isEmpty()) ? fileName : "playlist.m3u8";
+        String dedupeKey = "hls\n" + cleanUrl + "\n" + referer + "\n" + origin + "\n" + userAgent + "\n"
+                + (useProxy ? "1" : "0") + "\n" + (preferNoReferer ? "1" : "0") + "\n" + safeName + "\n" + cookie.hashCode();
+        String defaultMime = safeName.endsWith(".m3u8")
+                ? "application/vnd.apple.mpegurl"
+                : (safeName.endsWith(".ts") ? "video/mp2t" : (safeName.endsWith(".bin") ? "application/octet-stream" : "video/mp4"));
+
+        String id;
+        synchronized (entriesLock) {
+            String existingId = keyToId.get(dedupeKey);
+            if (existingId != null && entries.containsKey(existingId)) {
+                ProxyEntry prev = entries.remove(existingId);
+                entries.put(existingId, prev);
+                id = existingId;
+            } else {
+                id = Integer.toHexString(nextId.getAndIncrement());
+                ProxyEntry entry = new ProxyEntry(
+                        id,
+                        dedupeKey,
+                        cleanUrl,
+                        referer,
+                        origin,
+                        userAgent,
+                        cookie,
+                        useProxy,
+                        safeName,
+                        defaultMime,
+                        true,
+                        pageUrl,
+                        preferNoReferer,
+                        aes128Flag
+                );
+                entries.put(id, entry);
+                keyToId.put(dedupeKey, id);
+                while (entries.size() > MAX_ENTRIES) {
+                    Iterator<Map.Entry<String, ProxyEntry>> it = entries.entrySet().iterator();
+                    if (!it.hasNext()) break;
+                    Map.Entry<String, ProxyEntry> eldest = it.next();
+                    keyToId.remove(eldest.getValue().key);
+                    it.remove();
+                }
+            }
+        }
+        return "http://127.0.0.1:" + listenPort + "/" + sessionToken + "/" + id + "/" + safeName;
+    }
+
     private void handleClient(Socket client) {
         HttpURLConnection conn = null;
         InputStream upstreamIn = null;
@@ -286,6 +411,12 @@ public final class LocalMediaProxy {
                 if ("range".equals(name) && !val.isEmpty()) {
                     rangeHeader = val;
                 }
+            }
+
+            if (entry.isHls) {
+                String reqFileName = (segs.length >= 3 && segs[2] != null && !segs[2].isEmpty()) ? segs[2] : entry.fileName;
+                forwardHlsUpstream(entry, reqFileName, rangeHeader, "HEAD".equals(method), out);
+                return;
             }
 
             String currentUrl = entry.url;
@@ -694,5 +825,584 @@ public final class LocalMediaProxy {
                 s.close();
             } catch (Exception ignored) {}
         }
+    }
+
+    private static void safeClose(InputStream in) {
+        if (in != null) {
+            try {
+                in.close();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    // --- Universal HLS Loopback Pipeline (M3U8 Rewrite + 7-Mode Referer Ladder + Disguised TS Unwrapping) ---
+
+    private static final class HlsUpstreamResult {
+        HttpURLConnection conn;
+        int status;
+        String finalUrl;
+    }
+
+    private void forwardHlsUpstream(
+            ProxyEntry entry,
+            String fileName,
+            String rangeHeader,
+            boolean headOnly,
+            OutputStream out
+    ) throws IOException {
+        String initialUrl = entry.url;
+        String hostKey = extractHostLower(initialUrl);
+        String effectiveRange = rangeHeader;
+        if (effectiveRange != null && "bytes=0-".equalsIgnoreCase(effectiveRange.trim())
+                && fileName != null && (fileName.endsWith(".ts") || fileName.endsWith(".m3u8") || fileName.endsWith(".bin"))) {
+            effectiveRange = null;
+        }
+
+        int startMode;
+        if (entry.preferNoReferer) {
+            startMode = 5;
+        } else {
+            Integer learned = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
+            startMode = (learned != null && learned >= 0 && learned <= 6) ? learned : 0;
+        }
+
+        HlsUpstreamResult res = openHlsUpstreamWithMode(entry, initialUrl, effectiveRange, startMode);
+        if (res == null || res.conn == null) {
+            sendSimpleError(out, 502, "Bad Gateway", "Upstream connection failed");
+            return;
+        }
+
+        if (res.status == 400 || res.status == 403) {
+            for (int mode = 0; mode <= 6; mode++) {
+                if (mode == startMode) continue;
+                HlsUpstreamResult retry = openHlsUpstreamWithMode(entry, initialUrl, effectiveRange, mode);
+                if (retry != null && retry.conn != null) {
+                    if (retry.status >= 200 && retry.status < 400) {
+                        drainAndDisconnect(res.conn);
+                        res = retry;
+                        if (!hostKey.isEmpty()) winningHeaderModeByHost.put(hostKey, mode);
+                        break;
+                    }
+                    drainAndDisconnect(retry.conn);
+                }
+            }
+        } else if (res.status >= 200 && res.status < 400 && !hostKey.isEmpty()) {
+            winningHeaderModeByHost.put(hostKey, startMode);
+        }
+
+        HttpURLConnection conn = res.conn;
+        try {
+            int status = res.status;
+            String finalUrl = res.finalUrl;
+            String rawCt = sanitizeHeaderValue(conn.getContentType());
+            String lowerCt = rawCt.toLowerCase(Locale.ROOT);
+            String lowerName = fileName != null ? fileName.toLowerCase(Locale.ROOT) : "";
+
+            if (status < 200 || status >= 400) {
+                sendSimpleError(out, status >= 400 ? status : 502, "Upstream Error", "Upstream HTTP " + status);
+                return;
+            }
+            if (lowerCt.contains("text/html") || lowerCt.contains("application/xhtml")) {
+                sendSimpleError(out, 502, "Bad Gateway", "HTML error response");
+                return;
+            }
+
+            if (headOnly) {
+                long len = getHlsContentLengthCompat(conn);
+                String cachedHeadCt = hlsDetectedMimeByUrl.get(initialUrl);
+                String headCt = (cachedHeadCt != null && !cachedHeadCt.isEmpty())
+                        ? cachedHeadCt
+                        : lowerName.endsWith(".m3u8")
+                                ? "application/vnd.apple.mpegurl"
+                                : lowerName.endsWith(".ts")
+                                        ? "video/mp2t"
+                                        : (lowerName.endsWith(".mp4") || lowerName.endsWith(".m4s"))
+                                                ? "video/mp4"
+                                                : (rawCt.isEmpty() ? "application/octet-stream" : rawCt);
+                StringBuilder hdr = new StringBuilder();
+                hdr.append("HTTP/1.1 ").append(status).append(status == 206 ? " Partial Content\r\n" : " OK\r\n");
+                hdr.append("Content-Type: ").append(headCt).append("\r\n");
+                if (len >= 0) hdr.append("Content-Length: ").append(len).append("\r\n");
+                String acceptRanges = sanitizeHeaderValue(conn.getHeaderField("Accept-Ranges"));
+                if (!acceptRanges.isEmpty()) hdr.append("Accept-Ranges: ").append(acceptRanges).append("\r\n");
+                hdr.append("Access-Control-Allow-Origin: *\r\n");
+                hdr.append("Connection: close\r\n\r\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+                out.flush();
+                return;
+            }
+
+            boolean isStartOfRange = effectiveRange == null
+                    || effectiveRange.trim().isEmpty()
+                    || effectiveRange.trim().toLowerCase(Locale.ROOT).startsWith("bytes=0-");
+            BufferedInputStream in = new BufferedInputStream(conn.getInputStream(), 16384);
+            byte[] peek = new byte[16384];
+            int peekLen = readUpTo(in, peek);
+            if (peekLen <= 0) {
+                sendSimpleError(out, 502, "Bad Gateway", "Empty upstream body");
+                return;
+            }
+            if (looksLikeHtmlBytes(peek, peekLen)) {
+                sendSimpleError(out, 502, "Bad Gateway", "HTML snippet response");
+                return;
+            }
+
+            boolean urlLooksM3u8 = finalUrl.toLowerCase(Locale.ROOT).contains(".m3u8") || lowerName.endsWith(".m3u8");
+            boolean ctLooksM3u8 = lowerCt.contains("mpegurl") || lowerCt.contains("x-mpegurl");
+            boolean bodyLooksM3u8 = startsWithExtM3u(peek, peekLen);
+
+            if (bodyLooksM3u8 || (ctLooksM3u8 && !isBinaryMediaMagic(peek, peekLen)) || (urlLooksM3u8 && peek[0] == '#')) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                bos.write(peek, 0, peekLen);
+                byte[] buf = new byte[8192];
+                int n;
+                while (bos.size() < MAX_PLAYLIST_BYTES && (n = in.read(buf)) != -1) {
+                    bos.write(buf, 0, n);
+                }
+                String rawPlaylist = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                String rewritten = rewriteM3u8Playlist(rawPlaylist, finalUrl, entry);
+                byte[] outBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+                String hdr = "HTTP/1.1 200 OK\r\n"
+                        + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                        + "Content-Length: " + outBytes.length + "\r\n"
+                        + "Access-Control-Allow-Origin: *\r\n"
+                        + "Cache-Control: no-store\r\n"
+                        + "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                out.write(outBytes);
+                out.flush();
+                return;
+            }
+
+            boolean isRangePartial = effectiveRange != null && !effectiveRange.trim().isEmpty();
+            boolean hasAes128 = entry.aes128Flag.get();
+            int stripOffset = (lowerName.endsWith(".bin") || hasAes128 || isRangePartial)
+                    ? 0
+                    : findWrappedTsOffset(peek, peekLen, lowerName.endsWith(".ts"));
+            if (lowerName.endsWith(".ts") && !hasAes128 && !isRangePartial
+                    && looksLikeNonMediaTextError(peek, stripOffset, peekLen)) {
+                sendSimpleError(out, 502, "Bad Gateway", "Non-media text segment");
+                return;
+            }
+
+            String cachedMime = hlsDetectedMimeByUrl.get(initialUrl);
+            String resolvedCt;
+            if (lowerName.endsWith(".bin")) {
+                resolvedCt = "application/octet-stream";
+            } else if (!isStartOfRange && cachedMime != null && !cachedMime.isEmpty()) {
+                resolvedCt = cachedMime;
+            } else {
+                resolvedCt = resolveHlsMediaContentType(peek, stripOffset, peekLen, lowerCt, finalUrl, lowerName);
+                if (isStartOfRange && resolvedCt != null && !resolvedCt.isEmpty()
+                        && !"application/octet-stream".equals(resolvedCt)) {
+                    hlsDetectedMimeByUrl.put(initialUrl, resolvedCt);
+                }
+            }
+
+            long upstreamLen = getHlsContentLengthCompat(conn);
+            long outLen = (upstreamLen >= 0) ? Math.max(0L, upstreamLen - stripOffset) : -1L;
+            String contentRange = sanitizeHeaderValue(conn.getHeaderField("Content-Range"));
+            boolean canEmit206 = (status == 206 && stripOffset == 0 && !contentRange.isEmpty());
+            int effectiveStatus = canEmit206 ? 206 : (status == 206 ? 200 : status);
+            boolean useChunked = (outLen < 0);
+
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(effectiveStatus).append(effectiveStatus == 206 ? " Partial Content\r\n" : " OK\r\n");
+            hdr.append("Content-Type: ").append(resolvedCt).append("\r\n");
+            if (!useChunked) {
+                hdr.append("Content-Length: ").append(outLen).append("\r\n");
+            } else {
+                hdr.append("Transfer-Encoding: chunked\r\n");
+            }
+            if (canEmit206) hdr.append("Content-Range: ").append(contentRange).append("\r\n");
+            if (stripOffset == 0) {
+                String acceptRanges = sanitizeHeaderValue(conn.getHeaderField("Accept-Ranges"));
+                if (!acceptRanges.isEmpty()) hdr.append("Accept-Ranges: ").append(acceptRanges).append("\r\n");
+            }
+            hdr.append("Access-Control-Allow-Origin: *\r\n");
+            hdr.append("Cache-Control: no-store\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+
+            int firstLen = peekLen - stripOffset;
+            if (useChunked) {
+                if (firstLen > 0) writeHttpChunk(out, peek, stripOffset, firstLen);
+                out.flush();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (n > 0) writeHttpChunk(out, buf, 0, n);
+                }
+                out.write("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1));
+            } else {
+                if (firstLen > 0) out.write(peek, stripOffset, firstLen);
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private HlsUpstreamResult openHlsUpstreamWithMode(ProxyEntry entry, String urlStr, String rangeHeader, int mode) {
+        String current = urlStr;
+        for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
+            HttpURLConnection conn = null;
+            try {
+                if (!isAllowedRemoteHttpUrl(current)) return null;
+                URL url = new URL(current);
+                String streamHost = url.getHost() != null ? url.getHost().toLowerCase(Locale.ROOT) : "";
+                String streamOrigin = url.getProtocol() + "://" + url.getAuthority();
+                String rawRef = entry.referer;
+                String rawOrigin = entry.origin;
+                String refOrigin = "";
+                String refHost = "";
+                if (!rawRef.isEmpty()) {
+                    try {
+                        URL ru = new URL(rawRef);
+                        refHost = ru.getHost() != null ? ru.getHost().toLowerCase(Locale.ROOT) : "";
+                        refOrigin = ru.getProtocol() + "://" + ru.getAuthority();
+                    } catch (Exception ignored) {}
+                }
+                if ((rawRef.isEmpty() || (!streamHost.isEmpty() && streamHost.equals(refHost)))
+                        && !entry.pageUrl.isEmpty()) {
+                    try {
+                        URL pu = new URL(entry.pageUrl);
+                        String pageHost = pu.getHost() != null ? pu.getHost().toLowerCase(Locale.ROOT) : "";
+                        if (!pageHost.isEmpty() && !pageHost.equals(streamHost)) {
+                            rawRef = entry.pageUrl;
+                            refHost = pageHost;
+                            refOrigin = pu.getProtocol() + "://" + pu.getAuthority();
+                            rawOrigin = refOrigin;
+                        }
+                    } catch (Exception ignored) {}
+                }
+                boolean isCrossOrigin = !streamHost.isEmpty() && !refHost.isEmpty() && !streamHost.equals(refHost);
+
+                conn = ProxyRouter.openConnection(url, entry.useProxy);
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setUseCaches(false);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("Accept", "*/*");
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("Accept-Language", "en-US,en;q=0.9,zh-CN;q=0.8");
+                conn.setRequestProperty("User-Agent", !entry.userAgent.isEmpty() ? entry.userAgent : DEFAULT_UA);
+
+                String sendRef = null;
+                String sendOrigin = null;
+                boolean sendCookie = false;
+                if (mode == 0) {
+                    if (isCrossOrigin && !refOrigin.isEmpty()) {
+                        sendRef = refOrigin + "/";
+                        sendOrigin = refOrigin;
+                    } else {
+                        sendRef = rawRef;
+                        sendOrigin = rawOrigin;
+                        sendCookie = !isCrossOrigin;
+                    }
+                } else if (mode == 1) {
+                    sendRef = rawRef;
+                    sendOrigin = !refOrigin.isEmpty() ? refOrigin : rawOrigin;
+                    sendCookie = true;
+                } else if (mode == 2) {
+                    sendRef = !refOrigin.isEmpty() ? (refOrigin + "/") : rawRef;
+                } else if (mode == 3) {
+                    sendRef = rawRef;
+                } else if (mode == 4) {
+                    sendRef = streamOrigin + "/";
+                    sendOrigin = streamOrigin;
+                } else if (mode == 6) {
+                    sendRef = rawRef;
+                    sendOrigin = !refOrigin.isEmpty() ? refOrigin : rawOrigin;
+                }
+
+                if (sendRef != null && !sendRef.isEmpty()) conn.setRequestProperty("Referer", sendRef);
+                if (sendOrigin != null && !sendOrigin.isEmpty()) {
+                    conn.setRequestProperty("Origin", sendOrigin);
+                    String sendOriginHost = extractHostLower(sendOrigin);
+                    if (!sendOriginHost.isEmpty() && !streamHost.isEmpty()) {
+                        conn.setRequestProperty("Sec-Fetch-Dest", "empty");
+                        conn.setRequestProperty("Sec-Fetch-Mode", "cors");
+                        conn.setRequestProperty("Sec-Fetch-Site", sendOriginHost.equals(streamHost) ? "same-origin" : "cross-site");
+                    }
+                }
+                if (sendCookie) {
+                    String hostCookie = "";
+                    try {
+                        String cmCookie = CookieManager.getInstance().getCookie(current);
+                        if (cmCookie != null && !cmCookie.trim().isEmpty()) hostCookie = cmCookie.trim();
+                    } catch (Exception ignored) {}
+                    String cookie = !hostCookie.isEmpty() ? hostCookie : entry.cookie;
+                    if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                }
+                if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                    conn.setRequestProperty("Range", rangeHeader);
+                }
+
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (loc == null || loc.trim().isEmpty()) return null;
+                    current = new URL(url, loc.trim()).toString();
+                    continue;
+                }
+                HlsUpstreamResult result = new HlsUpstreamResult();
+                result.conn = conn;
+                result.status = code;
+                result.finalUrl = current;
+                return result;
+            } catch (Exception e) {
+                if (conn != null) conn.disconnect();
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private String rewriteM3u8Playlist(String content, String baseUrl, ProxyEntry parent) {
+        StringBuilder out = new StringBuilder(content.length() + 1024);
+        String[] lines = content.split("\\r?\\n");
+        boolean nextLineIsVariantPlaylist = false;
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                out.append('\n');
+                continue;
+            }
+            if (trimmed.startsWith("#")) {
+                String upper = trimmed.toUpperCase(Locale.ROOT);
+                if (upper.startsWith("#EXT-X-STREAM-INF")) {
+                    nextLineIsVariantPlaylist = true;
+                }
+                if (upper.startsWith("#EXT-X-KEY") && upper.contains("AES-128")) {
+                    parent.aes128Flag.set(true);
+                }
+                if (trimmed.contains("URI=\"") || trimmed.contains("URI =\"")) {
+                    boolean isKeyLine = upper.startsWith("#EXT-X-KEY");
+                    boolean isMapLine = upper.startsWith("#EXT-X-MAP");
+                    boolean isMediaLine = upper.startsWith("#EXT-X-MEDIA") || upper.startsWith("#EXT-X-I-FRAME-STREAM-INF");
+                    Matcher m = URI_ATTR_PATTERN.matcher(line);
+                    StringBuffer sb = new StringBuffer();
+                    while (m.find()) {
+                        String rawUri = m.group(2);
+                        String abs = resolveRelativeUrl(baseUrl, rawUri);
+                        if (isAllowedRemoteHttpUrl(abs)) {
+                            String fname;
+                            if (isMediaLine || abs.toLowerCase(Locale.ROOT).contains(".m3u8")) {
+                                fname = "playlist.m3u8";
+                            } else if (isKeyLine) {
+                                fname = "key.bin";
+                            } else if (isMapLine) {
+                                fname = "init.mp4";
+                            } else {
+                                fname = "seg.ts";
+                            }
+                            String proxied = registerHlsInternal(
+                                    abs, parent.referer, parent.origin, parent.userAgent, parent.cookie,
+                                    parent.useProxy, parent.pageUrl, parent.preferNoReferer, fname, parent.aes128Flag
+                            );
+                            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(1) + proxied + m.group(3)));
+                        } else {
+                            m.appendReplacement(sb, Matcher.quoteReplacement(m.group(0)));
+                        }
+                    }
+                    m.appendTail(sb);
+                    out.append(sb).append('\n');
+                } else {
+                    out.append(line).append('\n');
+                }
+            } else {
+                String abs = resolveRelativeUrl(baseUrl, trimmed);
+                if (isAllowedRemoteHttpUrl(abs)) {
+                    String lowAbs = abs.toLowerCase(Locale.ROOT);
+                    boolean isPl = nextLineIsVariantPlaylist || lowAbs.contains(".m3u8") || lowAbs.contains("/playlist");
+                    String fname = isPl ? "playlist.m3u8" : (lowAbs.contains(".m4s") ? "seg.m4s" : "seg.ts");
+                    String proxied = registerHlsInternal(
+                            abs, parent.referer, parent.origin, parent.userAgent, parent.cookie,
+                            parent.useProxy, parent.pageUrl, parent.preferNoReferer, fname, parent.aes128Flag
+                    );
+                    out.append(proxied).append('\n');
+                } else {
+                    out.append(line).append('\n');
+                }
+                nextLineIsVariantPlaylist = false;
+            }
+        }
+        return out.toString();
+    }
+
+    private static void writeHttpChunk(OutputStream out, byte[] data, int offset, int length) throws IOException {
+        if (length <= 0) return;
+        String hex = Integer.toHexString(length) + "\r\n";
+        out.write(hex.getBytes(StandardCharsets.ISO_8859_1));
+        out.write(data, offset, length);
+        out.write("\r\n".getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    private static void drainAndDisconnect(HttpURLConnection conn) {
+        if (conn == null) return;
+        try {
+            InputStream es = conn.getErrorStream();
+            if (es != null) {
+                byte[] buf = new byte[512];
+                int total = 0;
+                int n;
+                while (total < 2048 && (n = es.read(buf)) != -1) total += n;
+                safeClose(es);
+            }
+        } catch (Exception ignored) {}
+        try {
+            conn.disconnect();
+        } catch (Exception ignored) {}
+    }
+
+    private static long getHlsContentLengthCompat(HttpURLConnection conn) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            return conn.getContentLengthLong();
+        }
+        String raw = conn.getHeaderField("Content-Length");
+        if (raw != null && !raw.trim().isEmpty()) {
+            try { return Long.parseLong(raw.trim()); } catch (Exception ignored) {}
+        }
+        return conn.getContentLength();
+    }
+
+    private static String resolveRelativeUrl(String baseUrl, String relative) {
+        try {
+            return new URL(new URL(baseUrl), relative).toString();
+        } catch (Exception e) {
+            return relative;
+        }
+    }
+
+    private static int readUpTo(InputStream in, byte[] target) throws IOException {
+        int total = 0;
+        while (total < target.length) {
+            int n = in.read(target, total, target.length - total);
+            if (n == -1) break;
+            total += n;
+        }
+        return total;
+    }
+
+    private static boolean startsWithExtM3u(byte[] bytes, int len) {
+        int i = 0;
+        if (len >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) i = 3;
+        while (i < len && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n')) i++;
+        if (i + 7 > len) return false;
+        String head = new String(bytes, i, 7, StandardCharsets.ISO_8859_1);
+        return "#EXTM3U".equalsIgnoreCase(head);
+    }
+
+    private static boolean looksLikeHtmlBytes(byte[] bytes, int len) {
+        int sampleLen = Math.min(len, 256);
+        String sample = new String(bytes, 0, sampleLen, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+        return sample.startsWith("<!doctype") || sample.startsWith("<html") || sample.startsWith("<head");
+    }
+
+    private static boolean isBinaryMediaMagic(byte[] bytes, int len) {
+        if (len >= 1 && (bytes[0] & 0xFF) == 0x47) return true;
+        if (len >= 8 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p') return true;
+        if (len >= 8 && bytes[4] == 'm' && bytes[5] == 'o' && bytes[6] == 'o' && bytes[7] == 'f') return true;
+        return false;
+    }
+
+    private static int findWrappedTsOffset(byte[] bytes, int len, boolean allowGenericScan) {
+        if (len <= 32) return 0;
+        if ((bytes[0] & 0xFF) == 0x47) return 0;
+        if (isBinaryMediaMagic(bytes, len)) return 0;
+        if (len >= 3 && bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3') return 0;
+        if (len >= 4 && (bytes[0] & 0xFF) == 0x1A && (bytes[1] & 0xFF) == 0x45
+                && (bytes[2] & 0xFF) == 0xDF && (bytes[3] & 0xFF) == 0xA3) return 0;
+
+        boolean isBmp = bytes[0] == 0x42 && bytes[1] == 0x4D;
+        boolean isPng = (bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47;
+        boolean isGif = bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8';
+        boolean isJpg = (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF;
+        boolean isWebp = bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && len >= 12 && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P';
+        boolean isWoff = bytes[0] == 'w' && bytes[1] == 'O' && bytes[2] == 'F' && (bytes[3] == 'F' || bytes[3] == '2');
+
+        if (isBmp || isPng || isGif || isJpg || isWebp || isWoff) {
+            int limit = Math.min(len - 1, 16384);
+            for (int i = 8; i < limit; i++) {
+                if ((bytes[i] & 0xFF) == 0x47
+                        && (i + 188 < len && (bytes[i + 188] & 0xFF) == 0x47)
+                        && (i + 376 >= len || (bytes[i + 376] & 0xFF) == 0x47)) {
+                    return i;
+                }
+            }
+        } else if (allowGenericScan && len >= 565) {
+            int limit = Math.min(len - 565, 16384);
+            for (int i = 1; i <= limit; i++) {
+                if ((bytes[i] & 0xFF) == 0x47
+                        && (bytes[i + 188] & 0xFF) == 0x47
+                        && (bytes[i + 376] & 0xFF) == 0x47
+                        && (bytes[i + 564] & 0xFF) == 0x47) {
+                    return i;
+                }
+            }
+        }
+        return 0;
+    }
+
+    private static boolean looksLikeNonMediaTextError(byte[] bytes, int offset, int len) {
+        int avail = len - offset;
+        if (avail <= 0) return true;
+        int first = bytes[offset] & 0xFF;
+        if (first == 0x47) return false;
+        if (avail >= 3 && bytes[offset] == 'I' && bytes[offset + 1] == 'D' && bytes[offset + 2] == '3') return false;
+        if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't' && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return false;
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o' && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'f') return false;
+        if (avail >= 8 && bytes[offset + 4] == 's' && bytes[offset + 5] == 't' && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return false;
+        int checkLen = Math.min(avail, 256);
+        int printable = 0;
+        for (int i = 0; i < checkLen; i++) {
+            int b = bytes[offset + i] & 0xFF;
+            if ((b >= 0x20 && b <= 0x7E) || b == '\r' || b == '\n' || b == '\t') printable++;
+        }
+        return printable >= (checkLen * 95) / 100;
+    }
+
+    private static String resolveHlsMediaContentType(
+            byte[] bytes, int offset, int len, String lowerCt, String url, String lowerFileName
+    ) {
+        int avail = len - offset;
+        if (avail >= 189 && (bytes[offset] & 0xFF) == 0x47 && (bytes[offset + 188] & 0xFF) == 0x47) return "video/mp2t";
+        if (avail >= 197 && (bytes[offset + 4] & 0xFF) == 0x47 && (bytes[offset + 196] & 0xFF) == 0x47) return "video/mp2t";
+        if (avail >= 1 && avail < 189 && (bytes[offset] & 0xFF) == 0x47
+                && ((lowerFileName != null && lowerFileName.endsWith(".ts")) || lowerCt.contains("mp2t"))) {
+            return "video/mp2t";
+        }
+        if (avail >= 8 && bytes[offset + 4] == 'f' && bytes[offset + 5] == 't' && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return "video/mp4";
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o' && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'v') return "video/mp4";
+        if (avail >= 8 && bytes[offset + 4] == 'm' && bytes[offset + 5] == 'o' && bytes[offset + 6] == 'o' && bytes[offset + 7] == 'f') return "video/mp4";
+        if (avail >= 8 && bytes[offset + 4] == 's' && bytes[offset + 5] == 't' && bytes[offset + 6] == 'y' && bytes[offset + 7] == 'p') return "video/mp4";
+        if (avail >= 4 && (bytes[offset] & 0xFF) == 0x1A && (bytes[offset + 1] & 0xFF) == 0x45
+                && (bytes[offset + 2] & 0xFF) == 0xDF && (bytes[offset + 3] & 0xFF) == 0xA3) {
+            int scan = Math.min(avail, 128);
+            String ebmlHeader = new String(bytes, offset, scan, StandardCharsets.ISO_8859_1).toLowerCase(Locale.ROOT);
+            return ebmlHeader.contains("webm") ? "video/webm" : "video/x-matroska";
+        }
+        if (avail >= 4 && bytes[offset] == 'F' && bytes[offset + 1] == 'L' && bytes[offset + 2] == 'V' && (bytes[offset + 3] & 0xFF) == 0x01) {
+            return "video/x-flv";
+        }
+        if (lowerCt.startsWith("video/") || lowerCt.startsWith("audio/")) {
+            return lowerCt.split(";")[0].trim();
+        }
+        if (lowerFileName != null && lowerFileName.endsWith(".ts")) return "video/mp2t";
+        if (lowerFileName != null && (lowerFileName.endsWith(".mp4") || lowerFileName.endsWith(".m4s"))) return "video/mp4";
+        if (lowerFileName != null && lowerFileName.endsWith(".mkv")) return "video/x-matroska";
+        if (lowerFileName != null && lowerFileName.endsWith(".webm")) return "video/webm";
+        if (url != null && url.toLowerCase(Locale.ROOT).contains(".mp4")) return "video/mp4";
+        return "application/octet-stream";
     }
 }

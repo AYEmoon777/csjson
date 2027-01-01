@@ -11,9 +11,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -289,9 +291,7 @@ fun NativeDockedVideoDetailDrawer(
         if (parsedLines.isNotEmpty()) {
             parsedLines
         } else {
-            val fallbackEps = parseYoutubePlaylistEpisodes(session.playlistJson).map { (name, url) ->
-                NativeVodEpisode(name = name, url = url, isHls = NativeStore.isHlsStreamUrl(url))
-            }
+            val fallbackEps = parseYoutubePlaylistFullEpisodes(session.playlistJson)
             if (fallbackEps.isNotEmpty()) {
                 listOf(
                     NativeVodPlayLine(
@@ -1167,12 +1167,14 @@ private fun DetailMetaRow(label: String, value: String) {
  * Companion Watch History list rendered directly underneath VideoTitleInfoCard
  * (1:1 port of Web `WatchHistoryView companionMode` excluding the active playing video).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NativeYoutubeCompanionHistoryList(
     items: List<NativeWatchHistoryItem>,
     excludeKey: String?,
     globalProxyEnabled: Boolean,
     onSelectItem: (NativeWatchHistoryItem) -> Unit,
+    onOpenPlayPage: (NativeWatchHistoryItem) -> Unit = {},
     onOpenInBrowser: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1202,7 +1204,7 @@ fun NativeYoutubeCompanionHistoryList(
                     color = StreamForgeLightColors.Slate600,
                 )
                 Text(
-                    text = "点击原地切换播放",
+                    text = "单击切播 · 双击开播放页",
                     fontSize = 10.5.sp,
                     color = StreamForgeLightColors.Slate400,
                 )
@@ -1244,7 +1246,10 @@ fun NativeYoutubeCompanionHistoryList(
                     shape = RoundedCornerShape(11.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onSelectItem(item) },
+                        .combinedClickable(
+                            onClick = { onSelectItem(item) },
+                            onDoubleClick = { onOpenPlayPage(item) },
+                        ),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1399,22 +1404,37 @@ private fun DetailMetaChip(text: String, bg: Color, fg: Color) {
     }
 }
 
-internal fun parseYoutubePlaylistEpisodes(playlistJson: String): List<Pair<String, String>> {
+internal fun parseYoutubePlaylistFullEpisodes(playlistJson: String): List<NativeVodEpisode> {
     val trimmed = playlistJson.trim()
     if (trimmed.isEmpty()) return emptyList()
     return try {
         val arr = JSONArray(trimmed)
-        val out = ArrayList<Pair<String, String>>(arr.length())
+        val out = ArrayList<NativeVodEpisode>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
             val name = obj.optString("name", "").ifBlank { "第${i + 1}集" }
             val url = obj.optString("url", "").trim()
-            if (url.isNotEmpty()) out.add(name to url)
+            if (url.isNotEmpty()) {
+                out.add(
+                    NativeVodEpisode(
+                        name = name,
+                        url = url,
+                        isHls = obj.optBoolean("isHls", NativeStore.isHlsStreamUrl(url)),
+                        referer = obj.optString("referer", "").trim(),
+                        origin = obj.optString("origin", "").trim(),
+                        preferNoReferer = obj.optBoolean("preferNoReferer", false),
+                    )
+                )
+            }
         }
         out
     } catch (_: Throwable) {
         emptyList()
     }
+}
+
+internal fun parseYoutubePlaylistEpisodes(playlistJson: String): List<Pair<String, String>> {
+    return parseYoutubePlaylistFullEpisodes(playlistJson).map { it.name to it.url }
 }
 
 internal fun formatYtTime(ms: Long): String {

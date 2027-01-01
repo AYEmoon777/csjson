@@ -123,6 +123,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -130,6 +131,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -139,10 +141,15 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -193,6 +200,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         const val EXTRA_INTRO_SKIP_SEC = "introSkipSec"
         const val EXTRA_PAGE_URL = "pageUrl"
         const val EXTRA_USE_PROXY = "useProxy"
+        const val EXTRA_PREFER_NO_REFERER = "preferNoReferer"
 
         const val RESULT_POSITION_MS = "positionMs"
         const val RESULT_DURATION_MS = "durationMs"
@@ -228,6 +236,9 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val name: String,
         val url: String,
         val isHls: Boolean,
+        val referer: String = "",
+        val origin: String = "",
+        val preferNoReferer: Boolean = false,
     )
 
     private var exoPlayer: ExoPlayer? = null
@@ -276,8 +287,14 @@ class NativeComposePlayerActivity : ComponentActivity() {
     private val currentPageUrlState = mutableStateOf("")
     private var currentUseProxy: Boolean = false
     private var currentReferer: String = ""
+    private var currentOrigin: String = ""
     private var currentUserAgent: String = ""
     private var currentCookie: String = ""
+    private var currentPreferNoReferer: Boolean = false
+    private var autoRetryStage: Int = 0
+    private var forceLocalHlsProxy: Boolean = false
+    private var activeLoadNonce: Int = 0
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val asrControlLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -366,13 +383,15 @@ class NativeComposePlayerActivity : ComponentActivity() {
         currentStreamUrlState.value = streamUrl
         currentPageUrlState.value = intent.getStringExtra(EXTRA_PAGE_URL)?.trim().orEmpty()
         currentUseProxy = intent.getBooleanExtra(EXTRA_USE_PROXY, false)
+        currentPreferNoReferer = intent.getBooleanExtra(EXTRA_PREFER_NO_REFERER, false)
         val headersMap = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
-        currentReferer = headersMap.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+        currentReferer = if (currentPreferNoReferer) "" else headersMap.entries.firstOrNull { it.key.equals("referer", ignoreCase = true) }?.value.orEmpty()
+        currentOrigin = if (currentPreferNoReferer) "" else headersMap.entries.firstOrNull { it.key.equals("origin", ignoreCase = true) }?.value.orEmpty()
         currentUserAgent = headersMap.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
         currentCookie = headersMap.entries.firstOrNull { it.key.equals("cookie", ignoreCase = true) }?.value.orEmpty()
         val startPosMs = max(0L, intent.getLongExtra(EXTRA_START_POSITION_MS, 0L))
         val isHlsHint = intent.getBooleanExtra(EXTRA_IS_HLS, false) ||
-            streamUrl.lowercase().contains(".m3u8")
+            NativeStore.isHlsStreamUrl(streamUrl)
         currentIsHls = isHlsHint
         currentIsHlsState.value = isHlsHint
 
@@ -480,22 +499,22 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
         cachedHttpFactory = httpFactory
 
-        val mediaSource = buildMediaSource(streamUrl, isHlsHint, httpFactory)
-
         val player = ExoPlayer.Builder(this, renderersFactory)
             .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
-        player.setSeekParameters(if (isHlsHint) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-        player.setPlaybackSpeed(playbackSpeedState.floatValue)
-        player.setMediaSource(mediaSource)
-        if (startPosMs > 0L) {
-            player.seekTo(startPosMs)
-        }
-        player.playWhenReady = true
-        player.prepare()
         exoPlayer = player
+        prepareAndPlayStream(
+            rawUrl = streamUrl,
+            isHlsHint = isHlsHint,
+            seekPosMs = startPosMs,
+            stripReferer = currentPreferNoReferer,
+            forceHls = false,
+            allowChunkless = true,
+            forceLocalProxy = false,
+            stage = 0,
+        )
 
         try {
             engine.setEnabled(subtitleEnabledState.value)
@@ -637,6 +656,8 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     orientationLockMode = orientationLockModeState.value,
                     onToggleOrientation = { toggleScreenOrientation() },
                     onEnterPip = { enterSystemPip() },
+                    onAutoRetryPlaybackError = { error -> handleComposePlaybackErrorRetry(error) },
+                    onFormatPlaybackError = { error -> describeComposePlaybackError(error) },
                     onClose = { finishWithResult() },
                 )
             }
@@ -882,10 +903,25 @@ class NativeComposePlayerActivity : ComponentActivity() {
         finish()
     }
 
+    private fun isDisguisedHlsUrl(rawUrl: String): Boolean {
+        val low = rawUrl.trim().lowercase(Locale.US)
+        if (low.isEmpty()) return false
+        val path = low.substringBefore('?').substringBefore('#')
+        if (path.contains("f4splay.") || path.contains("/u/") || path.contains("/v/eyj") || Regex("/hls\\d*/").containsMatchIn(path)) {
+            return true
+        }
+        if (path.endsWith(".txt") && !path.endsWith(".vtt") && !path.endsWith(".srt")) {
+            return true
+        }
+        val hasKnownStdExt = path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") || path.endsWith(".flv")
+        return !hasKnownStdExt
+    }
+
     private fun buildMediaSource(
         url: String,
         isHlsHint: Boolean,
         httpFactory: DefaultHttpDataSource.Factory,
+        allowChunkless: Boolean = true,
     ): MediaSource {
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(url))
         if (isHlsHint) {
@@ -894,7 +930,7 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val mediaItem = mediaItemBuilder.build()
         return if (isHlsHint) {
             HlsMediaSource.Factory(httpFactory)
-                .setAllowChunklessPreparation(true)
+                .setAllowChunklessPreparation(allowChunkless)
                 .createMediaSource(mediaItem)
         } else {
             DefaultMediaSourceFactory(this)
@@ -903,9 +939,171 @@ class NativeComposePlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun switchToEpisode(targetIndex: Int) {
+    private fun prepareAndPlayStream(
+        rawUrl: String,
+        isHlsHint: Boolean,
+        seekPosMs: Long,
+        stripReferer: Boolean = false,
+        forceHls: Boolean = false,
+        allowChunkless: Boolean = true,
+        forceLocalProxy: Boolean = false,
+        stage: Int = 0,
+    ) {
         val player = exoPlayer ?: return
-        val httpFactory = cachedHttpFactory ?: return
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isEmpty()) return
+        val nonce = ++activeLoadNonce
+        autoRetryStage = stage
+        forceLocalHlsProxy = forceLocalProxy
+        val effectiveStripRef = stripReferer || currentPreferNoReferer
+        val effectiveReferer = if (effectiveStripRef) "" else currentReferer.trim()
+        val effectiveOrigin = if (effectiveStripRef) "" else currentOrigin.trim()
+        val effectiveUa = currentUserAgent.trim()
+        val effectiveCookie = currentCookie.trim()
+        val effectiveHls = forceHls || isHlsHint || NativeStore.isHlsStreamUrl(cleanUrl)
+        val useUpstreamSocks = currentUseProxy && ProxyRouter.isEnabled()
+        val useHlsLoopback = effectiveHls && (forceLocalProxy || useUpstreamSocks || isDisguisedHlsUrl(cleanUrl))
+        val useProgressiveLoopback = !effectiveHls && useUpstreamSocks
+
+        activityScope.launch {
+            val resolvedUrl = withContext(Dispatchers.IO) {
+                if (useHlsLoopback) {
+                    try {
+                        LocalMediaProxy.getInstance().registerHls(
+                            cleanUrl,
+                            effectiveReferer,
+                            effectiveOrigin,
+                            effectiveUa,
+                            effectiveCookie,
+                            useUpstreamSocks,
+                            currentPageUrlState.value,
+                            effectiveStripRef,
+                        ).ifBlank { cleanUrl }
+                    } catch (_: Throwable) {
+                        cleanUrl
+                    }
+                } else if (useProgressiveLoopback) {
+                    try {
+                        LocalMediaProxy.getInstance().register(
+                            cleanUrl,
+                            effectiveReferer,
+                            effectiveOrigin,
+                            effectiveUa,
+                            effectiveCookie,
+                            true,
+                            "stream.mp4",
+                        ).ifBlank { cleanUrl }
+                    } catch (_: Throwable) {
+                        cleanUrl
+                    }
+                } else {
+                    cleanUrl
+                }
+            }
+            if (nonce != activeLoadNonce || isFinishing || isDestroyed) return@launch
+            val usingLocalProxy = (useHlsLoopback || useProgressiveLoopback) && resolvedUrl != cleanUrl
+            val httpFactory = DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(22000)
+            if (!usingLocalProxy) {
+                val hdrs = LinkedHashMap<String, String>()
+                if (effectiveReferer.isNotBlank()) hdrs["Referer"] = effectiveReferer
+                if (effectiveOrigin.isNotBlank()) hdrs["Origin"] = effectiveOrigin
+                if (effectiveUa.isNotBlank()) {
+                    hdrs["User-Agent"] = effectiveUa
+                    httpFactory.setUserAgent(effectiveUa)
+                }
+                if (effectiveCookie.isNotBlank()) hdrs["Cookie"] = effectiveCookie
+                if (hdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(hdrs)
+            }
+            cachedHttpFactory = httpFactory
+            currentIsHls = effectiveHls
+            currentIsHlsState.value = effectiveHls
+            try {
+                player.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
+                player.setPlaybackSpeed(playbackSpeedState.floatValue)
+                player.setMediaSource(buildMediaSource(resolvedUrl, effectiveHls, httpFactory, allowChunkless = allowChunkless))
+                if (seekPosMs > 0L) {
+                    player.seekTo(seekPosMs)
+                } else {
+                    player.seekTo(0L)
+                }
+                player.playWhenReady = true
+                player.prepare()
+                subtitleEngine?.onSeek()
+            } catch (t: Throwable) {
+                CrashLogManager.recordThrowable(this@NativeComposePlayerActivity, "compose_player", "error", "prepareAndPlayStream", t, Thread.currentThread().name)
+            }
+        }
+    }
+
+    private fun handleComposePlaybackErrorRetry(error: PlaybackException): Boolean {
+        val player = exoPlayer ?: return false
+        val url = currentStreamUrl.trim()
+        if (url.isEmpty()) return false
+        val resumePos = max(0L, player.currentPosition)
+        val curHls = currentIsHls || NativeStore.isHlsStreamUrl(url)
+        val hasRef = currentReferer.isNotBlank() || currentOrigin.isNotBlank()
+        if (autoRetryStage < 1 && (!curHls || !forceLocalHlsProxy)) {
+            prepareAndPlayStream(
+                rawUrl = url,
+                isHlsHint = true,
+                seekPosMs = resumePos,
+                stripReferer = false,
+                forceHls = true,
+                allowChunkless = false,
+                forceLocalProxy = true,
+                stage = 1,
+            )
+            return true
+        }
+        if (autoRetryStage < 2 && hasRef && !currentPreferNoReferer) {
+            prepareAndPlayStream(
+                rawUrl = url,
+                isHlsHint = curHls || !url.contains(".mp4", ignoreCase = true),
+                seekPosMs = resumePos,
+                stripReferer = true,
+                forceHls = curHls || !url.contains(".mp4", ignoreCase = true),
+                allowChunkless = false,
+                forceLocalProxy = true,
+                stage = 2,
+            )
+            return true
+        }
+        return false
+    }
+
+    private fun describeComposePlaybackError(error: PlaybackException): String {
+        var cur: Throwable? = error.cause
+        var depth = 0
+        while (cur != null && depth < 6) {
+            when (cur) {
+                is HttpDataSource.InvalidResponseCodeException -> {
+                    val code = cur.responseCode
+                    return when (code) {
+                        403 -> "HTTP 403（防盗链拒绝或链接已过期）"
+                        404, 410 -> "HTTP $code（资源不存在或已失效）"
+                        401 -> "HTTP 401（需要站点登录/Cookie）"
+                        else -> "HTTP $code（源站响应异常）"
+                    }
+                }
+                is UnrecognizedInputFormatException -> return "格式不识别（非标准MP4/HLS清单）"
+                is ParserException -> return "流清单解析失败（可能是伪装分片或加密）"
+                is HttpDataSource.HttpDataSourceException -> {
+                    val m = cur.cause?.message ?: cur.message ?: ""
+                    if (m.contains("Unable to resolve host", true)) return "域名解析失败（检查网络或代理）"
+                    if (m.contains("timeout", true) || m.contains("timed out", true)) return "连接源站超时（检查网络或代理）"
+                    if (m.contains("SSL", true) || m.contains("Cert", true)) return "HTTPS 证书校验异常"
+                }
+            }
+            cur = cur.cause
+            depth++
+        }
+        return error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+    }
+
+    private fun switchToEpisode(targetIndex: Int) {
         if (targetIndex !in playlist.indices) return
         val ep = playlist[targetIndex]
         val isHls = ep.isHls || NativeStore.isHlsStreamUrl(ep.url)
@@ -914,18 +1112,20 @@ class NativeComposePlayerActivity : ComponentActivity() {
         currentStreamUrlState.value = ep.url
         currentIsHls = isHls
         currentIsHlsState.value = isHls
+        if (ep.referer.isNotBlank()) currentReferer = ep.referer
+        if (ep.origin.isNotBlank()) currentOrigin = ep.origin
+        currentPreferNoReferer = ep.preferNoReferer
         currentTitleState.value = if (baseTitleText.isNotBlank()) "$baseTitleText · ${ep.name}" else ep.name
-        try {
-            player.setSeekParameters(if (isHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            player.setPlaybackSpeed(playbackSpeedState.floatValue)
-            player.setMediaSource(buildMediaSource(ep.url, isHls, httpFactory))
-            player.seekTo(0L)
-            player.playWhenReady = true
-            player.prepare()
-            subtitleEngine?.onSeek()
-        } catch (t: Throwable) {
-            CrashLogManager.recordThrowable(this, "compose_player", "error", "switchToEpisode", t, Thread.currentThread().name)
-        }
+        prepareAndPlayStream(
+            rawUrl = ep.url,
+            isHlsHint = isHls,
+            seekPosMs = 0L,
+            stripReferer = ep.preferNoReferer,
+            forceHls = false,
+            allowChunkless = true,
+            forceLocalProxy = false,
+            stage = 0,
+        )
     }
 
     /** Switches the live ExoPlayer instance in place to a new HLS variant, crawled episode, or watch history item. */
@@ -939,7 +1139,6 @@ class NativeComposePlayerActivity : ComponentActivity() {
         cookie: String,
         startPositionMs: Long = 0L,
     ) {
-        val player = exoPlayer ?: return
         val cleanUrl = newUrl.trim()
         if (cleanUrl.isEmpty()) return
         val effectiveHls = isHls || NativeStore.isHlsStreamUrl(cleanUrl)
@@ -953,40 +1152,23 @@ class NativeComposePlayerActivity : ComponentActivity() {
         if (newPageUrl.isNotBlank()) {
             currentPageUrlState.value = newPageUrl.trim()
         }
-        if (referer.isNotBlank()) currentReferer = referer.trim()
+        if (referer.isNotBlank()) {
+            currentReferer = referer.trim()
+            currentOrigin = NativeStore.safeOriginOf(currentReferer)
+            currentPreferNoReferer = false
+        }
         if (userAgent.isNotBlank()) currentUserAgent = userAgent.trim()
         if (cookie.isNotBlank()) currentCookie = cookie.trim()
-
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(12000)
-            .setReadTimeoutMs(18000)
-        val hdrs = LinkedHashMap<String, String>()
-        if (currentReferer.isNotBlank()) hdrs["Referer"] = currentReferer
-        if (currentUserAgent.isNotBlank()) {
-            hdrs["User-Agent"] = currentUserAgent
-            httpFactory.setUserAgent(currentUserAgent)
-        }
-        if (currentCookie.isNotBlank()) hdrs["Cookie"] = currentCookie
-        if (hdrs.isNotEmpty()) {
-            httpFactory.setDefaultRequestProperties(hdrs)
-        }
-        cachedHttpFactory = httpFactory
-        try {
-            player.setSeekParameters(if (effectiveHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            player.setPlaybackSpeed(playbackSpeedState.floatValue)
-            player.setMediaSource(buildMediaSource(cleanUrl, effectiveHls, httpFactory))
-            if (startPositionMs > 0L) {
-                player.seekTo(startPositionMs)
-            } else {
-                player.seekTo(0L)
-            }
-            player.playWhenReady = true
-            player.prepare()
-            subtitleEngine?.onSeek()
-        } catch (t: Throwable) {
-            CrashLogManager.recordThrowable(this, "compose_player", "error", "switchDirectStreamInPlace", t, Thread.currentThread().name)
-        }
+        prepareAndPlayStream(
+            rawUrl = cleanUrl,
+            isHlsHint = effectiveHls,
+            seekPosMs = startPositionMs,
+            stripReferer = currentPreferNoReferer,
+            forceHls = false,
+            allowChunkless = true,
+            forceLocalProxy = false,
+            stage = 0,
+        )
     }
 
     /** Re-prepares the active MediaSource at the current playback position to recover from CDN stalls or anti-hotlink 403s. */
@@ -994,40 +1176,22 @@ class NativeComposePlayerActivity : ComponentActivity() {
         val player = exoPlayer ?: return
         val url = currentStreamUrl.trim()
         if (url.isEmpty()) return
-        val httpFactory = if (stripReferer) {
+        if (stripReferer) {
             currentReferer = ""
-            val rebuilt = DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(12000)
-                .setReadTimeoutMs(18000)
-            val hdrs = LinkedHashMap<String, String>()
-            if (currentUserAgent.isNotBlank()) {
-                hdrs["User-Agent"] = currentUserAgent
-                rebuilt.setUserAgent(currentUserAgent)
-            }
-            if (currentCookie.isNotBlank()) hdrs["Cookie"] = currentCookie
-            if (hdrs.isNotEmpty()) {
-                rebuilt.setDefaultRequestProperties(hdrs)
-            }
-            cachedHttpFactory = rebuilt
-            rebuilt
-        } else {
-            cachedHttpFactory ?: return
+            currentOrigin = ""
+            currentPreferNoReferer = true
         }
         val resumePos = max(0L, player.currentPosition)
-        try {
-            player.setSeekParameters(if (currentIsHls) SeekParameters.DEFAULT else SeekParameters.CLOSEST_SYNC)
-            player.setPlaybackSpeed(playbackSpeedState.floatValue)
-            player.setMediaSource(buildMediaSource(url, currentIsHls, httpFactory))
-            if (resumePos > 0L) {
-                player.seekTo(resumePos)
-            }
-            player.playWhenReady = true
-            player.prepare()
-            subtitleEngine?.onSeek()
-        } catch (t: Throwable) {
-            CrashLogManager.recordThrowable(this, "compose_player", "error", "reloadCurrentStream", t, Thread.currentThread().name)
-        }
+        prepareAndPlayStream(
+            rawUrl = url,
+            isHlsHint = currentIsHls,
+            seekPosMs = resumePos,
+            stripReferer = stripReferer || currentPreferNoReferer,
+            forceHls = currentIsHls,
+            allowChunkless = false,
+            forceLocalProxy = currentIsHls || isDisguisedHlsUrl(url),
+            stage = 0,
+        )
     }
 
     private fun parsePlaylistJson(raw: String?): List<PlaylistEpisode> {
@@ -1043,8 +1207,17 @@ class NativeComposePlayerActivity : ComponentActivity() {
                     continue
                 }
                 val name = obj.optString("name", "").trim().ifBlank { "第${i + 1}集" }
-                val isHls = obj.optBoolean("isHls", url.contains(".m3u8", ignoreCase = true))
-                list.add(PlaylistEpisode(name = name, url = url, isHls = isHls))
+                val isHls = obj.optBoolean("isHls", NativeStore.isHlsStreamUrl(url))
+                list.add(
+                    PlaylistEpisode(
+                        name = name,
+                        url = url,
+                        isHls = isHls,
+                        referer = obj.optString("referer", "").trim(),
+                        origin = obj.optString("origin", "").trim(),
+                        preferNoReferer = obj.optBoolean("preferNoReferer", false),
+                    )
+                )
             }
             list
         } catch (_: Exception) {
@@ -1059,6 +1232,10 @@ class NativeComposePlayerActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            activityScope.cancel()
+        } catch (_: Exception) {
+        }
         try {
             subtitleEngine?.release()
         } catch (_: Exception) {
@@ -1160,6 +1337,8 @@ private fun NativeComposePlayerScreen(
     orientationLockMode: String = "auto",
     onToggleOrientation: () -> Unit,
     onEnterPip: () -> Unit,
+    onAutoRetryPlaybackError: (PlaybackException) -> Boolean = { false },
+    onFormatPlaybackError: (PlaybackException) -> String = { it.errorCodeName + (it.message?.let { m -> ": $m" } ?: "") },
     onClose: () -> Unit,
 ) {
     var isPlaying by remember { mutableStateOf(player.isPlaying) }
@@ -1360,8 +1539,13 @@ private fun NativeComposePlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (onAutoRetryPlaybackError(error)) {
+                    isBuffering = true
+                    playbackError = ""
+                    return
+                }
                 isBuffering = false
-                playbackError = error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+                playbackError = onFormatPlaybackError(error)
             }
         }
         player.addListener(listener)

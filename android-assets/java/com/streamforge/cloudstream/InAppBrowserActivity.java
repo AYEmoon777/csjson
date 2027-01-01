@@ -1671,7 +1671,7 @@ public class InAppBrowserActivity extends Activity {
                 + "  try{var vs=w.document.querySelectorAll('video,video source,source');for(var i=0;i<vs.length&&i<30;i++){"
                 + "    var el=vs[i],vEl=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
                 + "    var dur=(vEl&&isFinite(Number(vEl.duration))&&Number(vEl.duration)>0)?Number(vEl.duration):0;"
-                + "    var adFlg=Boolean(dur>0&&dur<75)||isAdEl(el,w);"
+                + "    var adFlg=Boolean(" + (NativeBrowserPlugin.getTinyAdDurationSec() > 0.0 ? "true" : "false") + "&&dur>0&&dur<" + ((int) Math.round(NativeBrowserPlugin.getTinyAdDurationSec())) + ")||isAdEl(el,w);"
                 + "    var cSrc=vEl&&vEl.currentSrc||'';"
                 + "    if(!adFlg&&vEl&&(/^blob:/i.test(cSrc)||(!vEl.paused&&vEl.readyState>=2)))hasBlobPlaying=true;"
                 + "    if(cSrc&&!/^blob:/i.test(cSrc))emit(cSrc,'','',baseHref,adFlg,dur);"
@@ -1834,6 +1834,7 @@ public class InAppBrowserActivity extends Activity {
         final String detectedType = (streamTypeHint != null && !streamTypeHint.isEmpty())
                 ? streamTypeHint
                 : detectStreamType(url);
+        final boolean provisionalAdSuspect = preFlaggedAd && !bypassSkipPattern;
         final JSONObject capturedItem;
         final int count;
         synchronized (capturedStreams) {
@@ -1842,12 +1843,16 @@ public class InAppBrowserActivity extends Activity {
                 boolean wasHeuristicAd = existing.optBoolean("adSuspect", false)
                         && existing.optLong("contentLengthBytes", 0L) <= 0L
                         && existing.optDouble("durationSec", 0.0) <= 0.0;
-                if (!wasHeuristicAd && !(bypassSkipPattern && !NativeBrowserPlugin.isStreamVerifiedReal(existing))) {
+                if (!provisionalAdSuspect && wasHeuristicAd) {
+                    // Clean non-ad capture upgrades a provisional adSuspect entry
+                } else if (!bypassSkipPattern || NativeBrowserPlugin.isStreamVerifiedReal(existing)) {
                     return;
                 }
                 try {
-                    existing.remove("adSuspect");
-                    existing.put("probeStatus", "pending");
+                    if (!provisionalAdSuspect) {
+                        existing.remove("adSuspect");
+                        existing.put("probeStatus", "pending");
+                    }
                     if (bypassSkipPattern && !"dash".equals(detectedType)) {
                         existing.put("streamType", "hls");
                     }
@@ -1867,7 +1872,8 @@ public class InAppBrowserActivity extends Activity {
                     if (!referer.isEmpty()) capturedItem.put("referer", referer);
                     if (!origin.isEmpty()) capturedItem.put("origin", origin);
                     capturedItem.put("streamType", detectedType);
-                    capturedItem.put("probeStatus", "pending");
+                    capturedItem.put("probeStatus", provisionalAdSuspect ? "tiny_ad_clip" : "pending");
+                    if (provisionalAdSuspect) capturedItem.put("adSuspect", true);
                     capturedItem.put("_capturedAtMs", System.currentTimeMillis());
                     if (domDurationSec > 0.0) {
                         capturedItem.put("durationSec", Math.round(domDurationSec * 10.0) / 10.0);
@@ -1877,7 +1883,11 @@ public class InAppBrowserActivity extends Activity {
                     return;
                 }
             }
-            filteredAdUrls.remove(url);
+            if (provisionalAdSuspect) {
+                filteredAdUrls.add(url);
+            } else {
+                filteredAdUrls.remove(url);
+            }
             filteredAdCount = filteredAdUrls.size();
             count = capturedStreams.size();
         }

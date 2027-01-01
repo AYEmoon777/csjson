@@ -788,6 +788,31 @@ export function WatchHistoryView({
     }
   }
 
+  function resolveHistoryPlayPageUrl(item: WatchHistoryItem): string {
+    const directPage = getResumeTargetPageUrl(item);
+    if (directPage) return directPage;
+    const candidates = [item.pageUrl, item.detailUrl, item.siteUrl];
+    for (const raw of candidates) {
+      const clean = String(raw || '').trim();
+      if (/^https?:\/\//i.test(clean)) return clean;
+    }
+    return '';
+  }
+
+  function triggerOpenPlayPageWithFeedback(item: WatchHistoryItem) {
+    if (singleTapHintTimerRef.current !== null) {
+      window.clearTimeout(singleTapHintTimerRef.current);
+      singleTapHintTimerRef.current = null;
+    }
+    setHintId(null);
+    const targetUrl = resolveHistoryPlayPageUrl(item);
+    if (targetUrl) {
+      onOpenInBrowser(targetUrl, item.useProxy !== false);
+    } else {
+      setExpandedId(item.id);
+    }
+  }
+
   function handleCoverTouchEnd(item: WatchHistoryItem, e: React.TouchEvent) {
     const start = touchMoveRef.current;
     touchMoveRef.current = null;
@@ -805,7 +830,7 @@ export function WatchHistoryView({
     ) {
       lastTapRef.current = null;
       e.preventDefault();
-      triggerResumeWithFeedback(item, e.currentTarget as HTMLElement);
+      triggerOpenPlayPageWithFeedback(item);
       return;
     }
     lastTapRef.current = { id: item.id, time: now, x, y };
@@ -878,7 +903,7 @@ export function WatchHistoryView({
               )}
             </div>
             <p className="mt-0.5 text-[11px] text-slate-500">
-              双击封面续播 · 删记录保留站点 Cookie · 拿到搜索目录或过验证后自动修复封面
+              双击封面打开播放页 · 点「续播」进入顶格播放 · 删记录保留站点 Cookie
             </p>
           </div>
 
@@ -1230,15 +1255,15 @@ export function WatchHistoryView({
                 <div
                   role="button"
                   tabIndex={0}
-                  aria-label={`${item.title}，双击继续观看`}
+                  aria-label={`${item.title}，双击打开播放页`}
                   onTouchStart={handleCoverTouchStart}
                   onTouchMove={handleCoverTouchMove}
                   onTouchEnd={(e) => handleCoverTouchEnd(item, e)}
-                  onDoubleClick={(e) => triggerResumeWithFeedback(item, e.currentTarget)}
+                  onDoubleClick={() => triggerOpenPlayPageWithFeedback(item)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      triggerResumeWithFeedback(item, e.currentTarget);
+                      triggerOpenPlayPageWithFeedback(item);
                     }
                   }}
                   className={`relative w-full overflow-hidden bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 select-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 ${
@@ -1356,7 +1381,7 @@ export function WatchHistoryView({
                   {showHint && (
                     <div className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 z-[3] flex justify-center">
                       <span className="px-2.5 py-1 rounded-full bg-black/82 text-[11px] font-medium text-white">
-                        双击封面继续观看
+                        双击封面打开播放页
                       </span>
                     </div>
                   )}
@@ -1443,6 +1468,19 @@ export function WatchHistoryView({
                       )}
                     </div>
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      triggerResumeWithFeedback(item, e.currentTarget);
+                    }}
+                    title={item.completed ? '从头重播' : '顶格续播'}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 active:bg-blue-200 text-[11px] font-semibold shrink-0 transition-colors"
+                  >
+                    <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                    <span>{item.completed ? '重播' : '续播'}</span>
+                  </button>
 
                   <span
                     aria-hidden="true"

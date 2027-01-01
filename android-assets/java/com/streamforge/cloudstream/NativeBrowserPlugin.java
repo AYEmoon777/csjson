@@ -221,6 +221,7 @@ public class NativeBrowserPlugin extends Plugin {
         super.load();
         CrashLogManager.install(getContext());
         ProxyRouter.init(getContext());
+        NativeStore.INSTANCE.loadAdFilterConfig(getContext());
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -609,9 +610,20 @@ public class NativeBrowserPlugin extends Plugin {
                         result.put("segmentReachable", false);
                         result.put("probeStatus", "dead_stream");
                         result.put("errorHint", "HTTP " + code);
-                    } else if (code == 403) {
-                        result.put("segmentReachable", false);
-                        result.put("errorHint", "HTTP 403");
+                    } else if (code == 400 || code == 403) {
+                        boolean looksLikeTrackerEndpoint = isSmartOrCustomAdUrl(currentUrl)
+                                || Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find();
+                        boolean hasMediaExt = currentUrl.toLowerCase(Locale.ROOT).matches(".*\\.(?:m3u8|mp4|m4v|mov|mkv|webm|mpd)(?:[?#].*)?$");
+                        if (looksLikeTrackerEndpoint && !isHls && !hasMediaExt) {
+                            result.put("deadStream", true);
+                            result.put("adSuspect", true);
+                            result.put("segmentReachable", false);
+                            result.put("probeStatus", "dead_stream");
+                            result.put("errorHint", "拦截追踪/跳转页(" + code + ")");
+                        } else {
+                            result.put("segmentReachable", false);
+                            result.put("errorHint", "HTTP " + code);
+                        }
                     }
                     return result;
                 }
@@ -865,8 +877,18 @@ public class NativeBrowserPlugin extends Plugin {
                         return result;
                     }
                     // If Java HttpURLConnection received HTML/JSON (often anti-hotlink or CF challenge),
-                    // do NOT blacklist a WebView-captured stream as an ad — keep probeStatus = "unknown".
+                    // do NOT blacklist real media streams; only discard non-media .php/tracker redirectors.
                     if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
+                        boolean looksTrackerHtml = isSmartOrCustomAdUrl(currentUrl)
+                                || Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find();
+                        boolean hasMediaExt = currentUrl.toLowerCase(Locale.ROOT).matches(".*\\.(?:m3u8|mp4|m4v|mov|mkv|webm|mpd)(?:[?#].*)?$");
+                        if (looksTrackerHtml && !isHls && !hasMediaExt) {
+                            result.put("deadStream", true);
+                            result.put("adSuspect", true);
+                            result.put("segmentReachable", false);
+                            result.put("probeStatus", "dead_stream");
+                            result.put("errorHint", "非媒体跳转页");
+                        }
                         return result;
                     }
                     if (isHls || isDashHint || ctIsHls || ctIsDash) {
@@ -884,6 +906,16 @@ public class NativeBrowserPlugin extends Plugin {
                 }
                 // Only classify non-manifest binary/video responses by byte size
                 if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
+                    boolean looksTrackerHtml = isSmartOrCustomAdUrl(currentUrl)
+                            || Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find();
+                    boolean hasMediaExt = currentUrl.toLowerCase(Locale.ROOT).matches(".*\\.(?:m3u8|mp4|m4v|mov|mkv|webm|mpd)(?:[?#].*)?$");
+                    if (looksTrackerHtml && !isHls && !hasMediaExt) {
+                        result.put("deadStream", true);
+                        result.put("adSuspect", true);
+                        result.put("segmentReachable", false);
+                        result.put("probeStatus", "dead_stream");
+                        result.put("errorHint", "非媒体跳转页");
+                    }
                     return result;
                 }
                 long tinyBytesLimit = sTinyAdMp4MaxBytes;
@@ -1238,7 +1270,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "  if(typeof v==='string'){if(!/^blob:/i.test(v)){try{emit(new URL(v,location.href).href,'','',false,0);}catch(e){}}else{setTimeout(function(){scanPerf(true);},350);}}"
                 + "  return sd.set.call(this,v);"
                 + "}});}}catch(e){}"
-                + "try{var oPlay=HTMLMediaElement.prototype.play;if(typeof oPlay==='function'){HTMLMediaElement.prototype.play=function(){try{var cs=this.currentSrc||this.src||'';var dur=(isFinite(Number(this.duration))&&Number(this.duration)>0)?Number(this.duration):0;if(cs&&!/^blob:/i.test(cs)){emit(new URL(cs,location.href).href,'','',dur>0&&dur<75,dur);}else{setTimeout(function(){scanPerf(true);},350);}}catch(e){}return oPlay.apply(this,arguments);};}}catch(e){}"
+                + "try{var oPlay=HTMLMediaElement.prototype.play;if(typeof oPlay==='function'){HTMLMediaElement.prototype.play=function(){try{var cs=this.currentSrc||this.src||'';var dur=(isFinite(Number(this.duration))&&Number(this.duration)>0)?Number(this.duration):0;if(cs&&!/^blob:/i.test(cs)){emit(new URL(cs,location.href).href,'','',(" + (sTinyAdDurationSec > 0.0 ? "true" : "false") + "&&dur>0&&dur<" + ((int) Math.round(sTinyAdDurationSec)) + "),dur);}else{setTimeout(function(){scanPerf(true);},350);}}catch(e){}return oPlay.apply(this,arguments);};}}catch(e){}"
                 + "var scanCount=0;"
                 + "var scan=function(){"
                 + "  scanCount++;"
@@ -1252,7 +1284,7 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    var el=vs[i],vEl=el.tagName==='VIDEO'?el:(el.closest&&el.closest('video'));"
                 + "    var dur=(vEl&&isFinite(Number(vEl.duration))&&Number(vEl.duration)>0)?Number(vEl.duration):0;"
                 + "    var inReal=Boolean(vEl&&(vEl.hasAttribute('controls')||(vEl.videoWidth>=400&&vEl.videoHeight>=220)||(vEl.closest&&vEl.closest('.plyr,.video-js,.dplayer,.artplayer-app,.jwplayer,.MacPlayer,.myui-player,.stui-player,#player'))));"
-                + "    var adF=Boolean(dur>0&&dur<75&&!(inReal&&vEl&&vEl.videoWidth>=640))||Boolean(!inReal&&el.closest&&el.closest('a[target=\"_blank\"]'));"
+                + "    var adF=Boolean(" + (sTinyAdDurationSec > 0.0 ? "true" : "false") + "&&dur>0&&dur<" + ((int) Math.round(sTinyAdDurationSec)) + "&&!(inReal&&vEl&&vEl.videoWidth>=640))||Boolean(!inReal&&el.closest&&el.closest('a[target=\"_blank\"]'));"
                 + "    var cs=vEl&&vEl.currentSrc||'';"
                 + "    if(vEl&&(/^blob:/i.test(cs)||(!vEl.paused&&vEl.readyState>=2)))hasBlobPlaying=true;"
                 + "    if(cs&&!/^blob:/i.test(cs))emit(cs,'','',adF,dur);"
@@ -2790,6 +2822,15 @@ public class NativeBrowserPlugin extends Plugin {
                 + "    }"
                 + "  }"
                 + "}"
+                + "function sniffHeadBytes(ab){"
+                + "  try{if(!ab||ab.byteLength<7)return '';"
+                + "  var u8=new Uint8Array(ab,0,Math.min(128,ab.byteLength));"
+                + "  var i=0;if(u8.length>=3&&u8[0]===0xEF&&u8[1]===0xBB&&u8[2]===0xBF)i=3;"
+                + "  while(i<u8.length&&(u8[i]===32||u8[i]===9||u8[i]===13||u8[i]===10))i++;"
+                + "  var s='';for(var k=i;k<Math.min(u8.length,i+48);k++)s+=String.fromCharCode(u8[k]);"
+                + "  if(s.indexOf('#EXTM3U')===0)return 'extm3u';"
+                + "  if(s.indexOf('<MPD')>=0)return 'mpd';}catch(e){}return '';"
+                + "}"
                 + "function patchWinNetwork(w,baseHref){"
                 + "  if(!w||w.__sfSniffPatched)return;"
                 + "  w.__sfSniffPatched=true;"
@@ -2798,19 +2839,27 @@ public class NativeBrowserPlugin extends Plugin {
                 + "      var reqUrl=typeof input==='string'?input:(input&&input.url?input.url:'');"
                 + "      var m=(init&&init.method)||'GET';"
                 + "      return origFetch.apply(this,arguments).then(function(resp){"
-                + "        try{var ct=((resp&&resp.headers&&resp.headers.get&&resp.headers.get('content-type'))||'').toLowerCase();"
-                + "        var skipBody=/^(?:video|audio|image|font)\\//i.test(ct);"
-                + "        if(!skipBody){var cl=resp.clone();cl.text().then(function(txt){"
+                + "        try{var absUrl=(resp&&resp.url)?resp.url:reqUrl;try{if(absUrl)absUrl=new URL(absUrl,baseHref||w.location.href).href;}catch(e){}"
+                + "        var ct=((resp&&resp.headers&&resp.headers.get&&resp.headers.get('content-type'))||'').toLowerCase();"
+                + "        var clLen=parseInt((resp&&resp.headers&&resp.headers.get&&resp.headers.get('content-length'))||'0',10)||0;"
+                + "        if(ct.indexOf('video/')===0||ct.indexOf('mpegurl')>=0||ct.indexOf('m3u8')>=0){if(absUrl)addStream(absUrl,ct.indexOf('video/')===0?'':'hls','WebView Fetch 响应头','',baseHref);return resp;}"
+                + "        if(ct.indexOf('dash+xml')>=0){if(absUrl)addStream(absUrl,'dash','WebView Fetch MPD','',baseHref);return resp;}"
+                + "        if(ct.indexOf('audio/')===0||ct.indexOf('font/')===0||clLen>1048576)return resp;"
+                + "        if(ct.indexOf('image/')===0||ct.indexOf('octet-stream')>=0||ct.indexOf('binary')>=0){"
+                + "          resp.clone().arrayBuffer().then(function(ab){var kind=sniffHeadBytes(ab);if(kind&&absUrl)addStream(absUrl,kind==='extm3u'?'hls':'dash','WebView 伪装二进制抓流',kind,baseHref);}).catch(function(){});"
+                + "          return resp;"
+                + "        }"
+                + "        var cl=resp.clone();cl.text().then(function(txt){"
                 + "          if(!txt)return;"
-                + "          var absUrl=reqUrl;try{if(reqUrl)absUrl=new URL(reqUrl,baseHref||w.location.href).href;}catch(e){}"
                 + "          if(looksLikeExtM3u(txt)&&absUrl){addStream(absUrl,'hls','WebView #EXTM3U 抓流','extm3u',baseHref);return;}"
+                + "          if(txt.indexOf('<MPD')>=0&&absUrl){addStream(absUrl,'dash','WebView MPD 抓流','mpd',baseHref);return;}"
                 + "          if(txt.length>524288)return;"
                 + "          try{var j=JSON.parse(txt);window.__sfCapturedApis.push({url:absUrl||reqUrl,method:m,keys:j&&typeof j==='object'?Object.keys(j).slice(0,12):[]});scanObj(j,0,baseHref);}catch(e){"
                 + "            if(/<iframe/i.test(txt))addEmbed(txt);"
                 + "            var ms=txt.match(/https?:\\/\\/[^\"'\\s<>]+?(?:\\.m3u8|\\.mp4|\\.mpd)(?:[^\"'\\s<>]*)/gi);"
                 + "            if(ms)for(var i=0;i<ms.length;i++)addStream(ms[i],'','WebView Fetch 抓流','',baseHref);"
                 + "          }"
-                + "        }).catch(function(){});}}catch(e){}"
+                + "        }).catch(function(){});}catch(e){}"
                 + "        return resp;"
                 + "      });"
                 + "    };"
@@ -3161,12 +3210,8 @@ public class NativeBrowserPlugin extends Plugin {
                                 boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(sUrl.toLowerCase(Locale.ROOT)).find();
                                 if ("verified_real".equals(pStatus)) {
                                     hasVerifiedRealRef[0] = true;
-                                    if (!isTxt) {
-                                        // Only start/extend settle wait from a verified reachable stream
-                                        if (verifiedRealStreamAt[0] == 0L || meta.optBoolean("segmentReachable", false)) {
-                                            if (verifiedRealStreamAt[0] == 0L) verifiedRealStreamAt[0] = now;
-                                        }
-                                    }
+                                    // Verified #EXTM3U (including disguised .txt / /u/ streams) starts settle wait window
+                                    if (verifiedRealStreamAt[0] == 0L) verifiedRealStreamAt[0] = now;
                                     long cl = meta.optLong("contentLengthBytes", 0L);
                                     double ds = meta.optDouble("durationSec", 0.0);
                                     String resL = meta.optString("resolutionLabel", "");
@@ -3812,7 +3857,10 @@ public class NativeBrowserPlugin extends Plugin {
                                         long unknownGraceMs = fallbackIsMp4Ref[0]
                                                 ? (filteredAdClipCountRef[0] > 0 ? 7200L : 5500L)
                                                 : (filteredAdClipCountRef[0] > 0 ? 4500L : 3800L);
+                                        boolean embedPendingOrBooting = (!capturedEmbeds.isEmpty() && embedDrillCountRef[0] == 0)
+                                                || (lastEmbedDrillAtRef[0] > 0L && (now - lastEmbedDrillAtRef[0]) < 4800L);
                                         if (verifiedRealStreamAt[0] == 0L
+                                                && !embedPendingOrBooting
                                                 && fallbackUnknownStreamAt[0] > 0L
                                                 && (now - fallbackUnknownStreamAt[0]) >= unknownGraceMs) {
                                             finishSniff.run();
@@ -3824,7 +3872,7 @@ public class NativeBrowserPlugin extends Plugin {
                                         // Multi-iframe universal embed drill-in continues even if only tiny ad clips appeared!
                                         boolean canDrillNext = embedDrillCountRef[0] == 0
                                                 ? ((now - startedAt) >= initialDrillDelay && savedTapGraceMet)
-                                                : (embedDrillCountRef[0] < 2 && (now - lastEmbedDrillAtRef[0]) >= 4200L);
+                                                : (embedDrillCountRef[0] < 3 && (now - lastEmbedDrillAtRef[0]) >= 4200L);
                                         if (!hasVerifiedRealRef[0]
                                                 && canDrillNext
                                                 && firstChallengeAt[0] == 0L
@@ -3834,7 +3882,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                 for (String em : capturedEmbeds) {
                                                     if (isAllowedHttpUrl(em)
                                                             && !triedEmbeds.contains(em)
-                                                            && Pattern.compile("(?:yaplay|parse|jx|artplayer|dplayer|ckplayer|vid=|embed|player|/e/|/v/|/play|stream|video)", Pattern.CASE_INSENSITIVE).matcher(em).find()) {
+                                                            && Pattern.compile("(?:yaplay|f4splay|parse|jx|artplayer|dplayer|ckplayer|vid=|embed|player|/e/|/v/|/play|stream|video)", Pattern.CASE_INSENSITIVE).matcher(em).find()) {
                                                         chosenEmbed = em;
                                                         break;
                                                     }
@@ -3857,7 +3905,7 @@ public class NativeBrowserPlugin extends Plugin {
                                                 realTapCountRef[0] = 0;
                                                 lastRealTapAtRef[0] = 0L;
                                                 // Ensure drilled-in player iframe always gets a fair grace window to init + click play
-                                                long extendedDeadline = Math.min(startedAt + 20000L, Math.max(deadlineAtRef[0], now + 6500L));
+                                                long extendedDeadline = Math.min(startedAt + 24000L, Math.max(deadlineAtRef[0], now + 7000L));
                                                 if (extendedDeadline > deadlineAtRef[0]) {
                                                     deadlineAtRef[0] = extendedDeadline;
                                                     if (timeoutHolder[0] != null) {
