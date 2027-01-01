@@ -662,6 +662,81 @@ private fun NativeMainShell(
         }
     }
 
+    fun launchPlayableInAppBrowser(rawUrl: String) {
+        val targetUrl = rawUrl.trim().ifBlank { "https://example.com" }
+        if (!(targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
+            onOpenInAppBrowser(targetUrl)
+            return
+        }
+        pendingBrowserCaptureCallback = { captured ->
+            val pageUrl = captured?.url.orEmpty().ifBlank { targetUrl }
+            val cookies = captured?.cookies.orEmpty()
+            val ua = captured?.userAgent.orEmpty()
+            if (cookies.isNotBlank()) {
+                NativeStore.saveEphemeralHostSession(
+                    rawUrl = pageUrl,
+                    cookieHeader = cookies,
+                    userAgent = ua,
+                )
+            }
+            val streams = captured?.streams.orEmpty()
+            val picked = streams.firstOrNull {
+                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) &&
+                    (it.streamType.equals("hls", true) || it.streamType.equals("dash", true) || NativeStore.isHlsStreamUrl(it.url))
+            } ?: streams.firstOrNull {
+                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
+            } ?: streams.firstOrNull()
+            if (picked != null && picked.url.isNotBlank()) {
+                val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
+                val rawRef = picked.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
+                val rawOrigin = picked.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
+                val rawUa = picked.headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value?.ifBlank { ua } ?: ua
+                val rawCk = picked.headers.entries.firstOrNull { it.key.equals("cookie", true) }?.value?.ifBlank { cookies } ?: cookies
+                val siteHost = NativeStore.extractHost(pageUrl)
+                val badUrls = streams.map { it.url }.filter {
+                    it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it)
+                }
+                if (badUrls.isNotEmpty() && siteHost.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) {
+                        NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
+                    }
+                }
+                val playTitle = captured?.title?.trim().orEmpty().ifBlank { siteHost.ifBlank { "内置浏览器抓流" } }
+                Toast.makeText(context, "已捕获播放流，正在拉起播放器", Toast.LENGTH_SHORT).show()
+                launchPlayerWithHistory(
+                    title = playTitle,
+                    siteName = siteHost,
+                    pageUrl = pageUrl,
+                    streamUrl = picked.url,
+                    posterUrl = "",
+                    episodeLabel = "",
+                    isHls = isHls,
+                    useProxy = snapshot.proxyConfig.enabled,
+                    detailUrl = pageUrl,
+                    siteUrl = siteHost.takeIf { it.isNotEmpty() }?.let { "https://$it" }.orEmpty(),
+                    refererOverride = rawRef,
+                    originOverride = rawOrigin,
+                    userAgentOverride = rawUa,
+                    cookieOverride = rawCk,
+                )
+            } else if (captured != null && (captured.action == "fill" || captured.action == "extract" || captured.action == "play_stream")) {
+                Toast.makeText(context, "暂未捕获到可播放视频流，请在页面中点击播放器触发播放", Toast.LENGTH_SHORT).show()
+                if (captured.action == "fill" || captured.action == "extract") {
+                    prefilledQuickUrl = System.nanoTime() to pageUrl
+                }
+            }
+        }
+        val intent = Intent(context, InAppBrowserActivity::class.java).apply {
+            putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, false)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
+            putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, false)
+            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, false)
+            putExtra(InAppBrowserActivity.EXTRA_ENABLE_DIRECT_PLAY, true)
+        }
+        browserCaptureLauncher.launch(intent)
+    }
+
     fun playVodEpisodeInYoutube(
         item: NativeVodSearchItem,
         episode: NativeVodEpisode,
@@ -861,81 +936,6 @@ private fun NativeMainShell(
             putExtra(NativeAsrControlActivity.EXTRA_STREAMING_OVERLAP_MS, playerPrefs.streamingOverlapMs)
         }
         asrPanelLauncher.launch(intent)
-    }
-
-    fun launchPlayableInAppBrowser(rawUrl: String) {
-        val targetUrl = rawUrl.trim().ifBlank { "https://example.com" }
-        if (!(targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true))) {
-            onOpenInAppBrowser(targetUrl)
-            return
-        }
-        pendingBrowserCaptureCallback = { captured ->
-            val pageUrl = captured?.url.orEmpty().ifBlank { targetUrl }
-            val cookies = captured?.cookies.orEmpty()
-            val ua = captured?.userAgent.orEmpty()
-            if (cookies.isNotBlank()) {
-                NativeStore.saveEphemeralHostSession(
-                    rawUrl = pageUrl,
-                    cookieHeader = cookies,
-                    userAgent = ua,
-                )
-            }
-            val streams = captured?.streams.orEmpty()
-            val picked = streams.firstOrNull {
-                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) &&
-                    (it.streamType.equals("hls", true) || it.streamType.equals("dash", true) || NativeStore.isHlsStreamUrl(it.url))
-            } ?: streams.firstOrNull {
-                !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url)
-            } ?: streams.firstOrNull()
-            if (picked != null && picked.url.isNotBlank()) {
-                val isHls = picked.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(picked.url)
-                val rawRef = picked.headers.entries.firstOrNull { it.key.equals("referer", true) }?.value.orEmpty()
-                val rawOrigin = picked.headers.entries.firstOrNull { it.key.equals("origin", true) }?.value.orEmpty()
-                val rawUa = picked.headers.entries.firstOrNull { it.key.equals("user-agent", true) }?.value?.ifBlank { ua } ?: ua
-                val rawCk = picked.headers.entries.firstOrNull { it.key.equals("cookie", true) }?.value?.ifBlank { cookies } ?: cookies
-                val siteHost = NativeStore.extractHost(pageUrl)
-                val badUrls = streams.map { it.url }.filter {
-                    it.isNotBlank() && it != picked.url && NativeStore.isLikelyAdOrPreviewStreamUrl(it)
-                }
-                if (badUrls.isNotEmpty() && siteHost.isNotEmpty()) {
-                    scope.launch(Dispatchers.IO) {
-                        NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
-                    }
-                }
-                val playTitle = captured?.title?.trim().orEmpty().ifBlank { siteHost.ifBlank { "内置浏览器抓流" } }
-                Toast.makeText(context, "已捕获播放流，正在拉起播放器", Toast.LENGTH_SHORT).show()
-                launchPlayerWithHistory(
-                    title = playTitle,
-                    siteName = siteHost,
-                    pageUrl = pageUrl,
-                    streamUrl = picked.url,
-                    posterUrl = "",
-                    episodeLabel = "",
-                    isHls = isHls,
-                    useProxy = snapshot.proxyConfig.enabled,
-                    detailUrl = pageUrl,
-                    siteUrl = siteHost.takeIf { it.isNotEmpty() }?.let { "https://$it" }.orEmpty(),
-                    refererOverride = rawRef,
-                    originOverride = rawOrigin,
-                    userAgentOverride = rawUa,
-                    cookieOverride = rawCk,
-                )
-            } else if (captured != null && (captured.action == "fill" || captured.action == "extract" || captured.action == "play_stream")) {
-                Toast.makeText(context, "暂未捕获到可播放视频流，请在页面中点击播放器触发播放", Toast.LENGTH_SHORT).show()
-                if (captured.action == "fill" || captured.action == "extract") {
-                    prefilledQuickUrl = System.nanoTime() to pageUrl
-                }
-            }
-        }
-        val intent = Intent(context, InAppBrowserActivity::class.java).apply {
-            putExtra(InAppBrowserActivity.EXTRA_URL, targetUrl)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, false)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
-            putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, false)
-            putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, false)
-            putExtra(InAppBrowserActivity.EXTRA_ENABLE_DIRECT_PLAY, true)
-        }
-        browserCaptureLauncher.launch(intent)
     }
 
     fun launchBrowserRecapture(item: NativeWatchHistoryItem, onSuccessResume: (NativeWatchHistoryItem) -> Unit) {
