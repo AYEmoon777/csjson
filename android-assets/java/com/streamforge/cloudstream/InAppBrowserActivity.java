@@ -89,7 +89,7 @@ public class InAppBrowserActivity extends Activity {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SKIP_STREAM_PATTERN = Pattern.compile(
-            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/ima/|/adunit|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|doubleclick|googlesyndication|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)",
+            "(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|://(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp/(?:pv|litevideo|freepv)/|sample\\.mgstage\\.com|prestige-av\\.com/sample)|(?:^|[./])(?:playhubconnect|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\\.|/hls/\\d{6,}/master/|/thumb|/previews?|/samples?|/trailers?|/litevideo/|/freepv/|/pv/|/dmc/|/short/|/demo/|/clips?/|/sprite|/banners?|/preroll|/pre-roll|/vast|/vpaid|/ima/|/ima3/|/ssp/|/rtb/|/openrtb|/adx/|/bid/|/prebid/|/adunit|/adserver|/ad[-_]?video|/video[-_]?ad|/pop[-_]?video|/banner[-_]?video|/gif[-_]?video|/floating[-_]?ad|/autoplay[-_]?ad|/promo[-_]?video|/sponsors?/|/creatives?/|/campaigns?/|/floating/|/ads?/|/promo/|/teaser|/popunder|/commercial|/bumper|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)",
             Pattern.CASE_INSENSITIVE
     );
 
@@ -1464,7 +1464,9 @@ public class InAppBrowserActivity extends Activity {
                 || low.matches(".*(?:playlist|master|index|chunklist)[^/?#]*\\.txt(?:[/?#].*|$)")) {
             return "hls";
         }
-        return "mp4";
+        if (low.matches(".*\\.(?:mp4|m4v|mov)(?:[?#].*|$)")) return "mp4";
+        if (low.matches(".*\\.webm(?:[?#].*|$)")) return "webm";
+        return "unknown";
     }
 
     private class StreamCaptureBridge {
@@ -1511,7 +1513,7 @@ public class InAppBrowserActivity extends Activity {
                 + "if(!window.sfStreamBridge||typeof window.sfStreamBridge.onCandidate!=='function')return;"
                 + "if(!window.__sfSeenUrls)window.__sfSeenUrls={};"
                 + "var pat=/(?:\\.m3u8|\\.mp4|\\.mpd|\\.m4v|\\.mov|\\.webm|\\/hls\\d*\\/|\\/m3u8\\/|\\/get_video|\\/videoplayback|\\/urlset\\/|\\/manifest(?:\\/|\\.|\\?|$)|\\/playlist(?:\\/|\\.|\\?|$)|\\/v\\/eyJ|(?:playlist|master|index|chunklist)[^\\/?#]*\\.txt)(?:[\\/?#&=]|$)/i;"
-                + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp\\/(?:pv|litevideo|freepv)\\/|sample\\.mgstage\\.com|prestige-av\\.com\\/sample)|(?:^|[./])(?:saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\\.|\\/hls\\/\\d{6,}\\/master\\/|\\/thumb|\\/previews?|\\/samples?|\\/trailers?|\\/litevideo\\/|\\/freepv\\/|\\/pv\\/|\\/dmc\\/|\\/short\\/|\\/demo\\/|\\/clips?\\/|\\/sprite|\\/banners?|\\/preroll|\\/pre-roll|\\/vast|\\/vpaid|\\/ima\\/|\\/adunit|\\/adserver|\\/ad[-_]?video|\\/video[-_]?ad|\\/pop[-_]?video|\\/banner[-_]?video|\\/gif[-_]?video|\\/floating[-_]?ad|\\/autoplay[-_]?ad|\\/promo[-_]?video|\\/sponsors?\\/|\\/creatives?\\/|\\/campaigns?\\/|\\/floating\\/|\\/ads?\\/|\\/promo\\/|\\/teaser|\\/popunder|\\/commercial|\\/bumper|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;"
+                + "var skip=/(?:\\.(?:jpe?g|png|gif|webp|svg|ico|css|js|woff2?|ttf)(?:[?#]|$)|:\\/\\/(?:sample|preview|trailer|ads?)\\.|(?:^|[./])(?:(?:tencc|cc|awscc)\\d*\\.(?:dmm\\.co\\.jp|r18\\.com)|dmm\\.co\\.jp\\/(?:pv|litevideo|freepv)\\/|sample\\.mgstage\\.com|prestige-av\\.com\\/sample)|(?:^|[./])(?:playhubconnect|saawsedge|stripcdn|doppiocdn|chaturbate|mmcdn|bongacams|livejasmin|camwhores|myfreecams|streamate|camsoda|flirt4free|imlive|xlovecam|xhamsterlive|exoclick|tsyndicate|juicyads|trafficjunky|popads|popcash|clickadu|adsterra|hilltopads|magsrv|realsrv|smartpop|adnxs|spotx|springserve|adservice|adsystem|doubleclick|googlesyndication)\\.|\\/hls\\/\\d{6,}\\/master\\/|\\/thumb|\\/previews?|\\/samples?|\\/trailers?|\\/litevideo\\/|\\/freepv\\/|\\/pv\\/|\\/dmc\\/|\\/short\\/|\\/demo\\/|\\/clips?\\/|\\/sprite|\\/banners?|\\/preroll|\\/pre-roll|\\/vast|\\/vpaid|\\/ima\\/|\\/ima3\\/|\\/ssp\\/|\\/rtb\\/|\\/openrtb|\\/adx\\/|\\/bid\\/|\\/prebid\\/|\\/adunit|\\/adserver|\\/ad[-_]?video|\\/video[-_]?ad|\\/pop[-_]?video|\\/banner[-_]?video|\\/gif[-_]?video|\\/floating[-_]?ad|\\/autoplay[-_]?ad|\\/promo[-_]?video|\\/sponsors?\\/|\\/creatives?\\/|\\/campaigns?\\/|\\/floating\\/|\\/ads?\\/|\\/promo\\/|\\/teaser|\\/popunder|\\/commercial|\\/bumper|analytics|_(?:sm|dm|mhb|dmb)_(?:w|s)\\.(?:mp4|m3u8)(?:[?#]|$)|[_-](?:preview|trailer|sample|teaser|demo|ad\\d*|promo|banner)\\.(?:mp4|m3u8|webm|ts)(?:[?#]|$)|[?&](?:ad|preroll|preview|trailer|sample)=1)/i;"
                 + "var isAdEl=function(el,w){"
                 + "  if(!el)return false;"
                 + "  try{"
@@ -1732,11 +1734,22 @@ public class InAppBrowserActivity extends Activity {
         if (!STREAM_URL_PATTERN.matcher(url).find() && !isVideoFetchDest && !isGenericByteRange) {
             return;
         }
-        boolean allowBypass = isVideoFetchDest || isGenericByteRange;
-        if (!allowBypass && SKIP_STREAM_PATTERN.matcher(url).find()) {
+        // NEVER let Range / Accept: video/* bypass ad/SSP/preview blocklist (e.g. playhubconnect.com/SSP/...)
+        if (SKIP_STREAM_PATTERN.matcher(url).find()) {
+            boolean isNewAd = filteredAdUrls.add(url);
+            if (isNewAd) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (autoCloseFinished || isFinishing()) return;
+                        filteredAdCount = filteredAdUrls.size();
+                        refreshStreamStatusUi();
+                    }
+                });
+            }
             return;
         }
-        enqueueCapturedStreamCandidate(url, "", referer, origin, allowBypass, false, 0.0);
+        enqueueCapturedStreamCandidate(url, "", referer, origin, false, false, 0.0);
     }
 
     private void enqueueCapturedStreamCandidate(
@@ -1822,7 +1835,9 @@ public class InAppBrowserActivity extends Activity {
                 try {
                     existing.remove("adSuspect");
                     existing.put("probeStatus", "pending");
-                    if (bypassSkipPattern) existing.put("streamType", "hls");
+                    if (bypassSkipPattern && !"dash".equals(detectedType)) {
+                        existing.put("streamType", "hls");
+                    }
                     if (!referer.isEmpty()) existing.put("referer", referer);
                     if (!origin.isEmpty()) existing.put("origin", origin);
                     capturedItem = existing;
@@ -1863,7 +1878,7 @@ public class InAppBrowserActivity extends Activity {
             public void run() {
                 JSONObject meta = NativeBrowserPlugin.probeStreamMetadata(
                         url,
-                        capturedItem.optString("streamType", "mp4"),
+                        capturedItem.optString("streamType", ""),
                         probeReferer,
                         probeOrigin,
                         probeUa,
@@ -1904,6 +1919,12 @@ public class InAppBrowserActivity extends Activity {
                         }
                         if (meta.has("encrypted")) {
                             capturedItem.put("encrypted", meta.optBoolean("encrypted"));
+                        }
+                        if (meta.has("errorHint")) {
+                            capturedItem.put("errorHint", meta.optString("errorHint"));
+                        }
+                        if (meta.has("probeHttpCode")) {
+                            capturedItem.put("probeHttpCode", meta.optInt("probeHttpCode"));
                         }
                         if (meta.optBoolean("adSuspect", false)) {
                             capturedItem.put("adSuspect", true);
@@ -2760,26 +2781,30 @@ public class InAppBrowserActivity extends Activity {
         for (int i = 0; i < candidates.size(); i++) {
             JSONObject item = candidates.get(i);
             String u = item.optString("url", "");
-            String type = item.optString("streamType", "hls").toUpperCase(Locale.ROOT);
+            String rawType = item.optString("streamType", "unknown").trim();
+            String type = ("unknown".equalsIgnoreCase(rawType) || rawType.isEmpty())
+                    ? "直链"
+                    : rawType.toUpperCase(Locale.ROOT);
+            String errHint = item.optString("errorHint", "").trim();
             String statusTag;
             if (NativeBrowserPlugin.isStreamVerifiedReal(item) && item.optBoolean("segmentReachable", false)) {
-                statusTag = "分片已通";
+                statusTag = "✓ 分片已通";
             } else if (NativeBrowserPlugin.isStreamVerifiedReal(item)) {
-                statusTag = "正片已验";
+                statusTag = "✓ 正片已验";
             } else if (NativeBrowserPlugin.isStreamDead(item)) {
-                statusTag = "疑似失效";
+                statusTag = errHint.isEmpty() ? "✗ 已失效" : ("✗ " + errHint);
             } else if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
-                statusTag = "疑似广告";
+                statusTag = "⚠ 疑似广告";
             } else if ("pending".equals(item.optString("probeStatus", ""))) {
                 statusTag = "校验中";
             } else {
-                statusTag = "待确认";
+                statusTag = errHint.isEmpty() ? "? 待确认" : ("? " + errHint);
             }
             String res = item.optString("resolutionLabel", "");
             double dur = item.optDouble("durationSec", 0.0);
             long bytes = item.optLong("contentLengthBytes", 0L);
             StringBuilder meta = new StringBuilder();
-            meta.append(i == 0 ? "★ 推荐 · " : "线路 " + (i + 1) + " · ");
+            meta.append((i == 0 && !NativeBrowserPlugin.isStreamDead(item)) ? "★ 推荐 · " : "线路 " + (i + 1) + " · ");
             meta.append(statusTag).append(" · ").append(type);
             if (!res.isEmpty()) meta.append(" · ").append(res);
             if (dur >= 1.0) {

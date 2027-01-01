@@ -717,17 +717,26 @@ private fun NativeMainShell(
                         NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
                     }
                 }
-                val orderedForPlayer = listOf(picked) + selectableStreams.filter { it.url != picked.url }.take(7)
+                val nonDeadStreams = selectableStreams.filter { !it.deadStream }
+                val candidatePool = if (nonDeadStreams.isNotEmpty() || captured?.action == "play_stream") {
+                    if (nonDeadStreams.isNotEmpty()) (listOf(picked) + nonDeadStreams.filter { it.url != picked.url }).distinctBy { it.url } else selectableStreams
+                } else selectableStreams
+                val orderedForPlayer = (listOf(picked) + candidatePool.filter { it.url != picked.url }).take(8)
                 val capturedLinesJson = if (orderedForPlayer.size >= 2) {
                     val eps = orderedForPlayer.mapIndexed { idx, s ->
                         val sIsHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url)
                         val statusTag = when {
-                            s.segmentReachable -> "分片已通"
-                            s.probeStatus == "verified_real" -> "已验正片"
-                            s.deadStream -> "疑似失效"
+                            s.segmentReachable -> "已通"
+                            s.probeStatus == "verified_real" -> "正片"
+                            s.deadStream -> s.errorHint.ifBlank { "失效" }
+                            s.errorHint.isNotBlank() -> s.errorHint
                             else -> "待确认"
                         }
-                        val fmtTag = if (sIsHls) "HLS" else s.streamType.uppercase()
+                        val fmtTag = when {
+                            sIsHls -> "HLS"
+                            s.streamType.equals("unknown", true) || s.streamType.isBlank() -> "直链"
+                            else -> s.streamType.uppercase()
+                        }
                         val resTag = s.resolutionLabel.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
                         NativeVodEpisode(
                             name = "线路${idx + 1} · $statusTag · $fmtTag$resTag",
@@ -738,7 +747,7 @@ private fun NativeMainShell(
                     NativeStore.buildPlayLinesJson(
                         listOf(
                             NativeVodPlayLine(
-                                lineName = "捕获线路 (${eps.size})",
+                                lineName = "捕获线路",
                                 episodes = eps,
                                 hasDirectStream = true,
                             )
@@ -778,7 +787,7 @@ private fun NativeMainShell(
                     siteUrl = siteHost.takeIf { it.isNotEmpty() }?.let { "https://$it" }.orEmpty(),
                     playLinesJson = capturedLinesJson,
                     activeLineIndex = 0,
-                    lineName = if (orderedForPlayer.size >= 2) "捕获线路 (${orderedForPlayer.size})" else "",
+                    lineName = if (orderedForPlayer.size >= 2) "捕获线路" else "",
                     refererOverride = rawRef,
                     originOverride = rawOrigin,
                     userAgentOverride = rawUa,
@@ -900,18 +909,29 @@ private fun NativeMainShell(
                                         NativeStore.recordIgnoredStreamHostsInMemory(context, siteHost, badUrls, listOf(picked.url))
                                     }
                                 }
-                                val orderedBackup = listOf(picked) + selectable.filter { it.url != picked.url }.take(7)
+                                val orderedBackup = listOf(picked) + selectable.filter { it.url != picked.url && !it.deadStream }.take(7)
                                 val mergedPlayLinesJson = if (orderedBackup.size >= 2 && item.playLines.size <= 1 && lineEpisodes.size <= 1) {
                                     val altEps = orderedBackup.mapIndexed { idx, s ->
                                         val sIsHls = s.streamType.equals("hls", true) || NativeStore.isHlsStreamUrl(s.url)
+                                        val fmt = when {
+                                            sIsHls -> "HLS"
+                                            s.streamType.equals("unknown", true) || s.streamType.isBlank() -> "直链"
+                                            else -> s.streamType.uppercase()
+                                        }
+                                        val st = when {
+                                            s.segmentReachable -> "已通"
+                                            s.deadStream -> s.errorHint.ifBlank { "失效" }
+                                            s.errorHint.isNotBlank() -> s.errorHint
+                                            else -> "备用"
+                                        }
                                         NativeVodEpisode(
-                                            name = "线路${idx + 1} · ${if (s.segmentReachable) "已通" else "备用"} · ${if (sIsHls) "HLS" else s.streamType.uppercase()}",
+                                            name = "线路${idx + 1} · $st · $fmt",
                                             url = s.url,
                                             isHls = sIsHls,
                                         )
                                     }
                                     NativeStore.buildPlayLinesJson(
-                                        listOf(NativeVodPlayLine(lineName = "捕获线路 (${altEps.size})", episodes = altEps, hasDirectStream = true))
+                                        listOf(NativeVodPlayLine(lineName = "捕获线路", episodes = altEps, hasDirectStream = true))
                                     )
                                 } else playLinesJson
                                 launchPlayerWithHistory(

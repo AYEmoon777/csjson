@@ -40,6 +40,8 @@ data class NativeCapturedStream(
     val resolutionLabel: String = "",
     val durationSec: Double = 0.0,
     val contentLengthBytes: Long = 0L,
+    val errorHint: String = "",
+    val probeHttpCode: Int = 0,
 )
 
 data class NativeBrowserCaptureResult(
@@ -96,7 +98,13 @@ object NativeBrowserCaptureParser {
                     val su = obj.optString("url", "").trim()
                     if (su.isEmpty() || !su.startsWith("http", ignoreCase = true) || !seen.add(su)) continue
                     val st = obj.optString("streamType", "").ifBlank {
-                        if (NativeStore.isHlsStreamUrl(su)) "hls" else "mp4"
+                        when {
+                            NativeStore.isHlsStreamUrl(su) -> "hls"
+                            su.contains(".mpd", ignoreCase = true) -> "dash"
+                            Regex("\\.(?:mp4|m4v|mov)(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(su) -> "mp4"
+                            Regex("\\.webm(?:[?#]|$)", RegexOption.IGNORE_CASE).containsMatchIn(su) -> "webm"
+                            else -> "unknown"
+                        }
                     }
                     val hdrMap = LinkedHashMap<String, String>()
                     obj.optJSONObject("headers")?.let { hObj ->
@@ -119,6 +127,8 @@ object NativeBrowserCaptureParser {
                             resolutionLabel = obj.optString("resolutionLabel", ""),
                             durationSec = obj.optDouble("durationSec", 0.0).takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
                             contentLengthBytes = obj.optLong("contentLengthBytes", 0L).coerceAtLeast(0L),
+                            errorHint = obj.optString("errorHint", ""),
+                            probeHttpCode = obj.optInt("probeHttpCode", 0),
                         )
                     )
                 }

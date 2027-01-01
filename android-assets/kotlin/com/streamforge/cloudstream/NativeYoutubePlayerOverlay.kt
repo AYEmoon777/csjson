@@ -898,7 +898,10 @@ fun NativeYoutubePlayerOverlay(
                                 onUpdateSession(updated)
                                 detailDrawerOpen = false
                             }
-                            if (NativeStore.isDirectMediaUrl(cleanUrl)) {
+                            val isCapturedDirect = nextLineName.startsWith("捕获线路") ||
+                                lineEps.getOrNull(epIdx)?.isHls == true ||
+                                lineEps.any { it.isHls || NativeStore.isDirectMediaUrl(it.url) }
+                            if (NativeStore.isDirectMediaUrl(cleanUrl) || isCapturedDirect) {
                                 switchWithResolvedUrl(cleanUrl, session.pageUrl)
                             } else {
                                 resolvingEpUrl = cleanUrl
