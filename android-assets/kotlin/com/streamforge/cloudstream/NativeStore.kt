@@ -11182,6 +11182,19 @@ class $className : MainAPI() {
         return SMART_BEHAVIOR_AD_REGEX.containsMatchIn(url)
     }
 
+    /** Returns true ONLY if the stream URL host matches a domain explicitly added by the user in custom ad hosts. */
+    fun isCustomBlockedAdHost(url: String): Boolean {
+        if (url.isBlank()) return false
+        val customHosts = cachedCustomAdHostList
+        if (customHosts.isEmpty()) return false
+        val h = extractHost(url).lowercase(Locale.US)
+        if (h.isEmpty()) return false
+        for (ig in customHosts) {
+            if (ig.isNotEmpty() && (h == ig || h.endsWith(".$ig"))) return true
+        }
+        return false
+    }
+
     /** Flags likely ad, preroll, teaser, live-cam banner, unknown ad-tracker redirects, or preview stream URLs. */
     @JvmOverloads
     fun isLikelyAdOrPreviewStreamUrl(url: String, extraIgnoredHosts: List<String> = emptyList()): Boolean {

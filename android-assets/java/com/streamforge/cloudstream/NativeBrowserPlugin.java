@@ -1116,6 +1116,15 @@ public class NativeBrowserPlugin extends Plugin {
         String ps = item.optString("probeStatus", "");
         if ("tiny_ad_clip".equals(ps)) return true;
         String url = item.optString("streamUrl", item.optString("url", ""));
+        // A stream already proven to be a full-length feature by duration/size probe must never be
+        // discarded by URL-pattern heuristics (only explicit user-blocked custom domains can override).
+        if (isStreamVerifiedReal(item)) {
+            try {
+                return !url.isEmpty() && NativeStore.INSTANCE.isCustomBlockedAdHost(url);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
         if (!url.isEmpty() && isSmartOrCustomAdUrl(url)) return true;
         long tinyBytes = sTinyAdMp4MaxBytes;
         long bytes = item.optLong("contentLengthBytes", 0L);

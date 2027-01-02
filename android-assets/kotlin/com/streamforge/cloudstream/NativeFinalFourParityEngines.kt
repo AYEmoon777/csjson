@@ -46,15 +46,25 @@ data class NativeCapturedStream(
     val preferNoReferer: Boolean = false,
 )
 
+private fun isVerifiedRealCapturedStream(s: NativeCapturedStream, realBytes: Long, realDur: Double): Boolean {
+    if (s.url.isBlank() || s.adSuspect || s.deadStream) return false
+    if (s.probeStatus == "dead_stream" || s.probeStatus == "tiny_ad_clip") return false
+    if (NativeStore.isCustomBlockedAdHost(s.url)) return false
+    return s.probeStatus == "verified_real" ||
+        (s.segmentReachable && s.durationSec >= realDur) ||
+        s.contentLengthBytes >= realBytes
+}
+
 fun isNonFeatureCapturedStream(s: NativeCapturedStream, hasVerifiedReal: Boolean): Boolean {
     if (s.url.isBlank()) return true
     if (s.adSuspect) return true
     if (s.deadStream || s.probeStatus == "dead_stream" || s.probeStatus == "tiny_ad_clip") return true
-    if (NativeStore.isLikelyAdOrPreviewStreamUrl(s.url)) return true
     val tinyBytes = NativeBrowserPlugin.getTinyAdMp4MaxBytes()
     val realBytes = NativeBrowserPlugin.getRealFeatureMp4MinBytes()
     val tinyDur = NativeBrowserPlugin.getTinyAdDurationSec()
     val realDur = NativeBrowserPlugin.getRealFeatureDurationSec()
+    if (isVerifiedRealCapturedStream(s, realBytes, realDur)) return false
+    if (NativeStore.isLikelyAdOrPreviewStreamUrl(s.url)) return true
     if (tinyBytes > 0L && s.contentLengthBytes in 1L until tinyBytes) return true
     if (tinyDur > 0.0 && s.durationSec > 0.0 && s.durationSec < tinyDur) return true
     if (hasVerifiedReal) {
@@ -76,23 +86,20 @@ fun filterFeatureCapturedStreams(streams: List<NativeCapturedStream>): List<Nati
     val realBytes = NativeBrowserPlugin.getRealFeatureMp4MinBytes()
     val tinyDur = NativeBrowserPlugin.getTinyAdDurationSec()
     val realDur = NativeBrowserPlugin.getRealFeatureDurationSec()
-    val hasVerifiedReal = nonEmpty.any {
-        !it.adSuspect && !it.deadStream &&
-            it.probeStatus != "dead_stream" && it.probeStatus != "tiny_ad_clip" &&
-            !NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) &&
-            (it.probeStatus == "verified_real" ||
-                (it.segmentReachable && it.durationSec >= realDur) ||
-                it.contentLengthBytes >= realBytes)
-    }
+    val hasVerifiedReal = nonEmpty.any { isVerifiedRealCapturedStream(it, realBytes, realDur) }
     val strict = nonEmpty.filterNot { isNonFeatureCapturedStream(it, hasVerifiedReal) }
     if (strict.isNotEmpty()) return strict
     // Fallback only to non-ad, non-dead streams; never emit confirmed ads/tiny clips
     return nonEmpty.filterNot {
-        it.adSuspect || it.deadStream ||
-            it.probeStatus == "dead_stream" || it.probeStatus == "tiny_ad_clip" ||
-            NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) ||
-            (tinyBytes > 0L && it.contentLengthBytes in 1L until tinyBytes) ||
-            (tinyDur > 0.0 && it.durationSec > 0.0 && it.durationSec < tinyDur)
+        if (isVerifiedRealCapturedStream(it, realBytes, realDur)) {
+            false
+        } else {
+            it.adSuspect || it.deadStream ||
+                it.probeStatus == "dead_stream" || it.probeStatus == "tiny_ad_clip" ||
+                NativeStore.isLikelyAdOrPreviewStreamUrl(it.url) ||
+                (tinyBytes > 0L && it.contentLengthBytes in 1L until tinyBytes) ||
+                (tinyDur > 0.0 && it.durationSec > 0.0 && it.durationSec < tinyDur)
+        }
     }
 }
 

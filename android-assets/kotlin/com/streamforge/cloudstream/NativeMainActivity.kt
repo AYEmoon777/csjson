@@ -754,7 +754,17 @@ private fun NativeMainShell(
                 )
             }
             val streams = captured?.streams.orEmpty()
-            val selectableStreams = filterFeatureCapturedStreams(streams)
+            val filteredStreams = filterFeatureCapturedStreams(streams)
+            val selectableStreams = if (captured?.action == "play_stream" && streams.isNotEmpty()) {
+                val chosen = streams.first()
+                if (filteredStreams.any { it.url == chosen.url }) {
+                    listOf(chosen) + filteredStreams.filter { it.url != chosen.url }
+                } else {
+                    listOf(chosen) + filteredStreams
+                }
+            } else {
+                filteredStreams
+            }
             // Preserve user's explicit selection order returned by InAppBrowserActivity (index 0 first)
             val picked = if (captured?.action == "play_stream" && selectableStreams.isNotEmpty()) {
                 selectableStreams.first()
