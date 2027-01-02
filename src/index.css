@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Plus Jakarta Sans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
@@ -13,10 +14,287 @@
 
   html {
     font-family: var(--font-sans);
+    transition: background-color 220ms cubic-bezier(0.16, 1, 0.3, 1), color 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html.dark {
+    background-color: #050814;
+    color: #eef4ff;
+    letter-spacing: 0.008em;
+  }
+
+  html.dark body {
+    background-color: #050814;
+    color: #eef4ff;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
+  }
+
+  /* Subtle dark-mode custom scrollbars */
+  html.dark ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  html.dark ::-webkit-scrollbar-track {
+    background: rgba(8, 13, 28, 0.6);
+  }
+  html.dark ::-webkit-scrollbar-thumb {
+    background: rgba(71, 102, 160, 0.45);
+    border-radius: 999px;
+  }
+  html.dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(56, 189, 248, 0.65);
+  }
+}
+
+/* Obsidian-Aurora Luminous Dark Mode ambient effects */
+.sf-aurora-bg {
+  position: relative;
+}
+
+html.dark .sf-aurora-bg {
+  background-color: #050814;
+  background-image:
+    radial-gradient(ellipse 68% 42% at 12% -6%, rgba(37, 99, 235, 0.22), transparent 62%),
+    radial-gradient(ellipse 56% 38% at 88% 2%, rgba(139, 92, 246, 0.20), transparent 60%),
+    radial-gradient(ellipse 46% 34% at 54% 96%, rgba(16, 185, 129, 0.11), transparent 65%);
+  background-attachment: fixed;
+}
+
+@keyframes sf-aurora-line {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.sf-aurora-hairline {
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.15), rgba(56, 189, 248, 0.78), rgba(167, 139, 250, 0.82), rgba(52, 211, 153, 0.75), rgba(56, 189, 248, 0.15));
+  background-size: 220% 100%;
+  animation: sf-aurora-line 7s ease-in-out infinite;
+}
+
+/*
+ * Clean semantic dark-mode palette harmonization scoped strictly to standard light-mode workspace
+ * cards/controls inside .sf-dark-scope (explicitly excludes always-dark player & cinema overlays).
+ * Preserves vivid luminous accents (sapphire, violet, emerald, amber, rose) with optical glow!
+ */
+@layer utilities {
+  :where(html.dark .sf-dark-scope) .bg-white:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-white\/95:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-white\/90:not([class*="dark:bg-"]) {
+    background-color: rgba(13, 21, 41, 0.92);
+    box-shadow: inset 0 1px 0 rgba(148, 197, 255, 0.08), 0 8px 28px rgba(2, 6, 20, 0.42);
+  }
+
+  :where(html.dark .sf-dark-scope) .bg-slate-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-slate-50\/80:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-slate-50\/90:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-slate-50\/70:not([class*="dark:bg-"]) {
+    background-color: rgba(10, 16, 33, 0.88);
+  }
+
+  :where(html.dark .sf-dark-scope) .bg-slate-100:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-slate-100\/80:not([class*="dark:bg-"]) {
+    background-color: rgba(21, 32, 59, 0.88);
+  }
+
+  :where(html.dark .sf-dark-scope) .bg-slate-200:not([class*="dark:bg-"]) {
+    background-color: rgba(33, 49, 84, 0.92);
+  }
+
+  :where(html.dark .sf-dark-scope) .hover\:bg-slate-50:not([class*="dark:hover:bg-"]):hover,
+  :where(html.dark .sf-dark-scope) .hover\:bg-slate-100:not([class*="dark:hover:bg-"]):hover {
+    background-color: rgba(28, 43, 78, 0.95);
+  }
+
+  :where(html.dark .sf-dark-scope) .border-slate-100:not([class*="dark:border-"]) {
+    border-color: rgba(51, 78, 128, 0.34);
+  }
+  :where(html.dark .sf-dark-scope) .border-slate-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-slate-200\/80:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .divide-slate-200 > :not(:last-child),
+  :where(html.dark .sf-dark-scope) .divide-slate-100 > :not(:last-child) {
+    border-color: rgba(56, 130, 214, 0.24);
+  }
+  :where(html.dark .sf-dark-scope) .border-slate-300:not([class*="dark:border-"]) {
+    border-color: rgba(82, 130, 205, 0.36);
+  }
+
+  :where(html.dark .sf-dark-scope) .text-slate-900:not([class*="dark:text-"]) {
+    color: #f3f8ff;
+  }
+  :where(html.dark .sf-dark-scope) .text-slate-800:not([class*="dark:text-"]) {
+    color: #e2ecff;
+  }
+  :where(html.dark .sf-dark-scope) .text-slate-700:not([class*="dark:text-"]) {
+    color: #cbd9f2;
+  }
+  :where(html.dark .sf-dark-scope) .text-slate-600:not([class*="dark:text-"]) {
+    color: #9cb3d6;
+  }
+  :where(html.dark .sf-dark-scope) .text-slate-500:not([class*="dark:text-"]) {
+    color: #7d96bc;
+  }
+  :where(html.dark .sf-dark-scope) .text-slate-400:not([class*="dark:text-"]) {
+    color: #6780a8;
+  }
+
+  :where(html.dark .sf-dark-scope) .hover\:text-slate-900:not([class*="dark:hover:text-"]):hover,
+  :where(html.dark .sf-dark-scope) .hover\:text-slate-800:not([class*="dark:hover:text-"]):hover {
+    color: #ffffff;
+  }
+
+  /* Vivid luminous Blue / Cyan tints in Dark Mode */
+  :where(html.dark .sf-dark-scope) .bg-blue-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-blue-50\/90:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-blue-50\/70:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-blue-50\/60:not([class*="dark:bg-"]) {
+    background-color: rgba(14, 42, 89, 0.68);
+    box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.18);
+  }
+  :where(html.dark .sf-dark-scope) .bg-blue-100:not([class*="dark:bg-"]) {
+    background-color: rgba(24, 62, 128, 0.74);
+  }
+  :where(html.dark .sf-dark-scope) .border-blue-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-blue-300:not([class*="dark:border-"]) {
+    border-color: rgba(56, 189, 248, 0.44);
+  }
+  :where(html.dark .sf-dark-scope) .text-blue-900:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-blue-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-blue-700:not([class*="dark:text-"]) {
+    color: #7dd3fc;
+  }
+  :where(html.dark .sf-dark-scope) .text-blue-600:not([class*="dark:text-"]) {
+    color: #38bdf8;
+    text-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
+  }
+  :where(html.dark .sf-dark-scope) .bg-blue-600:not([class*="dark:bg-"]) {
+    background-image: linear-gradient(135deg, #2563eb 0%, #3b82f6 55%, #0ea5e9 100%);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+
+  /* Vivid luminous Violet / Indigo tints in Dark Mode */
+  :where(html.dark .sf-dark-scope) .bg-violet-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-indigo-50:not([class*="dark:bg-"]) {
+    background-color: rgba(38, 22, 88, 0.70);
+    box-shadow: 0 0 16px rgba(139, 92, 246, 0.20), inset 0 1px 0 rgba(196, 181, 253, 0.20);
+  }
+  :where(html.dark .sf-dark-scope) .bg-violet-100:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-indigo-100:not([class*="dark:bg-"]) {
+    background-color: rgba(56, 33, 128, 0.80);
+  }
+  :where(html.dark .sf-dark-scope) .border-violet-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-violet-300:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-indigo-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-indigo-300:not([class*="dark:border-"]) {
+    border-color: rgba(167, 139, 250, 0.50);
+  }
+  :where(html.dark .sf-dark-scope) .text-violet-900:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-violet-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-violet-700:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-indigo-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-indigo-700:not([class*="dark:text-"]) {
+    color: #d8c8ff;
+  }
+  :where(html.dark .sf-dark-scope) .text-violet-600:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-indigo-600:not([class*="dark:text-"]) {
+    color: #a78bfa;
+  }
+  :where(html.dark .sf-dark-scope) .bg-violet-600:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-indigo-600:not([class*="dark:bg-"]) {
+    box-shadow: 0 0 16px rgba(139, 92, 246, 0.44);
+  }
+
+  /* Vivid luminous Emerald / Mint tints in Dark Mode */
+  :where(html.dark .sf-dark-scope) .bg-emerald-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-emerald-50\/80:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-teal-50:not([class*="dark:bg-"]) {
+    background-color: rgba(8, 51, 40, 0.70);
+    box-shadow: 0 0 14px rgba(16, 185, 129, 0.16), inset 0 1px 0 rgba(52, 211, 153, 0.20);
+  }
+  :where(html.dark .sf-dark-scope) .bg-emerald-100:not([class*="dark:bg-"]) {
+    background-color: rgba(12, 74, 56, 0.80);
+  }
+  :where(html.dark .sf-dark-scope) .border-emerald-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-emerald-300:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-teal-200:not([class*="dark:border-"]) {
+    border-color: rgba(52, 211, 153, 0.44);
+  }
+  :where(html.dark .sf-dark-scope) .text-emerald-900:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-emerald-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-emerald-700:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-emerald-600:not([class*="dark:text-"]) {
+    color: #5eead4;
+  }
+  :where(html.dark .sf-dark-scope) .bg-emerald-600:not([class*="dark:bg-"]) {
+    box-shadow: 0 0 16px rgba(16, 185, 129, 0.38);
+  }
+
+  /* Vivid luminous Amber / Gold tints in Dark Mode */
+  :where(html.dark .sf-dark-scope) .bg-amber-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-amber-50\/80:not([class*="dark:bg-"]) {
+    background-color: rgba(62, 39, 8, 0.70);
+    box-shadow: inset 0 1px 0 rgba(251, 191, 36, 0.20);
+  }
+  :where(html.dark .sf-dark-scope) .bg-amber-100:not([class*="dark:bg-"]) {
+    background-color: rgba(89, 55, 11, 0.80);
+  }
+  :where(html.dark .sf-dark-scope) .border-amber-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-amber-300:not([class*="dark:border-"]) {
+    border-color: rgba(251, 191, 36, 0.46);
+  }
+  :where(html.dark .sf-dark-scope) .text-amber-900:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-amber-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-amber-700:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-amber-600:not([class*="dark:text-"]) {
+    color: #fde047;
+  }
+
+  /* Vivid luminous Rose / Crimson tints in Dark Mode */
+  :where(html.dark .sf-dark-scope) .bg-rose-50:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-red-50:not([class*="dark:bg-"]) {
+    background-color: rgba(68, 16, 36, 0.70);
+    box-shadow: inset 0 1px 0 rgba(251, 113, 133, 0.20);
+  }
+  :where(html.dark .sf-dark-scope) .bg-rose-100:not([class*="dark:bg-"]),
+  :where(html.dark .sf-dark-scope) .bg-red-100:not([class*="dark:bg-"]) {
+    background-color: rgba(98, 22, 50, 0.80);
+  }
+  :where(html.dark .sf-dark-scope) .border-rose-200:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-rose-300:not([class*="dark:border-"]),
+  :where(html.dark .sf-dark-scope) .border-red-200:not([class*="dark:border-"]) {
+    border-color: rgba(251, 113, 133, 0.48);
+  }
+  :where(html.dark .sf-dark-scope) .text-rose-900:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-rose-800:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-rose-700:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-rose-600:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-red-700:not([class*="dark:text-"]),
+  :where(html.dark .sf-dark-scope) .text-red-600:not([class*="dark:text-"]) {
+    color: #fda4af;
+  }
+
+  /* Inputs & textareas luminous focus ring in Dark Mode */
+  :where(html.dark .sf-dark-scope) input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  :where(html.dark .sf-dark-scope) textarea,
+  :where(html.dark .sf-dark-scope) select {
+    background-color: rgba(7, 12, 26, 0.94);
+    color: #f3f8ff;
+    border-color: rgba(66, 108, 178, 0.40);
+  }
+  :where(html.dark .sf-dark-scope) input:not([type="range"]):focus,
+  :where(html.dark .sf-dark-scope) textarea:focus,
+  :where(html.dark .sf-dark-scope) select:focus {
+    border-color: rgba(56, 189, 248, 0.75);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.16), 0 0 18px rgba(56, 189, 248, 0.20);
   }
 }
 

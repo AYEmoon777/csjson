@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -78,6 +79,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -249,6 +251,10 @@ fun NativeYoutubePlayerOverlay(
     var subtitleEnabled by remember { mutableStateOf(playerPrefs.subtitleEnabled) }
     var subtitleOriginal by remember { mutableStateOf("") }
     var subtitleTranslated by remember { mutableStateOf("") }
+
+    // YouTube-style real-time Network Latency & CDN Node Health HUD state
+    var showNetworkStats by remember { mutableStateOf(false) }
+    var netHealthLevel by remember { mutableStateOf(NativeNetworkHealthLevel.PROBING) }
 
     // Embedded LiveSubtitleEngine + Media3 ExoPlayer (with TextureView for 60fps Compose transforms)
     val subtitleEngine = remember {
@@ -531,6 +537,9 @@ fun NativeYoutubePlayerOverlay(
         val target = if (session.minimized) 1f else 0f
         if (session.minimized) {
             detailDrawerOpen = false
+            if (ytProgress.value < 0.5f) {
+                customMiniRect = null
+            }
             if (portraitFsProgress.value > 0.01f) {
                 portraitFsProgress.animateTo(0f, tween(180))
             }
@@ -540,6 +549,11 @@ fun NativeYoutubePlayerOverlay(
                 targetValue = target,
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
             )
+        }
+        // Once expanded back to top-docked, clear stale custom mini coordinates so next drag-down
+        // or minimize button always lands cleanly in the bottom-right corner.
+        if (!session.minimized && ytProgress.value <= 0.02f) {
+            customMiniRect = null
         }
     }
 
@@ -742,11 +756,14 @@ fun NativeYoutubePlayerOverlay(
         }
     }
 
-    fun animateYoutubeTo(target: Float) {
+    fun animateYoutubeTo(target: Float, resetMiniPosition: Boolean = false) {
         val clamped = target.coerceIn(0f, 1f)
         val willMinimize = clamped >= 0.5f
         if (willMinimize) {
             detailDrawerOpen = false
+            if (resetMiniPosition) {
+                customMiniRect = null
+            }
         }
         latestOnMinimizedChange(willMinimize)
         scope.launch {
@@ -754,6 +771,11 @@ fun NativeYoutubePlayerOverlay(
                 targetValue = clamped,
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
             )
+            // After returning to top-docked (0f), forget any previous off-corner mini coordinates
+            // while keeping preferredMiniWidthDp so the next minimize always targets bottom-right.
+            if (!willMinimize && ytProgress.value <= 0.02f) {
+                customMiniRect = null
+            }
         }
     }
 
@@ -833,7 +855,7 @@ fun NativeYoutubePlayerOverlay(
         when {
             detailDrawerOpen -> detailDrawerOpen = false
             portraitFsProgress.value > 0.05f -> animatePortraitFsTo(0f)
-            else -> animateYoutubeTo(1f)
+            else -> animateYoutubeTo(1f, resetMiniPosition = true)
         }
     }
 
@@ -841,7 +863,7 @@ fun NativeYoutubePlayerOverlay(
         snapshot.watchHistory.firstOrNull { it.key == session.historyKey }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().zIndex(999f)) {
         val viewport = NativeViewportSize(maxWidth.value, maxHeight.value)
         val aspectRatio = NativeYoutubeGeometry.sanitizeAspectRatio(videoWidth, videoHeight)
         val safeTopBarDp = max(56f, topBarBottomDp)
@@ -869,7 +891,7 @@ fun NativeYoutubePlayerOverlay(
             aspectRatio = aspectRatio,
             topBarBottom = safeTopBarDp,
             preferredMiniWidth = preferredMiniWidthDp,
-            customMiniRect = customMiniRect,
+            customMiniRect = if (isYtDragging) null else customMiniRect,
         )
         val fsFrame = if (isPortraitFsActive) {
             NativeYoutubeGeometry.computePortraitFullscreenFrame(
@@ -895,6 +917,7 @@ fun NativeYoutubePlayerOverlay(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .zIndex(10f)
                     .background(Color.Black.copy(alpha = fsFrame.backdropOpacity))
                     .pointerInput(Unit) {
                         awaitEachGesture {
@@ -942,6 +965,7 @@ fun NativeYoutubePlayerOverlay(
                     .fillMaxWidth()
                     .height(companionRegionH.dp)
                     .offset(y = companionTopDp.dp)
+                    .zIndex(20f)
                     .graphicsLayer {
                         alpha = sheetOpacity
                         translationY = sheetTranslateY * density.density
@@ -1020,12 +1044,12 @@ fun NativeYoutubePlayerOverlay(
                             detailDrawerOpen = false
                             showSlicesSheet = true
                         },
-                        onMinimize = { animateYoutubeTo(1f) },
+                        onMinimize = { animateYoutubeTo(1f, resetMiniPosition = true) },
                         onOpenExternalPlayer = { showExternalPicker = true },
                         onOpenInBrowser = { targetUrl ->
                             val cleanTarget = targetUrl.trim().ifBlank { session.pageUrl.ifBlank { session.detailUrl } }
                             if (cleanTarget.isNotBlank()) {
-                                animateYoutubeTo(1f)
+                                animateYoutubeTo(1f, resetMiniPosition = true)
                                 onOpenInBrowser(cleanTarget)
                             }
                         },
@@ -1173,11 +1197,12 @@ fun NativeYoutubePlayerOverlay(
                 }
                 .width(activeW.dp)
                 .height(activeH.dp)
+                .zIndex(50f)
                 .onGloballyPositioned { stageCoords = it }
                 .then(
                     if (activeShadow > 0.05f) {
                         Modifier.shadow(
-                            elevation = (14f * activeShadow).dp,
+                            elevation = (16f * activeShadow).dp,
                             shape = RoundedCornerShape(activeRadius.dp),
                         )
                     } else {
@@ -1186,6 +1211,22 @@ fun NativeYoutubePlayerOverlay(
                 )
                 .clip(RoundedCornerShape(activeRadius.dp))
                 .background(Color.Black)
+                .then(
+                    if (activeShadow > 0.25f) {
+                        val borderColor = if (StreamForgeLightColors.isDark) {
+                            StreamForgeLightColors.NeonCyan.copy(alpha = 0.48f * activeShadow)
+                        } else {
+                            Color.White.copy(alpha = 0.24f * activeShadow)
+                        }
+                        Modifier.border(
+                            width = 1.dp,
+                            color = borderColor,
+                            shape = RoundedCornerShape(activeRadius.dp),
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
                 .pointerInput(Unit) {
                     var lastTapTimeMs = 0L
                     var lastTapX = 0f
@@ -1203,6 +1244,9 @@ fun NativeYoutubePlayerOverlay(
                         var gestureMode = "none" // "none" | "yt_pull" | "fs_pull" | "mini_drag" | "mini_pinch" | "boost2x"
                         val startYtP = ytProgress.value
                         val startFsP = portraitFsProgress.value
+                        var lastDragWinY = startWin.y
+                        var lastDragTimeMs = downTime
+                        var dragVyDpPerMs = 0f
                         val miniStartRect: NativePipRect = latestCustomMiniRect ?: NativeYoutubeGeometry.getYoutubeMiniRect(
                             viewport = vpStart,
                             aspectRatio = arStart,
@@ -1241,22 +1285,26 @@ fun NativeYoutubePlayerOverlay(
                                         val finalP = if (liveDragYtProgress >= 0f) liveDragYtProgress else ytProgress.value
                                         isYtDragging = false
                                         liveDragYtProgress = -1f
+                                        // Always evaluate against the canonical bottom-right mini target (never stale off-corner customMiniRect)
+                                        customMiniRect = null
                                         val f = NativeYoutubeGeometry.computeYoutubeTransitionFrame(
                                             progress = finalP,
                                             viewport = vpStart,
                                             aspectRatio = arStart,
                                             topBarBottom = topBarStart,
                                             preferredMiniWidth = prefWStart,
-                                            customMiniRect = latestCustomMiniRect,
+                                            customMiniRect = null,
                                         )
-                                        val shouldMin = NativeYoutubeGeometry.hasPlayerCrossedScreenCenter(
+                                        val crossedCenter = NativeYoutubeGeometry.hasPlayerCrossedScreenCenter(
                                             f.y,
                                             f.videoHeight,
                                             vpStart.height,
                                         )
+                                        val briskDownwardFlick = dragVyDpPerMs > 0.45f && finalP >= 0.16f
+                                        val shouldMin = crossedCenter || finalP >= 0.42f || briskDownwardFlick
                                         scope.launch {
                                             ytProgress.snapTo(finalP)
-                                            animateYoutubeTo(if (shouldMin) 1f else 0f)
+                                            animateYoutubeTo(if (shouldMin) 1f else 0f, resetMiniPosition = shouldMin)
                                         }
                                     } else if (gestureMode == "fs_pull") {
                                         val finalFsP = if (liveDragFsProgress >= 0f) liveDragFsProgress else portraitFsProgress.value
@@ -1272,7 +1320,7 @@ fun NativeYoutubePlayerOverlay(
                                             rect = liveMiniRect,
                                             viewport = vpStart,
                                             aspectRatio = arStart,
-                                            topSafeInset = topBarStart + 4f,
+                                            topSafeInset = topBarStart + 6f,
                                             bottomSafeInset = 14f,
                                         )
                                     } else if (gestureMode == "mini_pinch") {
@@ -1282,7 +1330,7 @@ fun NativeYoutubePlayerOverlay(
                                             rect = liveMiniRect,
                                             viewport = vpStart,
                                             aspectRatio = arStart,
-                                            topSafeInset = topBarStart + 4f,
+                                            topSafeInset = topBarStart + 6f,
                                             bottomSafeInset = 14f,
                                         )
                                         customMiniRect = clamped
@@ -1366,6 +1414,13 @@ fun NativeYoutubePlayerOverlay(
                                 val ch = pressedChanges.first()
                                 // Window-space delta: completely immune to .offset/.width/.height changes on this Box!
                                 val curWin = stageCoords?.localToWindow(ch.position) ?: ch.position
+                                val nowMs = System.currentTimeMillis()
+                                val dtMs = max(8L, nowMs - lastDragTimeMs)
+                                val instVyDpPerMs = ((curWin.y - lastDragWinY) / density.density) / dtMs.toFloat()
+                                dragVyDpPerMs = dragVyDpPerMs * 0.45f + instVyDpPerMs * 0.55f
+                                lastDragWinY = curWin.y
+                                lastDragTimeMs = nowMs
+
                                 val dxPx = curWin.x - startWin.x
                                 val dyPx = curWin.y - startWin.y
                                 val dxDp = dxPx / density.density
@@ -1392,6 +1447,9 @@ fun NativeYoutubePlayerOverlay(
                                     } else {
                                         if (dyDp > 6f && abs(dyPx) >= abs(dxPx) * 0.95f) {
                                             gestureMode = "yt_pull"
+                                            // Reset any prior off-corner mini position so pulling down always glides
+                                            // cleanly to the canonical bottom-right corner like the top-left minimize button.
+                                            customMiniRect = null
                                             isYtDragging = true
                                             liveDragYtProgress = startYtP
                                             controlsVisible = false
@@ -1407,7 +1465,7 @@ fun NativeYoutubePlayerOverlay(
                                             aspectRatio = arStart,
                                             topBarBottom = topBarStart,
                                             preferredMiniWidth = prefWStart,
-                                            customMiniRect = latestCustomMiniRect,
+                                            customMiniRect = null,
                                         )
                                         val dragRange = max(220f, miniEnd.y - topBarStart)
                                         liveDragYtProgress = NativeYoutubeGeometry.clamp01(startYtP + dyDp / dragRange)
@@ -1428,7 +1486,7 @@ fun NativeYoutubePlayerOverlay(
                                             rect = rawRect,
                                             viewport = vpStart,
                                             aspectRatio = arStart,
-                                            topSafeInset = topBarStart + 4f,
+                                            topSafeInset = topBarStart + 6f,
                                             bottomSafeInset = 14f,
                                         )
                                         ch.consume()
@@ -1441,9 +1499,10 @@ fun NativeYoutubePlayerOverlay(
                                 val snapVal = if (liveDragYtProgress >= 0f) liveDragYtProgress else ytProgress.value
                                 isYtDragging = false
                                 liveDragYtProgress = -1f
+                                val shouldMin = snapVal >= 0.42f
                                 scope.launch {
                                     ytProgress.snapTo(snapVal)
-                                    animateYoutubeTo(if (snapVal >= 0.45f) 1f else 0f)
+                                    animateYoutubeTo(if (shouldMin) 1f else 0f, resetMiniPosition = shouldMin)
                                 }
                             }
                             if (isPortraitFsDragging) {
@@ -1462,7 +1521,7 @@ fun NativeYoutubePlayerOverlay(
                                     rect = liveMiniRect,
                                     viewport = vpStart,
                                     aspectRatio = arStart,
-                                    topSafeInset = topBarStart + 4f,
+                                    topSafeInset = topBarStart + 6f,
                                     bottomSafeInset = 14f,
                                 )
                             }
@@ -1872,12 +1931,33 @@ fun NativeYoutubePlayerOverlay(
                                     contentDescription = "收起为右下角小窗",
                                     onClick = {
                                         controlsVisible = false
-                                        animateYoutubeTo(1f)
+                                        animateYoutubeTo(1f, resetMiniPosition = true)
                                     },
                                 )
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val netTint = if (!showNetworkStats) {
+                                    Color.White
+                                } else {
+                                    when (netHealthLevel) {
+                                        NativeNetworkHealthLevel.EXCELLENT -> Color(0xFF34D399)
+                                        NativeNetworkHealthLevel.GOOD -> Color(0xFF38BDF8)
+                                        NativeNetworkHealthLevel.DEGRADED -> Color(0xFFFBBF24)
+                                        NativeNetworkHealthLevel.POOR -> Color(0xFFFB7185)
+                                        NativeNetworkHealthLevel.PROBING -> Color(0xFF22D3EE)
+                                    }
+                                }
+                                YtIconCircleButton(
+                                    icon = StreamForgeIcons.Activity,
+                                    contentDescription = "网络延迟与 CDN 节点详情",
+                                    tint = netTint,
+                                    bgAlpha = if (showNetworkStats) 0.46f else 0.16f,
+                                    onClick = {
+                                        showNetworkStats = !showNetworkStats
+                                        hudTick++
+                                    },
+                                )
                                 YtIconCircleButton(
                                     icon = StreamForgeIcons.Captions,
                                     contentDescription = "实时双语字幕",
@@ -2166,6 +2246,26 @@ fun NativeYoutubePlayerOverlay(
                         }
                     }
                 }
+            }
+
+            // 3I-b. YouTube-style real-time Network Latency & CDN Node Health Monitor HUD
+            if (!isMiniSettled && showNetworkStats) {
+                NativePlayerNetworkStatsHud(
+                    open = true,
+                    onClose = { showNetworkStats = false },
+                    exoPlayer = exoPlayer,
+                    streamUrl = session.streamUrl,
+                    referer = session.referer,
+                    useProxy = session.useProxy,
+                    isHls = activeForceHls || session.isHls || NativeStore.isHlsStreamUrl(session.streamUrl),
+                    usingLocalProxy = activeForceLocalProxy,
+                    playbackError = playbackError,
+                    onHealthChanged = { netHealthLevel = it },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .then(if (isPortraitFsActive) Modifier.statusBarsPadding() else Modifier)
+                        .padding(start = 10.dp, top = 44.dp, end = 10.dp),
+                )
             }
 
             // 3J. Always-On Bottom-Edge Interactive Seekbar (Docked) or Passive Hairline (Mini)

@@ -19,6 +19,11 @@ import { ProxySettingsModal } from './components/ProxySettingsModal';
 import { CrashLogModal } from './components/CrashLogModal';
 import { HistoryBottomSheet } from './components/HistoryBottomSheet';
 import { getMergedCrashLogs } from './lib/crashLogger';
+import {
+  loadSavedThemeMode,
+  saveAndApplyThemeMode,
+  type AppThemeMode,
+} from './lib/themeMode';
 import { VideoTitleInfoCard } from './components/VideoTitleInfoCard';
 import { SmartPosterImage } from './components/SmartPosterImage';
 import {
@@ -279,6 +284,14 @@ export default function App() {
       disposed = true;
       document.removeEventListener('visibilitychange', onVis);
     };
+  }, []);
+  const [themeMode, setThemeMode] = useState<AppThemeMode>(() => loadSavedThemeMode());
+  const handleToggleTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const next: AppThemeMode = prev === 'dark' ? 'light' : 'dark';
+      saveAndApplyThemeMode(next);
+      return next;
+    });
   }, []);
   const [posterSyncVersionByHost, setPosterSyncVersionByHost] = useState<Record<string, number>>({});
   const [pendingHistoryInspect, setPendingHistoryInspect] = useState<{
@@ -2522,7 +2535,7 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col sf-aurora-bg bg-slate-50 dark:bg-[#050814] text-slate-900 dark:text-slate-100">
       <input
         ref={restoreInputRef}
         type="file"
@@ -2541,6 +2554,8 @@ export default function App() {
         memoryCount={siteMemoryRecords.length}
         hasAppUpdate={updateCheckResult?.status === 'update_available'}
         proxyConfig={proxyConfig}
+        themeMode={themeMode}
+        onToggleTheme={handleToggleTheme}
         onOpenProxySettings={() => setProxyModalOpen(true)}
         onExportBackup={() => void handleExportFullBackup()}
         onOpenRestore={handleOpenRestorePicker}
@@ -2578,48 +2593,50 @@ export default function App() {
       )}
 
       <main ref={mainContentRef} className="relative flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-7">
-        {updateCheckResult?.status === 'update_available' &&
-          updateCheckResult.latest &&
-          !updateModalOpen &&
-          !updateBannerDismissed &&
-          loadSkippedUpdateTag() !== updateCheckResult.latest.tagName && (
-            <div className="animate-sf-banner-in mb-4 rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shadow-xs">
-              <span className="font-medium">
-                发现新版本 {updateCheckResult.latest.tagName}
-                {updateCheckResult.latest.buildCode > 0
-                  ? ` (build ${updateCheckResult.latest.buildCode})`
-                  : ''}
-                ，可点击立即下载并安装更新
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setUpdateModalOpen(true)}
-                  className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 active:scale-[0.98] transition-all"
-                >
-                  去更新
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setUpdateBannerDismissed(true)}
-                  className="px-2 py-1 rounded-md text-blue-700 hover:bg-blue-100 transition-colors"
-                >
-                  忽略
-                </button>
+        <div className="sf-dark-scope">
+          {updateCheckResult?.status === 'update_available' &&
+            updateCheckResult.latest &&
+            !updateModalOpen &&
+            !updateBannerDismissed &&
+            loadSkippedUpdateTag() !== updateCheckResult.latest.tagName && (
+              <div className="animate-sf-banner-in mb-4 rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shadow-xs">
+                <span className="font-medium">
+                  发现新版本 {updateCheckResult.latest.tagName}
+                  {updateCheckResult.latest.buildCode > 0
+                    ? ` (build ${updateCheckResult.latest.buildCode})`
+                    : ''}
+                  ，可点击立即下载并安装更新
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(true)}
+                    className="px-2.5 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 active:scale-[0.98] transition-all"
+                  >
+                    去更新
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateBannerDismissed(true)}
+                    className="px-2 py-1 rounded-md text-blue-700 hover:bg-blue-100 transition-colors"
+                  >
+                    忽略
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-        <RepoSwitcherBar
-          workspaces={workspaces}
-          activeWorkspaceId={activeWorkspace.id}
-          onSelectWorkspace={handleSelectWorkspace}
-          onCreateWorkspace={handleCreateWorkspace}
-          onUpdateWorkspace={handleUpdateWorkspace}
-          onDeleteWorkspace={handleDeleteWorkspace}
-          onImportRepoFile={(file) => void handlePickBackupFile(file)}
-          isImportingRepo={isRestoringBackup}
-        />
+          <RepoSwitcherBar
+            workspaces={workspaces}
+            activeWorkspaceId={activeWorkspace.id}
+            onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
+            onUpdateWorkspace={handleUpdateWorkspace}
+            onDeleteWorkspace={handleDeleteWorkspace}
+            onImportRepoFile={(file) => void handlePickBackupFile(file)}
+            isImportingRepo={isRestoringBackup}
+          />
+        </div>
 
         {historyPlayerState && (() => {
           const activeHistoryId =
@@ -2879,7 +2896,7 @@ export default function App() {
         })()}
 
         {/* Keep ExtractorWorkbench mounted continuously so search inputs, results, caches, and scroll state never reset on tab switches */}
-        <div className={activeTab === 'extractor' ? '' : 'hidden'} aria-hidden={activeTab !== 'extractor'}>
+        <div className={activeTab === 'extractor' ? 'sf-dark-scope' : 'hidden'} aria-hidden={activeTab !== 'extractor'}>
           <ExtractorWorkbench
             sites={sites}
             selectedSiteId={selectedSiteId}
@@ -2953,7 +2970,7 @@ export default function App() {
                   : 'translate3d(0, 0px, 0) scale(1)',
                 willChange: 'transform, opacity',
               }}
-              className="fixed left-0 right-0 bottom-0 z-[36] overflow-y-auto overscroll-contain bg-slate-50"
+              className="sf-dark-scope fixed left-0 right-0 bottom-0 z-[36] overflow-y-auto overscroll-contain bg-slate-50 dark:bg-[#060B18]"
             >
               <VideoTitleInfoCard
                 title={historyPlayerState.title}
@@ -3063,45 +3080,49 @@ export default function App() {
         })()}
 
         {activeTab === 'memory' && (
-          <SiteMemoryView
-            records={siteMemoryRecords}
-            nonEmptyRepoCount={nonEmptyWorkspaces.length}
-            totalSiteCount={totalNonEmptySites}
-            isExportingBackup={isExportingBackup}
-            isRestoringBackup={isRestoringBackup}
-            onExportBackup={() => void handleExportFullBackup()}
-            onOpenRestore={handleOpenRestorePicker}
-            onApplyToWorkspace={handleApplyMemoryToWorkspace}
-            onRunAutoVerify={handleRunAutoVerifyFromMemory}
-            onDeleteRecord={handleDeleteMemoryRecord}
-            onGoToExtractor={() => handleSelectTab('extractor')}
-            globalProxyEnabled={proxyConfig.enabled}
-            unsyncedVerifiedCount={unsyncedVerifiedCount}
-            onSyncVerifiedSites={handleSyncVerifiedSites}
-          />
+          <div className="sf-dark-scope">
+            <SiteMemoryView
+              records={siteMemoryRecords}
+              nonEmptyRepoCount={nonEmptyWorkspaces.length}
+              totalSiteCount={totalNonEmptySites}
+              isExportingBackup={isExportingBackup}
+              isRestoringBackup={isRestoringBackup}
+              onExportBackup={() => void handleExportFullBackup()}
+              onOpenRestore={handleOpenRestorePicker}
+              onApplyToWorkspace={handleApplyMemoryToWorkspace}
+              onRunAutoVerify={handleRunAutoVerifyFromMemory}
+              onDeleteRecord={handleDeleteMemoryRecord}
+              onGoToExtractor={() => handleSelectTab('extractor')}
+              globalProxyEnabled={proxyConfig.enabled}
+              unsyncedVerifiedCount={unsyncedVerifiedCount}
+              onSyncVerifiedSites={handleSyncVerifiedSites}
+            />
+          </div>
         )}
 
         {activeTab === 'repo' && (
-          <RepoStudio
-            config={config}
-            onChangeConfig={handleChangeConfig}
-            sites={sites}
-            repoJson={repoJson}
-            pluginsJson={pluginsJson}
-            sourcesJson={sourcesJson}
-            issues={validationIssues}
-            onExportZip={handleExportZip}
-            onImportRepoFile={(file) => void handlePickBackupFile(file)}
-            isImportingRepo={isRestoringBackup}
-            isExporting={isExporting}
-            onGoToAndroid={() => handleSelectTab('android')}
-            onNotify={(msg) => showNotice(msg, true)}
-          />
+          <div className="sf-dark-scope">
+            <RepoStudio
+              config={config}
+              onChangeConfig={handleChangeConfig}
+              sites={sites}
+              repoJson={repoJson}
+              pluginsJson={pluginsJson}
+              sourcesJson={sourcesJson}
+              issues={validationIssues}
+              onExportZip={handleExportZip}
+              onImportRepoFile={(file) => void handlePickBackupFile(file)}
+              isImportingRepo={isRestoringBackup}
+              isExporting={isExporting}
+              onGoToAndroid={() => handleSelectTab('android')}
+              onNotify={(msg) => showNotice(msg, true)}
+            />
+          </div>
         )}
 
         {/* Keep mounted from startup so GitHub auth detection finishes before opening the tab */}
         <div
-          className={activeTab === 'android' ? undefined : 'hidden'}
+          className={activeTab === 'android' ? 'sf-dark-scope' : 'hidden'}
           aria-hidden={activeTab !== 'android'}
         >
           <AndroidImportGuide
@@ -3182,88 +3203,90 @@ export default function App() {
         </div>
       </main>
 
-      {updateCheckResult?.status === 'update_available' && updateCheckResult.latest && (
-        <UpdatePromptModal
-          open={updateModalOpen}
-          current={currentVersion}
-          latest={updateCheckResult.latest}
-          onClose={() => setUpdateModalOpen(false)}
-          onSkipVersion={handleSkipUpdateVersion}
+      <div className="sf-dark-scope">
+        {updateCheckResult?.status === 'update_available' && updateCheckResult.latest && (
+          <UpdatePromptModal
+            open={updateModalOpen}
+            current={currentVersion}
+            latest={updateCheckResult.latest}
+            onClose={() => setUpdateModalOpen(false)}
+            onSkipVersion={handleSkipUpdateVersion}
+          />
+        )}
+
+        <BackupRestoreModal
+          open={Boolean(restoreModalState)}
+          parsed={restoreModalState?.parsed || null}
+          fileName={restoreModalState?.fileName || ''}
+          workspaces={workspaces}
+          activeWorkspaceLabel={activeWorkspace.label}
+          onClose={() => setRestoreModalState(null)}
+          onConfirm={handleConfirmBackupRestore}
         />
-      )}
 
-      <BackupRestoreModal
-        open={Boolean(restoreModalState)}
-        parsed={restoreModalState?.parsed || null}
-        fileName={restoreModalState?.fileName || ''}
-        workspaces={workspaces}
-        activeWorkspaceLabel={activeWorkspace.label}
-        onClose={() => setRestoreModalState(null)}
-        onConfirm={handleConfirmBackupRestore}
-      />
+        <ProxySettingsModal
+          open={proxyModalOpen}
+          config={proxyConfig}
+          workspaceLabel={activeWorkspace.label}
+          proxySiteCount={sites.filter((s) => isSiteProxyEnabled(s)).length}
+          directSiteCount={sites.filter((s) => !isSiteProxyEnabled(s)).length}
+          onClose={() => setProxyModalOpen(false)}
+          onSave={handleSaveProxyConfig}
+          onBulkSetWorkspaceProxy={handleBulkSetWorkspaceProxy}
+        />
 
-      <ProxySettingsModal
-        open={proxyModalOpen}
-        config={proxyConfig}
-        workspaceLabel={activeWorkspace.label}
-        proxySiteCount={sites.filter((s) => isSiteProxyEnabled(s)).length}
-        directSiteCount={sites.filter((s) => !isSiteProxyEnabled(s)).length}
-        onClose={() => setProxyModalOpen(false)}
-        onSave={handleSaveProxyConfig}
-        onBulkSetWorkspaceProxy={handleBulkSetWorkspaceProxy}
-      />
-
-      <HistoryBottomSheet
-        open={historyDrawerOpen}
-        onClose={() => setHistoryDrawerOpen(false)}
-        count={watchHistory.length}
-      >
-        <WatchHistoryView
-          items={watchHistory}
-          siteMemoryRecords={siteMemoryRecords}
-          openRevision={historyDrawerOpenRev}
-          globalProxyEnabled={proxyConfig.enabled}
-          activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
-          resumeStatus={historyResumeStatus}
-          posterSyncVersionByHost={posterSyncVersionByHost}
-          getSeriesCatalogForItem={getSeriesCatalogForItem}
-          onRequestSeriesCatalog={ensureSeriesCatalogForItem}
-          busyEpisodeUrls={busyEpisodeUrls}
-          onSelectSeriesEpisode={(ep, sourceLabel, it, cat) => {
-            void handleSelectSeriesEpisode(ep, sourceLabel, {
-              siteId: it.siteId,
-              catalog: cat,
-              baseTitle: it.title,
-              posterUrl: it.posterUrl,
-            });
-          }}
-          onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
-          onOpenInWorkbench={(it) => {
-            setHistoryDrawerOpen(false);
-            handleOpenHistoryInWorkbench(it);
-          }}
-          onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
-          onPosterResolved={handleHistoryPosterResolved}
-          onUpdateTags={handleUpdateWatchHistoryTags}
-          onExportHistory={() => void handleExportWatchHistory()}
-          onDeleteItem={handleDeleteWatchHistoryItem}
-          onClearAll={handleClearWatchHistory}
-          onGoToExtractor={() => {
-            setHistoryDrawerOpen(false);
-            setActiveTab('extractor');
+        <HistoryBottomSheet
+          open={historyDrawerOpen}
+          onClose={() => setHistoryDrawerOpen(false)}
+          count={watchHistory.length}
+        >
+          <WatchHistoryView
+            items={watchHistory}
+            siteMemoryRecords={siteMemoryRecords}
+            openRevision={historyDrawerOpenRev}
+            globalProxyEnabled={proxyConfig.enabled}
+            activePlayingId={historyPlayerState?.historyId || historyPlayerState?.item?.id || null}
+            resumeStatus={historyResumeStatus}
+            posterSyncVersionByHost={posterSyncVersionByHost}
+            getSeriesCatalogForItem={getSeriesCatalogForItem}
+            onRequestSeriesCatalog={ensureSeriesCatalogForItem}
+            busyEpisodeUrls={busyEpisodeUrls}
+            onSelectSeriesEpisode={(ep, sourceLabel, it, cat) => {
+              void handleSelectSeriesEpisode(ep, sourceLabel, {
+                siteId: it.siteId,
+                catalog: cat,
+                baseTitle: it.title,
+                posterUrl: it.posterUrl,
+              });
+            }}
+            onResumePlay={(item, opts) => void handleResumeWatchHistory(item, opts)}
+            onOpenInWorkbench={(it) => {
+              setHistoryDrawerOpen(false);
+              handleOpenHistoryInWorkbench(it);
+            }}
+            onOpenInBrowser={(url, useProxy) => void handleOpenHistoryInBrowser(url, useProxy)}
+            onPosterResolved={handleHistoryPosterResolved}
+            onUpdateTags={handleUpdateWatchHistoryTags}
+            onExportHistory={() => void handleExportWatchHistory()}
+            onDeleteItem={handleDeleteWatchHistoryItem}
+            onClearAll={handleClearWatchHistory}
+            onGoToExtractor={() => {
+              setHistoryDrawerOpen(false);
+              setActiveTab('extractor');
+            }}
+          />
+        </HistoryBottomSheet>
+        <CrashLogModal
+          open={crashLogOpen}
+          onClose={() => setCrashLogOpen(false)}
+          onLogsChanged={(count, unread) => {
+            setCrashLogCount(count);
+            setCrashUnreadCount(unread);
           }}
         />
-      </HistoryBottomSheet>
-      <CrashLogModal
-        open={crashLogOpen}
-        onClose={() => setCrashLogOpen(false)}
-        onLogsChanged={(count, unread) => {
-          setCrashLogCount(count);
-          setCrashUnreadCount(unread);
-        }}
-      />
+      </div>
 
-      <footer className="border-t border-slate-200 bg-white">
+      <footer className="sf-dark-scope border-t border-slate-200 dark:border-sky-400/20 bg-white dark:bg-[#070C1B]/95">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>云流源工坊 · 面向 CloudStream v3 的自动化视频源提取与仓库生成工具</span>
           <div className="flex items-center gap-4">

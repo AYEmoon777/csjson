@@ -72,6 +72,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -1358,6 +1359,8 @@ private fun NativeComposePlayerScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var controlsLocked by remember { mutableStateOf(false) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
+    var showNetworkStats by remember { mutableStateOf(false) }
+    var netHealthLevel by remember { mutableStateOf(NativeNetworkHealthLevel.PROBING) }
     var seekToast by remember { mutableStateOf("") }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubValueMs by remember { mutableLongStateOf(0L) }
@@ -2117,6 +2120,26 @@ private fun NativeComposePlayerScreen(
             )
         }
 
+        // 4b. YouTube-style Network Latency & CDN Node Health Monitor HUD
+        if (!inPipMode && showNetworkStats) {
+            NativePlayerNetworkStatsHud(
+                open = true,
+                onClose = { showNetworkStats = false },
+                exoPlayer = player,
+                streamUrl = streamUrl,
+                referer = streamHeaders["Referer"] ?: streamHeaders["referer"] ?: pageUrl,
+                useProxy = useProxy,
+                isHls = isHlsStream || NativeStore.isHlsStreamUrl(streamUrl),
+                usingLocalProxy = streamUrl.contains("127.0.0.1"),
+                playbackError = playbackError,
+                onHealthChanged = { netHealthLevel = it },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(start = 14.dp, top = 54.dp, end = 14.dp),
+            )
+        }
+
         // 5. Locked-screen minimal unlock pill
         if (!inPipMode && controlsLocked && controlsVisible) {
             FilledTonalButton(
@@ -2194,6 +2217,40 @@ private fun NativeComposePlayerScreen(
                                 color = Color(0xFFCBD5E1),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    val netIconTint = if (!showNetworkStats) {
+                        Color(0xFFE2E8F0)
+                    } else {
+                        when (netHealthLevel) {
+                            NativeNetworkHealthLevel.EXCELLENT -> Color(0xFF34D399)
+                            NativeNetworkHealthLevel.GOOD -> Color(0xFF38BDF8)
+                            NativeNetworkHealthLevel.DEGRADED -> Color(0xFFFBBF24)
+                            NativeNetworkHealthLevel.POOR -> Color(0xFFFB7185)
+                            NativeNetworkHealthLevel.PROBING -> Color(0xFF22D3EE)
+                        }
+                    }
+                    Surface(
+                        color = if (showNetworkStats) netIconTint.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.12f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (showNetworkStats) netIconTint.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.18f),
+                        ),
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clickable {
+                                showNetworkStats = !showNetworkStats
+                                hudInteractionTick++
+                            },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = StreamForgeIcons.Activity,
+                                contentDescription = "网络延迟与 CDN 节点详情",
+                                tint = netIconTint,
+                                modifier = Modifier.size(16.dp),
                             )
                         }
                     }

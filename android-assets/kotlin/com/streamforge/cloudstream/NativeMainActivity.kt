@@ -9,10 +9,12 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -20,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,8 +36,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -77,10 +82,13 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -99,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -184,6 +193,7 @@ class NativeMainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StreamForgeLightColors.initFromContext(this)
         applyLightSystemBars(this)
         CrashLogManager.install(this)
         ProxyRouter.init(this)
@@ -1799,13 +1809,66 @@ private fun NativeMainShell(
         if (editingHistoryKey == null) null else snapshot.watchHistory.firstOrNull { it.key == editingHistoryKey }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    val isFullPlayerExpanded = youtubeSession != null && !youtubeSession!!.minimized
+    val activeWsForSearch = snapshot.activeWorkspace
+    val searchTargetSite = vodSearchSite?.let { cur ->
+        activeWsForSearch?.sites?.firstOrNull { it.id == cur.id } ?: cur
+    }
+    val detailTarget = detailVodPair
+
+    val isDarkMode = StreamForgeLightColors.isDark
+    val hostActivity = context as? Activity
+    LaunchedEffect(isDarkMode, hostActivity) {
+        hostActivity?.let { applySystemBarsForTheme(it, isDarkMode) }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(StreamForgeLightColors.Slate50),
+    ) {
+        if (isDarkMode) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF38BDF8).copy(alpha = 0.14f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.14f, size.height * 0.08f),
+                        radius = size.maxDimension * 0.58f,
+                    ),
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF8B5CF6).copy(alpha = 0.15f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.88f, size.height * 0.16f),
+                        radius = size.maxDimension * 0.52f,
+                    ),
+                )
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF10B981).copy(alpha = 0.09f),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.92f),
+                        radius = size.maxDimension * 0.50f,
+                    ),
+                )
+            }
+        }
         Scaffold(
-            containerColor = StreamForgeLightColors.Slate50,
+            containerColor = if (isDarkMode) Color.Transparent else StreamForgeLightColors.Slate50,
             topBar = {
                 Box(
                     modifier = Modifier.onGloballyPositioned { coords ->
-                        val measured = coords.size.height / density.density
+                        val bottomInRoot = coords.boundsInRoot().bottom / density.density
+                        val heightDp = coords.size.height / density.density
+                        val measured = maxOf(bottomInRoot, heightDp)
                         if (measured >= 48f) {
                             topBarBottomDp = measured
                         }
@@ -1817,6 +1880,8 @@ private fun NativeMainShell(
                         proxyConfig = snapshot.proxyConfig,
                         historyCount = snapshot.watchHistory.size,
                         canBackup = canBackup,
+                        isDarkMode = isDarkMode,
+                        onToggleDarkMode = { StreamForgeLightColors.toggleDarkMode(context) },
                         onOpenProxy = { showProxyDialog = true },
                         onOpenRestore = { restoreLauncher.launch(arrayOf("application/json", "*/*")) },
                         onExportBackup = { backupLauncher.launch("cloudstream-forge-backup.json") },
@@ -2548,6 +2613,134 @@ private fun NativeMainShell(
         }
     }
 
+        if (!isFullPlayerExpanded && (searchTargetSite != null || (showAggregateSearchDialog && activeWsForSearch != null))) {
+            val isAggregateMode = searchTargetSite == null
+            val targetWsId = activeWsForSearch?.id ?: ""
+            val vodSessionKey = searchTargetSite?.id ?: "__aggregate__"
+            NativeVodSearchDialog(
+                site = searchTargetSite,
+                sites = activeWsForSearch?.sites ?: emptyList(),
+                globalProxyEnabled = snapshot.proxyConfig.enabled,
+                favoriteKeySet = favoriteKeySet,
+                browserReturnTick = browserReturnTick,
+                preservedState = vodSearchSessions[vodSessionKey],
+                onStateChanged = { nextState -> vodSearchSessions[vodSessionKey] = nextState },
+                onPersistDiscoveredCatalogs = { siteId, discoveredCats, discoveredDirs, activeTpl ->
+                    if (targetWsId.isNotBlank() && siteId.isNotBlank()) {
+                        scope.launch {
+                            val latest = withContext(Dispatchers.IO) {
+                                NativeStore.persistSiteDiscoveredCatalogs(
+                                    context = context,
+                                    workspaceId = targetWsId,
+                                    siteId = siteId,
+                                    catalogs = discoveredCats,
+                                    searchTemplates = discoveredDirs,
+                                    activeSearchTemplate = activeTpl,
+                                )
+                            }
+                            snapshot = latest
+                            latest.workspaces.firstOrNull { it.id == targetWsId }
+                                ?.sites?.firstOrNull { it.id == siteId }
+                                ?.let { refreshed -> vodSearchSite = refreshed }
+                        }
+                    }
+                },
+                onOpenPosterCodecSettings = { showPosterCodecDialog = true },
+                onToggleFavorite = { vodItem, lineEpisodes, useProxy ->
+                    scope.launch {
+                        val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
+                            NativeStore.toggleFavoriteFromVod(context, vodItem, lineEpisodes, useProxy)
+                        }
+                        favorites = updatedFavs
+                        Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onDismiss = {
+                    vodSearchSessions.remove(vodSessionKey)
+                    vodSearchSite = null
+                    savedVodSearchSiteId = null
+                    showAggregateSearchDialog = false
+                },
+                onOpenBrowser = { url ->
+                    launchPlayableInAppBrowser(url)
+                },
+                onVerifyAndRetry = { url, onVerified ->
+                    pendingBrowserCaptureCallback = { captured ->
+                        val targetUrl = captured?.url.orEmpty().ifBlank { url }
+                        if (!captured?.cookies.isNullOrBlank()) {
+                            NativeStore.saveEphemeralHostSession(
+                                rawUrl = targetUrl,
+                                cookieHeader = captured?.cookies.orEmpty(),
+                                userAgent = captured?.userAgent.orEmpty(),
+                            )
+                        }
+                        onVerified()
+                    }
+                    val intent = Intent(context, InAppBrowserActivity::class.java).apply {
+                        putExtra(InAppBrowserActivity.EXTRA_URL, url)
+                        putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, true)
+                        putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
+                        putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, true)
+                        putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, false)
+                    }
+                    browserCaptureLauncher.launch(intent)
+                },
+                onDiscoveredEndpoints = { endpoints ->
+                    if (targetWsId.isNotBlank() && endpoints.isNotEmpty()) {
+                        scope.launch {
+                            val latest = withContext(Dispatchers.IO) {
+                                NativeStore.saveDiscoveredCmsEndpointsBatch(context, targetWsId, endpoints)
+                            }
+                            snapshot = latest
+                        }
+                    }
+                },
+                onOpenDetail = { vodItem, itemProxy ->
+                    detailVodPair = vodItem to itemProxy
+                },
+                onPlayEpisode = { item, episode, lineEpisodes, epIndex ->
+                    val proxyForPlay = if (isAggregateMode) {
+                        activeWsForSearch?.sites?.firstOrNull { it.baseUrl == item.sourceBaseUrl }?.useProxy == true || snapshot.proxyConfig.enabled
+                    } else {
+                        searchTargetSite?.useProxy == true || snapshot.proxyConfig.enabled
+                    }
+                    playVodEpisodeInYoutube(item, episode, lineEpisodes, epIndex, proxyForPlay)
+                },
+            )
+        }
+
+        if (!isFullPlayerExpanded && detailTarget != null) {
+            val (detailItem, detailUseProxy) = detailTarget
+            NativeVodDetailDialog(
+                initialItem = detailItem,
+                useProxy = detailUseProxy,
+                isFavorite = favoriteKeySet.contains(
+                    NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName, detailItem.id)
+                ) || favoriteKeySet.contains(
+                    NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName)
+                ),
+                onDismiss = { detailVodPair = null },
+                onToggleFavorite = { latestItem, lineEpisodes ->
+                    scope.launch {
+                        val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
+                            NativeStore.toggleFavoriteFromVod(context, latestItem, lineEpisodes, detailUseProxy)
+                        }
+                        favorites = updatedFavs
+                        Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onCopyStreamUrl = { url ->
+                    copyPlainText(context, "播放流链接", url)
+                },
+                onOpenBrowser = { url ->
+                    launchPlayableInAppBrowser(url)
+                },
+                onPlayEpisode = { latestItem, episode, lineEpisodes, epIndex ->
+                    playVodEpisodeInYoutube(latestItem, episode, lineEpisodes, epIndex, detailUseProxy)
+                },
+            )
+        }
+
         youtubeSession?.let { activeYt ->
             NativeYoutubePlayerOverlay(
                 session = activeYt,
@@ -2633,8 +2826,6 @@ private fun NativeMainShell(
             )
         }
     }
-
-    val isFullPlayerExpanded = youtubeSession != null && !youtubeSession!!.minimized
 
     if (!isFullPlayerExpanded && showProxyDialog) {
         NativeProxySettingsDialog(
@@ -3222,145 +3413,15 @@ private fun NativeMainShell(
         )
     }
 
-    if (showPosterCodecDialog) {
+    if (!isFullPlayerExpanded && showPosterCodecDialog) {
         NativePosterCodecDialog(
             onDismiss = { showPosterCodecDialog = false },
             onCacheChanged = { posterCacheTick++ },
         )
     }
 
-    val activeWsForSearch = snapshot.activeWorkspace
-    val searchTargetSite = vodSearchSite?.let { cur ->
-        activeWsForSearch?.sites?.firstOrNull { it.id == cur.id } ?: cur
-    }
-    if (!isFullPlayerExpanded && (searchTargetSite != null || (showAggregateSearchDialog && activeWsForSearch != null))) {
-        val isAggregateMode = searchTargetSite == null
-        val targetWsId = activeWsForSearch?.id ?: ""
-        val vodSessionKey = searchTargetSite?.id ?: "__aggregate__"
-        NativeVodSearchDialog(
-            site = searchTargetSite,
-            sites = activeWsForSearch?.sites ?: emptyList(),
-            globalProxyEnabled = snapshot.proxyConfig.enabled,
-            favoriteKeySet = favoriteKeySet,
-            browserReturnTick = browserReturnTick,
-            preservedState = vodSearchSessions[vodSessionKey],
-            onStateChanged = { nextState -> vodSearchSessions[vodSessionKey] = nextState },
-            onPersistDiscoveredCatalogs = { siteId, discoveredCats, discoveredDirs, activeTpl ->
-                if (targetWsId.isNotBlank() && siteId.isNotBlank()) {
-                    scope.launch {
-                        val latest = withContext(Dispatchers.IO) {
-                            NativeStore.persistSiteDiscoveredCatalogs(
-                                context = context,
-                                workspaceId = targetWsId,
-                                siteId = siteId,
-                                catalogs = discoveredCats,
-                                searchTemplates = discoveredDirs,
-                                activeSearchTemplate = activeTpl,
-                            )
-                        }
-                        snapshot = latest
-                        latest.workspaces.firstOrNull { it.id == targetWsId }
-                            ?.sites?.firstOrNull { it.id == siteId }
-                            ?.let { refreshed -> vodSearchSite = refreshed }
-                    }
-                }
-            },
-            onOpenPosterCodecSettings = { showPosterCodecDialog = true },
-            onToggleFavorite = { vodItem, lineEpisodes, useProxy ->
-                scope.launch {
-                    val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
-                        NativeStore.toggleFavoriteFromVod(context, vodItem, lineEpisodes, useProxy)
-                    }
-                    favorites = updatedFavs
-                    Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onDismiss = {
-                vodSearchSessions.remove(vodSessionKey)
-                vodSearchSite = null
-                savedVodSearchSiteId = null
-                showAggregateSearchDialog = false
-            },
-            onOpenBrowser = { url ->
-                launchPlayableInAppBrowser(url)
-            },
-            onVerifyAndRetry = { url, onVerified ->
-                pendingBrowserCaptureCallback = { captured ->
-                    val targetUrl = captured?.url.orEmpty().ifBlank { url }
-                    if (!captured?.cookies.isNullOrBlank()) {
-                        NativeStore.saveEphemeralHostSession(
-                            rawUrl = targetUrl,
-                            cookieHeader = captured?.cookies.orEmpty(),
-                            userAgent = captured?.userAgent.orEmpty(),
-                        )
-                    }
-                    onVerified()
-                }
-                val intent = Intent(context, InAppBrowserActivity::class.java).apply {
-                    putExtra(InAppBrowserActivity.EXTRA_URL, url)
-                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_PASS, true)
-                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CAPTURE_HTML, false)
-                    putExtra(InAppBrowserActivity.EXTRA_VERIFY_ONLY, true)
-                    putExtra(InAppBrowserActivity.EXTRA_AUTO_CLOSE_ON_STREAM, false)
-                }
-                browserCaptureLauncher.launch(intent)
-            },
-            onDiscoveredEndpoints = { endpoints ->
-                if (targetWsId.isNotBlank() && endpoints.isNotEmpty()) {
-                    scope.launch {
-                        val latest = withContext(Dispatchers.IO) {
-                            NativeStore.saveDiscoveredCmsEndpointsBatch(context, targetWsId, endpoints)
-                        }
-                        snapshot = latest
-                    }
-                }
-            },
-            onOpenDetail = { vodItem, itemProxy ->
-                detailVodPair = vodItem to itemProxy
-            },
-            onPlayEpisode = { item, episode, lineEpisodes, epIndex ->
-                val proxyForPlay = if (isAggregateMode) {
-                    activeWsForSearch?.sites?.firstOrNull { it.baseUrl == item.sourceBaseUrl }?.useProxy == true || snapshot.proxyConfig.enabled
-                } else {
-                    searchTargetSite?.useProxy == true || snapshot.proxyConfig.enabled
-                }
-                playVodEpisodeInYoutube(item, episode, lineEpisodes, epIndex, proxyForPlay)
-            },
-        )
-    }
-
-    val detailTarget = detailVodPair
-    if (!isFullPlayerExpanded && detailTarget != null) {
-        val (detailItem, detailUseProxy) = detailTarget
-        NativeVodDetailDialog(
-            initialItem = detailItem,
-            useProxy = detailUseProxy,
-            isFavorite = favoriteKeySet.contains(
-                NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName, detailItem.id)
-            ) || favoriteKeySet.contains(
-                NativeStore.resolveFavoriteKey(detailItem.title, detailItem.sourceSiteName)
-            ),
-            onDismiss = { detailVodPair = null },
-            onToggleFavorite = { latestItem, lineEpisodes ->
-                scope.launch {
-                    val (nowFav, updatedFavs) = withContext(Dispatchers.IO) {
-                        NativeStore.toggleFavoriteFromVod(context, latestItem, lineEpisodes, detailUseProxy)
-                    }
-                    favorites = updatedFavs
-                    Toast.makeText(context, if (nowFav) "已加入我的收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onCopyStreamUrl = { url ->
-                copyPlainText(context, "播放流链接", url)
-            },
-            onOpenBrowser = { url ->
-                launchPlayableInAppBrowser(url)
-            },
-            onPlayEpisode = { latestItem, episode, lineEpisodes, epIndex ->
-                playVodEpisodeInYoutube(latestItem, episode, lineEpisodes, epIndex, detailUseProxy)
-            },
-        )
-    }
+    // NativeVodSearchDialog & NativeVodDetailDialog are rendered inside the root Box below NativeYoutubePlayerOverlay
+    // so the floating/docked video player ALWAYS stays on the topmost layer without being covered.
 
     if (!isFullPlayerExpanded && showVerifyQueueDialog && activeWsForSearch != null) {
         val targetWs = activeWsForSearch
@@ -3906,11 +3967,14 @@ private fun NativeTopBar(
     proxyConfig: NativeProxyConfig,
     historyCount: Int,
     canBackup: Boolean,
+    isDarkMode: Boolean,
+    onToggleDarkMode: () -> Unit,
     onOpenProxy: () -> Unit,
     onOpenRestore: () -> Unit,
     onExportBackup: () -> Unit,
 ) {
-    Surface(color = StreamForgeLightColors.White) {
+    val headerBg = if (isDarkMode) Color(0xFF0A1124) else StreamForgeLightColors.White
+    Surface(color = headerBg) {
         Column {
             Row(
                 modifier = Modifier
@@ -3925,17 +3989,41 @@ private fun NativeTopBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.clickable { onSelectTab(NativeTab.EXTRACTOR) },
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.app_icon_mark),
-                        contentDescription = "云流源工坊",
-                        contentScale = ContentScale.Crop,
+                    Box(
                         modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp)),
-                    )
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .then(
+                                if (isDarkMode) {
+                                    Modifier.border(
+                                        1.1.dp,
+                                        Brush.linearGradient(
+                                            listOf(
+                                                StreamForgeLightColors.NeonCyan,
+                                                StreamForgeLightColors.NeonViolet,
+                                            ),
+                                        ),
+                                        RoundedCornerShape(7.dp),
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(if (isDarkMode) 1.dp else 0.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.app_icon_mark),
+                            contentDescription = "云流源工坊",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(RoundedCornerShape(6.dp)),
+                        )
+                    }
                     Text(
                         text = "云流源工坊",
-                        fontSize = 15.sp,
+                        fontSize = 14.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = StreamForgeLightColors.Slate900,
                         letterSpacing = (-0.2).sp,
@@ -3947,17 +4035,46 @@ private fun NativeTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
+                    // Luminous Dark / Light theme toggle button
+                    Surface(
+                        color = if (isDarkMode) Color(0xFF281D08) else StreamForgeLightColors.Slate100,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isDarkMode) StreamForgeLightColors.NeonAmber.copy(alpha = 0.65f)
+                            else StreamForgeLightColors.Slate300,
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.clickable { onToggleDarkMode() },
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isDarkMode) StreamForgeIcons.Sun else StreamForgeIcons.Moon,
+                                contentDescription = if (isDarkMode) "切换浅色模式" else "切换暗黑模式",
+                                tint = if (isDarkMode) StreamForgeLightColors.NeonAmber else StreamForgeLightColors.Slate700,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+
                     Surface(
                         color = if (proxyConfig.enabled) StreamForgeLightColors.Violet50 else StreamForgeLightColors.White,
                         border = BorderStroke(
                             1.dp,
-                            if (proxyConfig.enabled) StreamForgeLightColors.Violet300 else StreamForgeLightColors.Slate300,
+                            if (proxyConfig.enabled) {
+                                if (isDarkMode) StreamForgeLightColors.NeonViolet.copy(alpha = 0.75f)
+                                else StreamForgeLightColors.Violet300
+                            } else {
+                                StreamForgeLightColors.Slate300
+                            },
                         ),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.clickable { onOpenProxy() },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
@@ -3966,7 +4083,10 @@ private fun NativeTopBar(
                                     modifier = Modifier
                                         .size(7.dp)
                                         .clip(CircleShape)
-                                        .background(StreamForgeLightColors.Violet600)
+                                        .background(
+                                            if (isDarkMode) StreamForgeLightColors.NeonViolet
+                                            else StreamForgeLightColors.Violet600,
+                                        )
                                 )
                             } else {
                                 Icon(
@@ -3978,7 +4098,7 @@ private fun NativeTopBar(
                             }
                             Text(
                                 text = "代理",
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = if (proxyConfig.enabled) StreamForgeLightColors.Violet800 else StreamForgeLightColors.Slate700,
                                 maxLines = 1,
@@ -3993,19 +4113,19 @@ private fun NativeTopBar(
                         modifier = Modifier.clickable { onOpenRestore() },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
                                 imageVector = StreamForgeIcons.Upload,
                                 contentDescription = "恢复",
                                 tint = StreamForgeLightColors.Slate700,
-                                modifier = Modifier.size(14.dp),
+                                modifier = Modifier.size(13.5.dp),
                             )
                             Text(
                                 text = "恢复",
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = StreamForgeLightColors.Slate700,
                                 maxLines = 1,
@@ -4015,25 +4135,28 @@ private fun NativeTopBar(
 
                     Surface(
                         color = if (canBackup) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate200,
+                        border = if (canBackup && isDarkMode) {
+                            BorderStroke(1.dp, StreamForgeLightColors.NeonCyan.copy(alpha = 0.7f))
+                        } else null,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.clickable(enabled = canBackup) { onExportBackup() },
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Icon(
                                 imageVector = StreamForgeIcons.Download,
                                 contentDescription = "备份",
-                                tint = if (canBackup) StreamForgeLightColors.White else StreamForgeLightColors.Slate500,
-                                modifier = Modifier.size(14.dp),
+                                tint = if (canBackup) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate500,
+                                modifier = Modifier.size(13.5.dp),
                             )
                             Text(
                                 text = "备份",
-                                fontSize = 12.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = if (canBackup) StreamForgeLightColors.White else StreamForgeLightColors.Slate500,
+                                color = if (canBackup) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate500,
                                 maxLines = 1,
                             )
                         }
@@ -4046,7 +4169,7 @@ private fun NativeTopBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(StreamForgeLightColors.White)
+                    .background(headerBg)
                     .padding(horizontal = 4.dp),
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically,
@@ -4057,6 +4180,20 @@ private fun NativeTopBar(
                         modifier = Modifier
                             .height(44.dp)
                             .clickable { onSelectTab(tab) }
+                            .then(
+                                if (active && isDarkMode) {
+                                    Modifier.background(
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                Color.Transparent,
+                                                StreamForgeLightColors.NeonCyan.copy(alpha = 0.14f),
+                                            ),
+                                        ),
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .padding(horizontal = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -4067,8 +4204,12 @@ private fun NativeTopBar(
                             Text(
                                 text = tab.label,
                                 fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = if (active) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate600,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) {
+                                    if (isDarkMode) StreamForgeLightColors.NeonCyan else StreamForgeLightColors.Blue600
+                                } else {
+                                    StreamForgeLightColors.Slate600
+                                },
                                 maxLines = 1,
                             )
                             if (tab == NativeTab.MEMORY && historyCount > 0) {
@@ -4076,7 +4217,8 @@ private fun NativeTopBar(
                                     text = if (historyCount > 99) "99+" else historyCount.toString(),
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = StreamForgeLightColors.Slate400,
+                                    color = if (active && isDarkMode) StreamForgeLightColors.NeonCyan.copy(alpha = 0.85f)
+                                    else StreamForgeLightColors.Slate400,
                                 )
                             }
                             if (proxyConfig.enabled) {
@@ -4099,16 +4241,52 @@ private fun NativeTopBar(
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
-                                    .width(44.dp)
-                                    .height(2.dp)
-                                    .background(StreamForgeLightColors.Blue600)
+                                    .width(46.dp)
+                                    .height(if (isDarkMode) 2.5.dp else 2.dp)
+                                    .clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
+                                    .background(
+                                        if (isDarkMode) {
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    StreamForgeLightColors.NeonCyan,
+                                                    StreamForgeLightColors.NeonViolet,
+                                                ),
+                                            )
+                                        } else {
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    StreamForgeLightColors.Blue600,
+                                                    StreamForgeLightColors.Blue600,
+                                                ),
+                                            )
+                                        },
+                                    )
                             )
                         }
                     }
                 }
             }
 
-            HorizontalDivider(thickness = 1.dp, color = StreamForgeLightColors.Slate200)
+            if (isDarkMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(1.2.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    StreamForgeLightColors.Slate200,
+                                    StreamForgeLightColors.NeonCyan.copy(alpha = 0.65f),
+                                    StreamForgeLightColors.NeonViolet.copy(alpha = 0.65f),
+                                    StreamForgeLightColors.NeonEmerald.copy(alpha = 0.45f),
+                                    StreamForgeLightColors.Slate200,
+                                ),
+                            ),
+                        ),
+                )
+            } else {
+                HorizontalDivider(thickness = 1.dp, color = StreamForgeLightColors.Slate200)
+            }
         }
     }
 }
@@ -5340,7 +5518,7 @@ private fun NativeMemoryAndHistoryScreen(
                                 text = if (bulkSelectMode) "完成多选" else "多选",
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = if (bulkSelectMode) StreamForgeLightColors.White else StreamForgeLightColors.Blue700,
+                                color = if (bulkSelectMode) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Blue700,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             )
                         }
@@ -6591,7 +6769,7 @@ private fun WatchHistoryRowCard(
                                 Icon(
                                     imageVector = StreamForgeIcons.Check,
                                     contentDescription = "已选中",
-                                    tint = StreamForgeLightColors.White,
+                                    tint = StreamForgeLightColors.PureWhite,
                                     modifier = Modifier.size(11.dp),
                                 )
                             }
@@ -6610,7 +6788,7 @@ private fun WatchHistoryRowCard(
                                 text = "已完",
                                 fontSize = 8.5.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = StreamForgeLightColors.White,
+                                color = StreamForgeLightColors.PureWhite,
                             )
                         }
                     }
@@ -6628,7 +6806,7 @@ private fun WatchHistoryRowCard(
                                 text = if (slicedCount > 0) "已切${slicedCount}" else "已切片",
                                 fontSize = 8.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = StreamForgeLightColors.White,
+                                color = StreamForgeLightColors.PureWhite,
                             )
                         }
                     }
@@ -10516,7 +10694,7 @@ private fun NativeVersionBadgesRow(
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    color = StreamForgeLightColors.White,
+                    color = StreamForgeLightColors.PureWhite,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                 )
             }
@@ -10994,7 +11172,7 @@ internal fun SegmentButton(
                 text = label,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (selected) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                color = if (selected) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate700,
                 maxLines = 1,
             )
         }
@@ -11710,17 +11888,33 @@ private fun NativeVodSearchDialog(
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(20f)
+            .background(Color.Black.copy(alpha = 0.45f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onDismiss() },
+        contentAlignment = Alignment.Center,
     ) {
         Surface(
             color = StreamForgeLightColors.White,
             shape = RoundedCornerShape(16.dp),
             border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+            shadowElevation = 10.dp,
             modifier = Modifier
                 .fillMaxWidth(0.95f)
-                .fillMaxHeight(0.90f),
+                .fillMaxHeight(0.90f)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {},
         ) {
             Column(
                 modifier = Modifier
@@ -11839,6 +12033,23 @@ private fun NativeVodSearchDialog(
                                     imageVector = StreamForgeIcons.SlidersHorizontal,
                                     contentDescription = "JXL 压缩与缓存设置",
                                     tint = StreamForgeLightColors.Blue600,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                        Surface(
+                            color = StreamForgeLightColors.Slate100,
+                            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clickable { onDismiss() },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = StreamForgeIcons.Close,
+                                    contentDescription = "关闭片库",
+                                    tint = StreamForgeLightColors.Slate700,
                                     modifier = Modifier.size(14.dp),
                                 )
                             }
@@ -11980,7 +12191,7 @@ private fun NativeVodSearchDialog(
                                             text = "全部/最新",
                                             fontSize = 10.sp,
                                             fontWeight = if (isHomeActive) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (isHomeActive) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                                            color = if (isHomeActive) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate700,
                                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                                         )
                                     }
@@ -12003,7 +12214,7 @@ private fun NativeVodSearchDialog(
                                                 text = cat.name,
                                                 fontSize = 10.sp,
                                                 fontWeight = if (isCatActive) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (isCatActive) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                                                color = if (isCatActive) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate700,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
@@ -12497,7 +12708,7 @@ private fun NativeVodSearchDialog(
                                             text = "强制重试",
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = StreamForgeLightColors.White,
+                                            color = StreamForgeLightColors.PureWhite,
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                         )
                                     }
@@ -12572,10 +12783,10 @@ private fun NativeVodSearchDialog(
                     }
                 }
 
-                // Footer buttons
+                // Footer buttons (left-aligned so bottom-right floating mini player never obstructs them)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
+                    horizontalArrangement = Arrangement.Start,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TextButton(onClick = onDismiss) {
@@ -13117,96 +13328,152 @@ private fun NativeVodDetailDialog(
         if (reverseOrder) filtered.reversed() else filtered
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = StreamForgeLightColors.White,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 64.dp, height = 90.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(StreamForgeLightColors.Slate100)
-                        .border(0.5.dp, StreamForgeLightColors.Slate200, RoundedCornerShape(8.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (posterBmp != null) {
-                        Image(
-                            bitmap = posterBmp,
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = StreamForgeIcons.Play,
-                            contentDescription = null,
-                            tint = StreamForgeLightColors.Slate400,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = item.title,
-                        fontSize = 13.5.sp,
-                        lineHeight = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = StreamForgeLightColors.Slate900,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (item.sourceSiteName.isNotBlank()) {
-                            SmallTag(item.sourceSiteName, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
-                        }
-                        if (item.engineTag.isNotBlank()) {
-                            SmallTag(item.engineTag, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
-                        }
-                        if (item.score.isNotBlank()) {
-                            SmallTag("★ ${item.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
-                        }
-                        val formattedRelease = if (Regex("^\\d{4}-\\d{2}-\\d{2}T").containsMatchIn(item.releaseDate)) {
-                            item.releaseDate.take(10)
-                        } else {
-                            item.releaseDate
-                        }
-                        if (item.year.isNotBlank() && item.year != "0" && !formattedRelease.startsWith(item.year)) {
-                            SmallTag(item.year, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
-                        }
-                        if (formattedRelease.isNotBlank() && formattedRelease != item.year) {
-                            SmallTag("发行 $formattedRelease", StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
-                        }
-                        if (item.area.isNotBlank()) {
-                            SmallTag(item.area, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
-                        }
-                        if (item.typeName.isNotBlank() && !item.typeName.equals(item.engineTag, ignoreCase = true)) {
-                            SmallTag(item.typeName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
-                        }
-                        if (item.remarks.isNotBlank() && item.remarks != "点击查看详情与选集") {
-                            SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
-                        }
-                    }
-                }
-            }
-        },
-        text = {
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(30f)
+            .background(Color.Black.copy(alpha = 0.50f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            color = StreamForgeLightColors.White,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+            shadowElevation = 10.dp,
+            modifier = Modifier
+                .fillMaxWidth(0.93f)
+                .heightIn(max = 640.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) {},
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 90.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(StreamForgeLightColors.Slate100)
+                            .border(0.5.dp, StreamForgeLightColors.Slate200, RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (posterBmp != null) {
+                            Image(
+                                bitmap = posterBmp,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Icon(
+                                imageVector = StreamForgeIcons.Play,
+                                contentDescription = null,
+                                tint = StreamForgeLightColors.Slate400,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = item.title,
+                                fontSize = 13.5.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = StreamForgeLightColors.Slate900,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f).padding(end = 6.dp),
+                            )
+                            Surface(
+                                color = StreamForgeLightColors.Slate100,
+                                border = BorderStroke(1.dp, StreamForgeLightColors.Slate200),
+                                shape = RoundedCornerShape(7.dp),
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clickable { onDismiss() },
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = StreamForgeIcons.Close,
+                                        contentDescription = "关闭详情",
+                                        tint = StreamForgeLightColors.Slate700,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (item.sourceSiteName.isNotBlank()) {
+                                SmallTag(item.sourceSiteName, StreamForgeLightColors.Violet50, StreamForgeLightColors.Violet700, StreamForgeLightColors.Violet300)
+                            }
+                            if (item.engineTag.isNotBlank()) {
+                                SmallTag(item.engineTag, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                            }
+                            if (item.score.isNotBlank()) {
+                                SmallTag("★ ${item.score}", StreamForgeLightColors.Amber50, StreamForgeLightColors.Amber700, StreamForgeLightColors.Amber200)
+                            }
+                            val formattedRelease = if (Regex("^\\d{4}-\\d{2}-\\d{2}T").containsMatchIn(item.releaseDate)) {
+                                item.releaseDate.take(10)
+                            } else {
+                                item.releaseDate
+                            }
+                            if (item.year.isNotBlank() && item.year != "0" && !formattedRelease.startsWith(item.year)) {
+                                SmallTag(item.year, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
+                            }
+                            if (formattedRelease.isNotBlank() && formattedRelease != item.year) {
+                                SmallTag("发行 $formattedRelease", StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate700, StreamForgeLightColors.Slate200)
+                            }
+                            if (item.area.isNotBlank()) {
+                                SmallTag(item.area, StreamForgeLightColors.Slate100, StreamForgeLightColors.Slate600, StreamForgeLightColors.Slate200)
+                            }
+                            if (item.typeName.isNotBlank() && !item.typeName.equals(item.engineTag, ignoreCase = true)) {
+                                SmallTag(item.typeName, StreamForgeLightColors.Blue50, StreamForgeLightColors.Blue700, StreamForgeLightColors.Blue200)
+                            }
+                            if (item.remarks.isNotBlank() && item.remarks != "点击查看详情与选集") {
+                                SmallTag(item.remarks, StreamForgeLightColors.Emerald50, StreamForgeLightColors.Emerald700, StreamForgeLightColors.Emerald200)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = StreamForgeLightColors.Slate200)
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                 if (isEnriching) {
                     Text(
                         text = "正在极速拉取详情元数据、选集与自动解密流...",
@@ -13470,70 +13737,74 @@ private fun NativeVodDetailDialog(
                         color = StreamForgeLightColors.Slate500,
                     )
                 }
-            }
-        },
-        confirmButton = {
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                OutlinedButton(
-                    onClick = { onToggleFavorite(item, activeEpisodes) },
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isFavorite) StreamForgeLightColors.Amber200 else StreamForgeLightColors.Slate300,
-                    ),
-                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    Text(
-                        text = if (isFavorite) "★ 已藏" else "☆ 收藏",
-                        fontSize = 11.sp,
-                        color = if (isFavorite) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Slate700,
-                    )
                 }
-                val firstEp = activeEpisodes.firstOrNull()
-                if (firstEp != null) {
+
+                HorizontalDivider(color = StreamForgeLightColors.Slate200)
+
+                // Left-aligned action bar so bottom-right floating mini player never obstructs key buttons
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val firstEp = activeEpisodes.firstOrNull()
+                    if (firstEp != null) {
+                        Button(
+                            onClick = { onPlayEpisode(item, firstEp, activeEpisodes, 0) },
+                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 11.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("播放", fontSize = 11.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onCopyStreamUrl(firstEp.url) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("复制链", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                        }
+                    } else {
+                        val pageUrl = item.detailUrl.ifBlank { item.sourceBaseUrl }
+                        if (pageUrl.isNotBlank()) {
+                            Button(
+                                onClick = { onOpenBrowser(pageUrl) },
+                                colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(34.dp),
+                            ) {
+                                Text("原页嗅探", fontSize = 11.sp)
+                            }
+                        }
+                    }
                     OutlinedButton(
-                        onClick = { onCopyStreamUrl(firstEp.url) },
+                        onClick = { onToggleFavorite(item, activeEpisodes) },
                         shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isFavorite) StreamForgeLightColors.Amber200 else StreamForgeLightColors.Slate300,
+                        ),
                         contentPadding = PaddingValues(horizontal = 9.dp, vertical = 0.dp),
                         modifier = Modifier.height(34.dp),
                     ) {
-                        Text("复制链", fontSize = 11.sp, color = StreamForgeLightColors.Slate700)
+                        Text(
+                            text = if (isFavorite) "★ 已藏" else "☆ 收藏",
+                            fontSize = 11.sp,
+                            color = if (isFavorite) StreamForgeLightColors.Amber700 else StreamForgeLightColors.Slate700,
+                        )
                     }
-                    Button(
-                        onClick = { onPlayEpisode(item, firstEp, activeEpisodes, 0) },
-                        colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) {
-                        Text("播放", fontSize = 11.sp)
-                    }
-                } else {
-                    val pageUrl = item.detailUrl.ifBlank { item.sourceBaseUrl }
-                    if (pageUrl.isNotBlank()) {
-                        Button(
-                            onClick = { onOpenBrowser(pageUrl) },
-                            colors = ButtonDefaults.buttonColors(containerColor = StreamForgeLightColors.Blue600),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(34.dp),
-                        ) {
-                            Text("原页嗅探", fontSize = 11.sp)
-                        }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
                     }
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", fontSize = 12.sp, color = StreamForgeLightColors.Slate600)
-            }
-        },
-    )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

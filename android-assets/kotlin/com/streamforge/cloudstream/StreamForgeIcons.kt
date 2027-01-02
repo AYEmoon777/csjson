@@ -330,4 +330,39 @@ object StreamForgeIcons {
             strokePath("M16 18v4")
         }
     }
+
+    val Activity: ImageVector by lazy {
+        lucideIcon("Activity") {
+            strokePath("M22 12h-4l-3 9L9 3l-3 9H2")
+        }
+    }
+
+    val Moon: ImageVector by lazy {
+        lucideIcon("Moon") {
+            strokePath("M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z")
+        }
+    }
+
+    val Sun: ImageVector by lazy {
+        lucideIcon("Sun") {
+            strokePath("M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z")
+            strokePath("M12 2v2")
+            strokePath("M12 20v2")
+            strokePath("M4.93 4.93l1.41 1.41")
+            strokePath("M17.66 17.66l1.41 1.41")
+            strokePath("M2 12h2")
+            strokePath("M20 12h2")
+            strokePath("M6.34 17.66l-1.41 1.41")
+            strokePath("M19.07 4.93l-1.41 1.41")
+        }
+    }
+
+    val Wifi: ImageVector by lazy {
+        lucideIcon("Wifi") {
+            strokePath("M5 12.55a11 11 0 0 1 14.08 0")
+            strokePath("M1.42 9a16 16 0 0 1 21.16 0")
+            strokePath("M8.53 16.11a6 6 0 0 1 6.95 0")
+            strokePath("M12 20h.01")
+        }
+    }
 }

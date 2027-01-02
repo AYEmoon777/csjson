@@ -226,10 +226,10 @@ fun NativeVodExtraMetaSection(
                         }
                     }
                     Surface(
-                        color = if (isEditMode) StreamForgeLightColors.Blue700 else StreamForgeLightColors.White,
+                        color = if (isEditMode) StreamForgeLightColors.Blue600 else StreamForgeLightColors.White,
                         border = BorderStroke(
                             0.7.dp,
-                            if (isEditMode) StreamForgeLightColors.Blue700 else StreamForgeLightColors.Slate300,
+                            if (isEditMode) StreamForgeLightColors.Blue600 else StreamForgeLightColors.Slate300,
                         ),
                         shape = RoundedCornerShape(5.dp),
                         modifier = Modifier.clickable { isEditMode = !isEditMode },
@@ -238,7 +238,7 @@ fun NativeVodExtraMetaSection(
                             text = if (isEditMode) "完成" else "编辑分类",
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Medium,
-                            color = if (isEditMode) StreamForgeLightColors.White else StreamForgeLightColors.Slate700,
+                            color = if (isEditMode) StreamForgeLightColors.PureWhite else StreamForgeLightColors.Slate700,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
@@ -561,7 +561,7 @@ fun NativeVodExtraMetaSection(
                                     )
                                 }
                                 Surface(
-                                    color = StreamForgeLightColors.Violet700,
+                                    color = StreamForgeLightColors.Violet600,
                                     shape = RoundedCornerShape(5.dp),
                                     modifier = Modifier.clickable {
                                         val lbl = newLabel.trim()
@@ -601,14 +601,14 @@ fun NativeVodExtraMetaSection(
                                         Icon(
                                             imageVector = StreamForgeIcons.Plus,
                                             contentDescription = null,
-                                            tint = StreamForgeLightColors.White,
+                                            tint = StreamForgeLightColors.PureWhite,
                                             modifier = Modifier.size(11.dp),
                                         )
                                         Text(
                                             text = "添加",
                                             fontSize = 9.sp,
                                             fontWeight = FontWeight.Medium,
-                                            color = StreamForgeLightColors.White,
+                                            color = StreamForgeLightColors.PureWhite,
                                         )
                                     }
                                 }

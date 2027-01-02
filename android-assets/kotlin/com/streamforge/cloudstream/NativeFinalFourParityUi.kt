@@ -1951,7 +1951,7 @@ fun WatchHistoryGridCard(
                             contentAlignment = Alignment.Center,
                         ) {
                             if (selected) {
-                                Icon(StreamForgeIcons.Check, null, tint = StreamForgeLightColors.White, modifier = Modifier.size(11.dp))
+                                Icon(StreamForgeIcons.Check, null, tint = StreamForgeLightColors.PureWhite, modifier = Modifier.size(11.dp))
                             }
                         }
                     }
@@ -1962,7 +1962,7 @@ fun WatchHistoryGridCard(
                                 .background(StreamForgeLightColors.Blue600.copy(alpha = 0.9f))
                                 .padding(horizontal = 4.dp, vertical = 1.dp),
                         ) {
-                            Text(item.episodeLabel, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.White, maxLines = 1)
+                            Text(item.episodeLabel, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.PureWhite, maxLines = 1)
                         }
                     }
                     if (item.useProxy) {
@@ -1972,7 +1972,7 @@ fun WatchHistoryGridCard(
                                 .background(StreamForgeLightColors.Violet600.copy(alpha = 0.9f))
                                 .padding(horizontal = 4.dp, vertical = 1.dp),
                         ) {
-                            Text("代理", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.White)
+                            Text("代理", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = StreamForgeLightColors.PureWhite)
                         }
                     }
                 }
@@ -1991,7 +1991,7 @@ fun WatchHistoryGridCard(
                             text = if (slicedCount > 0) "已切${slicedCount}" else "已切片",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = StreamForgeLightColors.White,
+                            color = StreamForgeLightColors.PureWhite,
                         )
                     }
                 }
@@ -2001,14 +2001,14 @@ fun WatchHistoryGridCard(
                         modifier = Modifier
                             .align(Alignment.Center)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(StreamForgeLightColors.Slate900.copy(alpha = 0.84f))
+                            .background(Color(0xD9020617))
                             .padding(horizontal = 9.dp, vertical = 4.dp),
                     ) {
                         Text(
                             text = "双击立即顶格播",
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Medium,
-                            color = StreamForgeLightColors.White,
+                            color = StreamForgeLightColors.PureWhite,
                         )
                     }
                 }
@@ -2021,7 +2021,7 @@ fun WatchHistoryGridCard(
                         .clip(RoundedCornerShape(4.dp))
                         .background(
                             if (item.completed) StreamForgeLightColors.Emerald600.copy(alpha = 0.92f)
-                            else StreamForgeLightColors.Slate900.copy(alpha = 0.78f)
+                            else Color(0xC7020617)
                         )
                         .padding(horizontal = 5.dp, vertical = 1.dp),
                 ) {
@@ -2029,7 +2029,7 @@ fun WatchHistoryGridCard(
                         text = durationLabel,
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = StreamForgeLightColors.White,
+                        color = StreamForgeLightColors.PureWhite,
                     )
                 }
 
@@ -2039,7 +2039,7 @@ fun WatchHistoryGridCard(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(3.dp)
-                        .background(StreamForgeLightColors.White.copy(alpha = 0.25f)),
+                        .background(StreamForgeLightColors.PureWhite.copy(alpha = 0.25f)),
                 ) {
                     val fillFrac = if (item.currentTimeSeconds > 0) (pct.coerceIn(4, 100) / 100f) else 0f
                     if (fillFrac > 0f) {

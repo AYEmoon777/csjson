@@ -11,6 +11,7 @@ import {
 import { createPortal } from 'react-dom';
 import Hls from 'hls.js';
 import {
+  Activity,
   AlertTriangle,
   AppWindow,
   Captions,
@@ -92,6 +93,10 @@ import {
   type SolidSyncTelemetryStore,
 } from '../solid/telemetryStripIsland';
 import { SolidSubtitleOverlayHost, SolidSyncTelemetryHost } from '../solid/SolidIsland';
+import {
+  PlayerNetworkStatsHud,
+  type NetworkHealthLevel,
+} from './PlayerNetworkStatsHud';
 import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
@@ -514,6 +519,8 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [subtitleHistory, setSubtitleHistory] = useState<SubtitleEntry[]>([]);
   const [showSubtitleHistory, setShowSubtitleHistory] = useState(false);
   const [copiedTranscript, setCopiedTranscript] = useState(false);
+  const [showNetworkStats, setShowNetworkStats] = useState(false);
+  const [networkHealthLevel, setNetworkHealthLevel] = useState<NetworkHealthLevel>('probing');
 
   const aspectRatioRef = useRef(16 / 9);
   const prevForceFloatingRef = useRef<boolean | undefined>(forceFloating);
@@ -521,6 +528,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const pipRectRef = useRef<PipRect | null>(null);
   const flipPrevRectRef = useRef<DOMRect | null>(null);
   const warmupAttemptIdRef = useRef(0);
+  const hlsRef = useRef<Hls | null>(null);
   const hlsInitSegmentRef = useRef<Uint8Array | null>(null);
   const hlsSegmentCacheRef = useRef<IngestedMediaSegment[]>([]);
   const localMp4ProxyUrlRef = useRef<string | null>(null);
@@ -742,7 +750,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     useSingleNativeEngine && status === 'ready' && !isPhoneOverlayActive && !errorMsg;
   const nativeOverlayNeedsBackdrop =
     nativeOverlayOwnsFrame &&
-    (controlsVisible || showSubtitlePanel || edgeScrubbing || Boolean(seekFeedback));
+    (controlsVisible || showSubtitlePanel || showNetworkStats || edgeScrubbing || Boolean(seekFeedback));
 
   // When native ExoPlayer is docked on top of WebView, gently dim over solid black while controls/panels
   // are visible so React's bright white icons, scrub bar, and +-10s feedback read crisply with rich contrast.
@@ -752,9 +760,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     alpha:
       controlsVisible || showSubtitlePanel
         ? 0.56
-        : edgeScrubbing || Boolean(seekFeedback)
+        : showNetworkStats
           ? 0.78
-          : 1,
+          : edgeScrubbing || Boolean(seekFeedback)
+            ? 0.78
+            : 1,
   };
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
@@ -1475,7 +1485,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         expandedHeaderHeight: 0,
         miniHeaderHeight: 0,
         preferredMiniWidth: null,
-        customMiniRect: customMiniRect ?? ytCustomMiniRectRef.current,
+        customMiniRect: customMiniRect === undefined ? ytCustomMiniRectRef.current : customMiniRect,
       });
 
       if (!isFullscreen) {
@@ -1704,6 +1714,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       clearPendingTapTimers();
       portraitProgressRef.current = 0;
       const startProgress = ytProgressRef.current;
+      if (targetProgress === 1) {
+        // Always dock back to canonical bottom-right when minimizing from top-docked
+        ytCustomMiniRectRef.current = null;
+      }
       const customRectSnapshot =
         targetProgress === 0 ? ytCustomMiniRectRef.current || pipRectRef.current : null;
 
@@ -1722,6 +1736,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           onFloatingChange?.(false, 'user');
           onViewModeChangeRef.current?.('docked');
         } else {
+          ytCustomMiniRectRef.current = null;
           const finalFrame = computeYoutubeTransitionFrame({
             progress: 1,
             viewport: getViewportSize(),
@@ -1730,7 +1745,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             expandedHeaderHeight: 0,
             miniHeaderHeight: 0,
             preferredMiniWidth: null,
-            customMiniRect: ytCustomMiniRectRef.current,
+            customMiniRect: null,
           });
           applyMiniPixelRect({
             x: Math.round(finalFrame.x),
@@ -2532,6 +2547,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             }
           : {}),
       });
+      hlsRef.current = hls;
       hlsInitSegmentRef.current = null;
       hlsSegmentCacheRef.current = [];
       const captureHlsSegment = (
@@ -2632,6 +2648,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               // ignore destroy error
             }
             hls = null;
+            hlsRef.current = null;
             setStatus('loading');
             setErrorMsg(null);
             void resolveLoopbackOrRaw(src).then(({ url: resolvedUrl, cors }) =>
@@ -2684,6 +2701,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (hls) {
         hls.destroy();
       }
+      hlsRef.current = null;
       if (video) {
         video.removeAttribute('src');
         video.load();
@@ -4934,6 +4952,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       },
       minimize() {
         if (ytModeRef.current) {
+          ytCustomMiniRectRef.current = null;
           animateYoutubeTo(1);
         } else if (!isFloating) {
           setIsFloating(true);
@@ -6046,6 +6065,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         if (!ytDrag.active) {
           if (dy > 6 && Math.abs(dy) >= Math.abs(dx) * 0.95) {
             clearSpeedBoostTimer();
+            // Clear any stale dragged mini position so pulling down from top-docked
+            // always glides cleanly toward the canonical bottom-right corner
+            ytCustomMiniRectRef.current = null;
             ytDrag.active = true;
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
@@ -6075,6 +6097,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           expandedHeaderHeight: 0,
           miniHeaderHeight: 0,
           preferredMiniWidth: null,
+          customMiniRect: null,
         });
         const dragRange = Math.max(220, miniEnd.y - expFrame.y);
         const now = performance.now();
@@ -6083,7 +6106,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         ytDrag.vy = ytDrag.vy * 0.45 + instVy * 0.55;
         ytDrag.lastY = ev.clientY;
         ytDrag.lastTime = now;
-        applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange));
+        applyYoutubeFrame(clamp01(ytDrag.startProgress + dy / dragRange), null);
       },
       () => {
         clearSpeedBoostTimer();
@@ -6110,13 +6133,17 @@ export const PlaybackPreviewPlayer = forwardRef<
           expandedHeaderHeight: 0,
           miniHeaderHeight: 0,
           preferredMiniWidth: null,
-          customMiniRect: ytCustomMiniRectRef.current,
+          customMiniRect: null,
         });
-        const shouldMinimize = hasPlayerCrossedScreenCenter(
+        const crossedCenter = hasPlayerCrossedScreenCenter(
           frame.y,
           frame.videoHeight,
           viewport.height
         );
+        const shouldMinimize =
+          crossedCenter ||
+          ytProgressRef.current >= 0.42 ||
+          (ytDrag.vy > 0.45 && ytProgressRef.current >= 0.16);
         animateYoutubeTo(shouldMinimize ? 1 : 0);
         window.setTimeout(() => {
           ytVideoSuppressClickRef.current = false;
@@ -6224,7 +6251,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         data-fullscreen={isFullscreen ? 'true' : 'false'}
         className={
           isFullscreen
-            ? `group fixed inset-0 z-[90] h-full w-full ${
+            ? `group fixed inset-0 z-[105] h-full w-full ${
                 nativeOverlayOwnsFrame
                   ? nativeOverlayNeedsBackdrop
                     ? 'bg-black'
@@ -6234,24 +6261,26 @@ export const PlaybackPreviewPlayer = forwardRef<
                     : 'bg-black'
               } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
-              ? `group fixed top-0 left-0 z-50 ${
+              ? `group fixed top-0 left-0 z-[100] ${
                   nativeOverlayOwnsFrame
                     ? nativeOverlayNeedsBackdrop
                       ? 'bg-black'
                       : 'bg-transparent'
                     : 'bg-black'
                 } text-white overflow-hidden border-0 focus:outline-none touch-none ${
-                  isFloating && !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+                  isFloating && !useSingleNativeEngine
+                    ? 'shadow-[0_14px_34px_rgba(0,0,0,0.48)] ring-1 ring-white/25'
+                    : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
-                ? `group fixed z-50 rounded-xl border-0 ${
+                ? `group fixed z-[100] rounded-xl border-0 ${
                     nativeOverlayOwnsFrame
                       ? nativeOverlayNeedsBackdrop
                         ? 'bg-black'
                         : 'bg-transparent'
                       : 'bg-black'
                   } text-white overflow-hidden ${
-                    !useSingleNativeEngine ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+                    !useSingleNativeEngine ? 'shadow-[0_14px_34px_rgba(0,0,0,0.48)] ring-1 ring-white/25' : ''
                   } focus:outline-none touch-none`
                 : `group rounded-xl border-0 ${
                     nativeOverlayOwnsFrame
@@ -7067,6 +7096,28 @@ export const PlaybackPreviewPlayer = forwardRef<
                   <div className="flex items-center gap-0.5">
                     <button
                       type="button"
+                      data-testid="preview-network-stats-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        revealControlsBriefly();
+                        setShowNetworkStats((v) => !v);
+                      }}
+                      aria-label="网络延迟与 CDN 节点健康监测"
+                      title={showNetworkStats ? '隐藏网络与 CDN 节点详情' : '查看实时网络延迟与 CDN 节点详情'}
+                      className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                        showNetworkStats
+                          ? networkHealthLevel === 'poor'
+                            ? 'text-rose-300 bg-rose-500/25 ring-1 ring-rose-400/50'
+                            : networkHealthLevel === 'degraded'
+                              ? 'text-amber-300 bg-amber-500/25 ring-1 ring-amber-400/50'
+                              : 'text-emerald-300 bg-emerald-500/20 ring-1 ring-emerald-400/45'
+                          : 'text-white/95 hover:bg-white/15'
+                      }`}
+                    >
+                      <Activity className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
                       data-testid="preview-subtitle-btn"
                       onClick={(e) => {
                         e.stopPropagation();
@@ -7703,6 +7754,28 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
             )}
 
+            {/* YouTube-style real-time Network Latency & CDN Node Health Monitor HUD */}
+            {!isFloating && !isPhoneOverlayActive && !isSystemPip && (
+              <PlayerNetworkStatsHud
+                open={showNetworkStats}
+                onClose={() => setShowNetworkStats(false)}
+                streamUrl={src}
+                rawUrl={rawUrl}
+                streamType={streamType}
+                useProxy={useProxy}
+                useSingleNativeEngine={useSingleNativeEngine}
+                videoRef={videoRef}
+                hlsRef={hlsRef}
+                videoDims={videoDims}
+                status={status}
+                isPlaying={isPlaying}
+                isMuted={isMuted}
+                nativePosMs={nativePosMs}
+                nativeDurMs={nativeDurMs}
+                onHealthLevelChange={setNetworkHealthLevel}
+              />
+            )}
+
             {/* Live width & locked ratio readout during pinch zoom */}
             {!isSpeedBoost2x && resizeIndicator && (
               <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-30">
@@ -7831,7 +7904,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           return createPortal(
             <div
               data-testid="live-subtitle-overlay-root"
-              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-12 sm:pt-16 pb-4"
+              className="fixed inset-0 z-[120] flex items-start justify-center px-3 pt-12 sm:pt-16 pb-4"
               onClick={() => setShowSubtitlePanel(false)}
             >
               <div className="absolute inset-0 bg-black/60" />
