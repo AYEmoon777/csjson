@@ -148,6 +148,13 @@ public class NativeBrowserPlugin extends Plugin {
     public static boolean isFilterDynamicOverlaysEnabled() { return sFilterDynamicOverlays; }
     private static final Pattern EXTINF_DURATION_PATTERN = Pattern.compile("#EXTINF:([0-9]+(?:\\.[0-9]+)?)");
     private static final Pattern HLS_RESOLUTION_PATTERN = Pattern.compile("RESOLUTION=(\\d{2,5}x\\d{2,5})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HLS_BANDWIDTH_PATTERN = Pattern.compile("(?:AVERAGE-)?BANDWIDTH=(\\d{4,10})", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HLS_MAP_URI_PATTERN = Pattern.compile("#EXT-X-MAP:[^\\r\\n]*URI=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DASH_DURATION_PATTERN = Pattern.compile("mediaPresentationDuration=\"([^\"]+)\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DASH_WIDTH_PATTERN = Pattern.compile("\\bwidth=\"(\\d{2,5})\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DASH_HEIGHT_PATTERN = Pattern.compile("\\bheight=\"(\\d{2,5})\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DASH_BANDWIDTH_PATTERN = Pattern.compile("\\bbandwidth=\"(\\d{4,10})\"", Pattern.CASE_INSENSITIVE);
+    private static final Pattern URL_RES_HINT_PATTERN = Pattern.compile("(?:^|[/_\\-.?&=])(2160|1440|1080|720|540|480|360)p?(?:[/_\\-.?&#]|$)", Pattern.CASE_INSENSITIVE);
     private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("/(\\d+)\\s*$");
     private static final int MAX_CAPTURED_STREAMS = 60;
     private static final int MAX_PROBED_URLS = 32;
@@ -596,7 +603,9 @@ public class NativeBrowserPlugin extends Plugin {
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
                 if (sendRange) {
-                    conn.setRequestProperty("Range", (isHls || isDashHint) ? "bytes=0-65535" : "bytes=0-0");
+                    // Always request 64KB on initial probe so both Content-Range total size AND
+                    // MP4/WebM container headers (or manifest start) arrive in a single round-trip.
+                    conn.setRequestProperty("Range", (isHls || isDashHint) ? "bytes=0-262143" : "bytes=0-65535");
                 }
                 if (userAgent != null && !userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
                 if (sendReferer && referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
@@ -659,11 +668,13 @@ public class NativeBrowserPlugin extends Plugin {
                             result.put("errorHint", "HTTP " + code);
                         }
                     }
+                    applyReliabilityScoring(result);
                     return result;
                 }
                 if (headerAttempt == 2) {
                     result.put("preferNoReferer", true);
                 }
+                result.put("probeHttpCode", code);
                 String ct = conn.getHeaderField("Content-Type");
                 String lowCt = ct != null ? ct.toLowerCase(Locale.ROOT) : "";
                 long totalBytes = -1L;
@@ -692,67 +703,25 @@ public class NativeBrowserPlugin extends Plugin {
                 boolean ctIsHls = lowCt.contains("mpegurl") || lowCt.contains("m3u8") || lowCt.contains("x-mpegurl");
                 boolean ctIsDash = lowCt.contains("dash+xml");
                 boolean ctIsImage = lowCt.startsWith("image/");
-                boolean usedSingleByteProbe = !(isHls || isDashHint);
-                boolean shouldUpgradeRange = usedSingleByteProbe
-                        && code == HttpURLConnection.HTTP_PARTIAL
-                        && !lowCt.startsWith("video/")
-                        && (ctIsImage || ctIsHls || ctIsDash || lowCt.startsWith("text/") || lowCt.contains("octet-stream")
-                        || (totalBytes > 64L && totalBytes <= 2097152L));
-                if (shouldUpgradeRange) {
-                    conn.disconnect();
-                    conn = null;
-                    conn = ProxyRouter.openConnection(new URL(currentUrl), useProxy);
-                    conn.setRequestMethod("GET");
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(2600);
-                    conn.setReadTimeout(3000);
-                    conn.setRequestProperty("Accept", "*/*");
-                    conn.setRequestProperty("Accept-Encoding", "identity");
-                    conn.setRequestProperty("Range", "bytes=0-65535");
-                    if (userAgent != null && !userAgent.isEmpty()) conn.setRequestProperty("User-Agent", userAgent);
-                    if (referer != null && !referer.isEmpty()) conn.setRequestProperty("Referer", referer);
-                    if (origin != null && !origin.isEmpty()) conn.setRequestProperty("Origin", origin);
-                    if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
-                    code = conn.getResponseCode();
-                    if (code < 200 || code >= 400) {
-                        return result;
-                    }
-                    String ct2 = conn.getHeaderField("Content-Type");
-                    if (ct2 != null) {
-                        lowCt = ct2.toLowerCase(Locale.ROOT);
-                        ctIsHls = lowCt.contains("mpegurl") || lowCt.contains("m3u8") || lowCt.contains("x-mpegurl");
-                        ctIsDash = lowCt.contains("dash+xml");
-                        ctIsImage = lowCt.startsWith("image/");
-                    }
-                    String cr2 = conn.getHeaderField("Content-Range");
-                    if (cr2 != null) {
-                        java.util.regex.Matcher m2 = CONTENT_RANGE_TOTAL_PATTERN.matcher(cr2);
-                        if (m2.find()) {
-                            try {
-                                long parsed2 = Long.parseLong(m2.group(1));
-                                if (parsed2 > 0L) {
-                                    totalBytes = parsed2;
-                                    result.put("contentLengthBytes", totalBytes);
-                                }
-                            } catch (Exception ignored) {}
-                        }
-                    }
-                }
                 boolean shouldInspectManifest = isHls || isDashHint || ctIsHls || ctIsDash
                         || lowCt.startsWith("text/plain")
                         || (!lowCt.startsWith("video/") && (totalBytes <= 0L || totalBytes <= 2097152L));
 
+                // Read first chunk (up to 256KB for manifests, 64KB for binary video) in one pass
+                int maxRead = shouldInspectManifest ? 262144 : 65536;
+                in = new BufferedInputStream(conn.getInputStream());
+                ByteArrayOutputStream bos = new ByteArrayOutputStream(shouldInspectManifest ? 16384 : 32768);
+                byte[] buf = new byte[8192];
+                int n;
+                int totalRead = 0;
+                while (totalRead < maxRead && (n = in.read(buf, 0, Math.min(buf.length, maxRead - totalRead))) != -1) {
+                    bos.write(buf, 0, n);
+                    totalRead += n;
+                }
+                byte[] headBytes = bos.toByteArray();
+
                 if (shouldInspectManifest) {
-                    in = new BufferedInputStream(conn.getInputStream());
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[8192];
-                    int n;
-                    int totalRead = 0;
-                    while (totalRead < 65536 && (n = in.read(buf, 0, Math.min(buf.length, 65536 - totalRead))) != -1) {
-                        bos.write(buf, 0, n);
-                        totalRead += n;
-                    }
-                    String body = bos.toString("UTF-8").replace("\uFEFF", "").trim();
+                    String body = new String(headBytes, StandardCharsets.UTF_8).replace("\uFEFF", "").trim();
                     if (body.startsWith("#EXTM3U")) {
                         result.put("resolvedStreamType", "hls");
                         String playlistText = body;
@@ -760,6 +729,9 @@ public class NativeBrowserPlugin extends Plugin {
                         boolean isMaster = body.contains("#EXT-X-STREAM-INF:");
                         int variantCount = 0;
                         String bestResLabel = "";
+                        int bestW = 0;
+                        int bestH = 0;
+                        long bestBandwidth = 0L;
                         if (isMaster) {
                             result.put("isMaster", true);
                             String[] lines = body.split("\\r?\\n");
@@ -770,8 +742,24 @@ public class NativeBrowserPlugin extends Plugin {
                                 if (ln.startsWith("#EXT-X-STREAM-INF:")) {
                                     variantCount++;
                                     String resRaw = "";
+                                    int vw = 0;
+                                    int vh = 0;
                                     java.util.regex.Matcher rm = HLS_RESOLUTION_PATTERN.matcher(ln);
-                                    if (rm.find()) resRaw = rm.group(1);
+                                    if (rm.find()) {
+                                        resRaw = rm.group(1);
+                                        String[] wh = resRaw.toLowerCase(Locale.ROOT).split("x");
+                                        if (wh.length == 2) {
+                                            try {
+                                                vw = Integer.parseInt(wh[0]);
+                                                vh = Integer.parseInt(wh[1]);
+                                            } catch (Exception ignored) {}
+                                        }
+                                    }
+                                    long bw = 0L;
+                                    java.util.regex.Matcher bm = HLS_BANDWIDTH_PATTERN.matcher(ln);
+                                    if (bm.find()) {
+                                        try { bw = Long.parseLong(bm.group(1)); } catch (Exception ignored) {}
+                                    }
                                     int ni = li + 1;
                                     while (ni < lines.length && (lines[ni].trim().isEmpty() || lines[ni].trim().startsWith("#"))) {
                                         ni++;
@@ -779,17 +767,19 @@ public class NativeBrowserPlugin extends Plugin {
                                     if (ni < lines.length) {
                                         try {
                                             String subUrl = new URL(new URL(currentUrl), lines[ni].trim()).toString();
-                                            int pixels = 0;
-                                            if (!resRaw.isEmpty()) {
-                                                String[] wh = resRaw.toLowerCase(Locale.ROOT).split("x");
-                                                if (wh.length == 2) {
-                                                    pixels = Integer.parseInt(wh[0]) * Integer.parseInt(wh[1]);
-                                                }
-                                            }
-                                            if (bestVariantUrl.isEmpty() || pixels > bestPixels) {
+                                            int pixels = vw * vh;
+                                            boolean better = bestVariantUrl.isEmpty()
+                                                    || (pixels > bestPixels)
+                                                    || (pixels == bestPixels && bw > bestBandwidth);
+                                            if (better) {
                                                 bestPixels = pixels;
                                                 bestVariantUrl = subUrl;
-                                                if (!resRaw.isEmpty()) bestResLabel = resRaw;
+                                                if (vw > 0 && vh > 0) {
+                                                    bestW = vw;
+                                                    bestH = vh;
+                                                    bestResLabel = resRaw;
+                                                }
+                                                if (bw > 0L) bestBandwidth = bw;
                                             }
                                         } catch (Exception ignored) {
                                         }
@@ -797,7 +787,12 @@ public class NativeBrowserPlugin extends Plugin {
                                 }
                             }
                             if (variantCount > 0) result.put("variantCount", variantCount);
-                            if (!bestResLabel.isEmpty()) result.put("resolutionLabel", bestResLabel);
+                            if (bestW > 0 && bestH > 0) {
+                                result.put("videoWidth", bestW);
+                                result.put("videoHeight", bestH);
+                                result.put("resolutionLabel", bestResLabel);
+                            }
+                            if (bestBandwidth > 0L) result.put("bitrateBps", bestBandwidth);
                             if (!bestVariantUrl.isEmpty()) {
                                 HlsProbeFetch subFetch = fetchHlsTextOrHead(bestVariantUrl, referer, origin, userAgent, cookie, useProxy, false);
                                 result.put("probeHttpCode", subFetch.statusCode);
@@ -809,11 +804,12 @@ public class NativeBrowserPlugin extends Plugin {
                                     result.put("segmentReachable", false);
                                     result.put("deadStream", true);
                                     result.put("probeStatus", "dead_stream");
+                                    applyReliabilityScoring(result);
                                     return result;
                                 } else {
-                                    // Anti-hotlink/403/timeout on variant: do NOT falsely mark verified_real
                                     result.put("segmentReachable", false);
                                     result.put("probeStatus", "unknown");
+                                    applyReliabilityScoring(result);
                                     return result;
                                 }
                             }
@@ -846,24 +842,63 @@ public class NativeBrowserPlugin extends Plugin {
                         if (sumSec > 0.0) {
                             result.put("durationSec", Math.round(sumSec * 10.0) / 10.0);
                         }
+
+                        // If resolution is still missing and playlist declares an fMP4 init segment (#EXT-X-MAP),
+                        // inspect that tiny init box to extract exact videoWidth x videoHeight.
+                        if (bestW <= 0 || bestH <= 0) {
+                            java.util.regex.Matcher mapM = HLS_MAP_URI_PATTERN.matcher(playlistText);
+                            if (mapM.find()) {
+                                try {
+                                    String mapUrl = new URL(new URL(playlistBase), mapM.group(1).trim()).toString();
+                                    String mapRef = (referer == null || referer.isEmpty()) ? playlistBase : referer;
+                                    byte[] mapBytes = fetchRangeBytes(mapUrl, mapRef, origin, userAgent, cookie, useProxy, "bytes=0-32767", 32768);
+                                    if (mapBytes != null && mapBytes.length >= 24) {
+                                        ContainerMeta cm = parseMp4ContainerMetadata(mapBytes);
+                                        if (cm.width > 0 && cm.height > 0) {
+                                            bestW = cm.width;
+                                            bestH = cm.height;
+                                            bestResLabel = bestW + "x" + bestH;
+                                            result.put("videoWidth", bestW);
+                                            result.put("videoHeight", bestH);
+                                            result.put("resolutionLabel", bestResLabel);
+                                        }
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        }
+
+                        // Fallback resolution hint from playlist URL when manifest has no RESOLUTION attribute
+                        if (bestW <= 0 || bestH <= 0) {
+                            String resHint = inferResolutionHintFromUrl(playlistBase);
+                            if (!resHint.isEmpty()) {
+                                result.put("resolutionLabel", resHint);
+                                int hintH = parseHeightFromLabel(resHint);
+                                if (hintH > 0) result.put("videoHeight", hintH);
+                            }
+                        }
+
                         double tinySecLimit = sTinyAdDurationSec;
                         double realSecLimit = sRealFeatureDurationSec;
                         if (tinySecLimit > 0.0 && sumSec > 0.0 && sumSec < tinySecLimit && hasEndList) {
                             result.put("probeStatus", "tiny_ad_clip");
                             result.put("adSuspect", true);
+                            applyReliabilityScoring(result);
                             return result;
                         }
                         if (sumSec > 0.0 && sumSec < realSecLimit && hasEndList) {
                             result.put("probeStatus", "short_clip");
+                            applyReliabilityScoring(result);
                             return result;
                         }
 
                         boolean firstSegOk = false;
                         int firstSegCode = 0;
+                        long firstSegBytes = 0L;
                         if (!firstSegUrl.isEmpty()) {
                             String segRef = (referer == null || referer.isEmpty()) ? playlistBase : referer;
                             HlsProbeFetch segFetch = fetchHlsTextOrHead(firstSegUrl, segRef, origin, userAgent, cookie, useProxy, true);
                             firstSegCode = segFetch.statusCode;
+                            firstSegBytes = segFetch.contentTotalBytes;
                             result.put("segmentHttpCode", firstSegCode);
                             firstSegOk = segFetch.segmentOk;
                             if (firstSegOk && segFetch.usedNoReferer) {
@@ -872,11 +907,35 @@ public class NativeBrowserPlugin extends Plugin {
                         }
                         result.put("segmentReachable", firstSegOk);
 
+                        // Estimate total HLS stream size from BANDWIDTH * duration or firstSegmentSize * segCount
+                        long estBytes = 0L;
+                        if (bestBandwidth > 0L && sumSec > 0.0) {
+                            estBytes = Math.round((bestBandwidth / 8.0) * sumSec);
+                        } else if (firstSegBytes > 0L && segCount > 0) {
+                            estBytes = firstSegBytes * segCount;
+                            if (sumSec > 0.0 && bestBandwidth <= 0L) {
+                                bestBandwidth = Math.round((estBytes * 8.0) / sumSec);
+                                result.put("bitrateBps", bestBandwidth);
+                            }
+                        }
+                        if (estBytes > 0L) {
+                            // Overwrite small playlist byte count with estimated full media payload size
+                            result.put("contentLengthBytes", estBytes);
+                            result.put("isEstimatedSize", true);
+                        } else {
+                            // Don't leave tiny 12KB m3u8 playlist size masquerading as contentLengthBytes
+                            result.remove("contentLengthBytes");
+                        }
+
                         boolean looksLongEnough = sumSec >= realSecLimit
-                                || (totalRead >= 60000 && sumSec >= 12.0)
-                                || (totalRead >= 16384 && !hasEndList)
-                                || (!hasEndList && segCount >= 2);
-                        if (firstSegOk && (looksLongEnough || isMaster || segCount >= 3)) {
+                                || (totalRead >= 200000 && sumSec >= 20.0)
+                                || (totalRead >= 60000 && !hasEndList)
+                                || (!hasEndList && segCount >= 3);
+                        boolean tinyBannerDim = (bestW > 0 && bestH > 0 && Math.max(bestW, bestH) < 280 && sumSec > 0.0 && sumSec < realSecLimit);
+                        if (tinyBannerDim) {
+                            result.put("probeStatus", "tiny_ad_clip");
+                            result.put("adSuspect", true);
+                        } else if (firstSegOk && (looksLongEnough || isMaster || segCount >= 3)) {
                             result.put("probeStatus", "verified_real");
                         } else if (encrypted && segCount >= 2 && (looksLongEnough || isMaster)) {
                             result.put("probeStatus", "verified_real");
@@ -886,14 +945,64 @@ public class NativeBrowserPlugin extends Plugin {
                         } else if (firstSegOk && segCount > 0) {
                             result.put("probeStatus", "verified_real");
                         } else {
-                            // Unconfirmed segment (e.g. 403 anti-hotlink or slow CDN): keep unknown so reachable stream wins
                             result.put("probeStatus", "unknown");
                         }
+                        applyReliabilityScoring(result);
                         return result;
                     }
                     if (body.contains("<MPD")) {
                         result.put("resolvedStreamType", "dash");
-                        result.put("probeStatus", "verified_real");
+                        double dashDur = 0.0;
+                        java.util.regex.Matcher dm = DASH_DURATION_PATTERN.matcher(body);
+                        if (dm.find()) {
+                            dashDur = parseIso8601DurationSec(dm.group(1));
+                        }
+                        if (dashDur > 0.0) {
+                            result.put("durationSec", Math.round(dashDur * 10.0) / 10.0);
+                        }
+                        int maxW = 0;
+                        int maxH = 0;
+                        java.util.regex.Matcher wm = DASH_WIDTH_PATTERN.matcher(body);
+                        while (wm.find()) {
+                            try { maxW = Math.max(maxW, Integer.parseInt(wm.group(1))); } catch (Exception ignored) {}
+                        }
+                        java.util.regex.Matcher hm = DASH_HEIGHT_PATTERN.matcher(body);
+                        while (hm.find()) {
+                            try { maxH = Math.max(maxH, Integer.parseInt(hm.group(1))); } catch (Exception ignored) {}
+                        }
+                        if (maxW > 0 && maxH > 0) {
+                            result.put("videoWidth", maxW);
+                            result.put("videoHeight", maxH);
+                            result.put("resolutionLabel", maxW + "x" + maxH);
+                        }
+                        long maxBw = 0L;
+                        java.util.regex.Matcher bm = DASH_BANDWIDTH_PATTERN.matcher(body);
+                        while (bm.find()) {
+                            try { maxBw = Math.max(maxBw, Long.parseLong(bm.group(1))); } catch (Exception ignored) {}
+                        }
+                        if (maxBw > 0L) {
+                            result.put("bitrateBps", maxBw);
+                            if (dashDur > 0.0) {
+                                result.put("contentLengthBytes", Math.round((maxBw / 8.0) * dashDur));
+                                result.put("isEstimatedSize", true);
+                            } else {
+                                result.remove("contentLengthBytes");
+                            }
+                        } else {
+                            result.remove("contentLengthBytes");
+                        }
+                        double tinySecLimit = sTinyAdDurationSec;
+                        double realSecLimit = sRealFeatureDurationSec;
+                        if (tinySecLimit > 0.0 && dashDur > 0.0 && dashDur < tinySecLimit) {
+                            result.put("probeStatus", "tiny_ad_clip");
+                            result.put("adSuspect", true);
+                        } else if (dashDur > 0.0 && dashDur < realSecLimit) {
+                            result.put("probeStatus", "short_clip");
+                        } else {
+                            result.put("segmentReachable", true);
+                            result.put("probeStatus", "verified_real");
+                        }
+                        applyReliabilityScoring(result);
                         return result;
                     }
                     // S3/R2 XML AccessDenied / error document returned with HTTP 200
@@ -905,19 +1014,21 @@ public class NativeBrowserPlugin extends Plugin {
                         result.put("probeStatus", "dead_stream");
                         String lowBody = body.toLowerCase(Locale.ROOT);
                         result.put("errorHint", lowBody.contains("accessdenied") ? "拒绝访问" : "XML错误");
+                        applyReliabilityScoring(result);
                         return result;
                     }
                     // Image responses that are NOT disguised #EXTM3U / <MPD manifests are banners/trackers
                     if (!isHls && ctIsImage) {
                         result.put("probeStatus", "tiny_ad_clip");
                         result.put("adSuspect", true);
+                        applyReliabilityScoring(result);
                         return result;
                     }
                     // If Java HttpURLConnection received HTML/JSON (often anti-hotlink or CF challenge),
                     // do NOT blacklist real media streams; only discard non-media .php/tracker redirectors.
                     if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
                         boolean looksTrackerHtml = isSmartOrCustomAdUrl(currentUrl)
-                                || (sSmartBehaviorEnabled && Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find());
+                                || (sSmartBehaviorEnabled && Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find());
                         boolean hasMediaExt = currentUrl.toLowerCase(Locale.ROOT).matches(".*\\.(?:m3u8|mp4|m4v|mov|mkv|webm|mpd)(?:[?#].*)?$");
                         if (looksTrackerHtml && !isHls && !hasMediaExt) {
                             result.put("deadStream", true);
@@ -926,14 +1037,17 @@ public class NativeBrowserPlugin extends Plugin {
                             result.put("probeStatus", "dead_stream");
                             result.put("errorHint", "非媒体跳转页");
                         }
+                        applyReliabilityScoring(result);
                         return result;
                     }
                     if (isHls || isDashHint || ctIsHls || ctIsDash) {
+                        applyReliabilityScoring(result);
                         return result;
                     }
                 } else if (!isHls && ctIsImage) {
                     result.put("probeStatus", "tiny_ad_clip");
                     result.put("adSuspect", true);
+                    applyReliabilityScoring(result);
                     return result;
                 }
 
@@ -941,10 +1055,10 @@ public class NativeBrowserPlugin extends Plugin {
                 if (lowCt.startsWith("video/")) {
                     result.put("resolvedStreamType", lowCt.contains("webm") ? "webm" : "mp4");
                 }
-                // Only classify non-manifest binary/video responses by byte size
+                // Only classify non-manifest binary/video responses by container + duration + resolution + byte size
                 if (lowCt.startsWith("text/html") || lowCt.startsWith("application/json")) {
                     boolean looksTrackerHtml = isSmartOrCustomAdUrl(currentUrl)
-                            || (sSmartBehaviorEnabled && Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find());
+                            || (sSmartBehaviorEnabled && Pattern.compile("(?:\\.(?:php|cgi|aspx?)(?:[?#]|$)|/(?:click|go|redir|redirect|out|pop|popunder|track|tracker|ad|ads|vast|vpaid)(?:[/?#]|$))", Pattern.CASE_INSENSITIVE).matcher(currentUrl).find());
                     boolean hasMediaExt = currentUrl.toLowerCase(Locale.ROOT).matches(".*\\.(?:m3u8|mp4|m4v|mov|mkv|webm|mpd)(?:[?#].*)?$");
                     if (looksTrackerHtml && !isHls && !hasMediaExt) {
                         result.put("deadStream", true);
@@ -953,11 +1067,100 @@ public class NativeBrowserPlugin extends Plugin {
                         result.put("probeStatus", "dead_stream");
                         result.put("errorHint", "非媒体跳转页");
                     }
+                    applyReliabilityScoring(result);
                     return result;
                 }
+
+                // Multi-dimensional binary container probing (MP4/MOV/M4V ISO BMFF boxes + WebM/MKV EBML)
+                ContainerMeta cMeta = parseMp4ContainerMetadata(headBytes);
+                if (!cMeta.validMediaHeader) {
+                    ContainerMeta ebmlMeta = parseEbmlContainerMetadata(headBytes);
+                    if (ebmlMeta.validMediaHeader) {
+                        cMeta = ebmlMeta;
+                    }
+                }
+                // If MP4 has moov box at the end of the file (non-fast-start), fetch a single 128KB tail range
+                if (cMeta.validMediaHeader
+                        && "mp4".equals(cMeta.detectedContainer)
+                        && (cMeta.durationSec <= 0.0 || cMeta.width <= 0)
+                        && totalBytes > 65536L) {
+                    long tailStart = Math.max(0L, totalBytes - 131072L);
+                    String tailRange = "bytes=" + tailStart + "-" + (totalBytes - 1L);
+                    String effRef = (headerAttempt < 2 && referer != null) ? referer : "";
+                    String effOri = (headerAttempt == 0 && origin != null) ? origin : "";
+                    byte[] tailBytes = fetchRangeBytes(currentUrl, effRef, effOri, userAgent, cookie, useProxy, tailRange, 131072);
+                    if (tailBytes != null && tailBytes.length >= 24) {
+                        ContainerMeta tailMeta = parseMp4ContainerMetadata(tailBytes);
+                        if (cMeta.durationSec <= 0.0 && tailMeta.durationSec > 0.0) {
+                            cMeta.durationSec = tailMeta.durationSec;
+                        }
+                        if ((cMeta.width <= 0 || cMeta.height <= 0) && tailMeta.width > 0 && tailMeta.height > 0) {
+                            cMeta.width = tailMeta.width;
+                            cMeta.height = tailMeta.height;
+                        }
+                    }
+                }
+
+                // Check if head bytes are actually HTML/XML/JSON disguised as a binary video URL
+                if (!cMeta.validMediaHeader && headBytes.length >= 16) {
+                    String headProbe = new String(headBytes, 0, Math.min(headBytes.length, 96), StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+                    if (headProbe.startsWith("<!doctype") || headProbe.startsWith("<html")
+                            || (headProbe.startsWith("<?xml") && headProbe.contains("<error"))
+                            || headProbe.startsWith("<error")) {
+                        result.put("deadStream", true);
+                        result.put("segmentReachable", false);
+                        result.put("probeStatus", "dead_stream");
+                        result.put("errorHint", headProbe.contains("accessdenied") ? "拒绝访问" : "返回非视频内容");
+                        applyReliabilityScoring(result);
+                        return result;
+                    }
+                }
+
+                if (cMeta.validMediaHeader && !cMeta.detectedContainer.isEmpty()) {
+                    result.put("resolvedStreamType", cMeta.detectedContainer);
+                }
+                if (cMeta.width > 0 && cMeta.height > 0) {
+                    result.put("videoWidth", cMeta.width);
+                    result.put("videoHeight", cMeta.height);
+                    result.put("resolutionLabel", cMeta.width + "x" + cMeta.height);
+                } else {
+                    String resHint = inferResolutionHintFromUrl(currentUrl);
+                    if (!resHint.isEmpty()) {
+                        result.put("resolutionLabel", resHint);
+                        int hintH = parseHeightFromLabel(resHint);
+                        if (hintH > 0) result.put("videoHeight", hintH);
+                    }
+                }
+                double parsedDur = cMeta.durationSec;
+                if (parsedDur > 0.0) {
+                    result.put("durationSec", Math.round(parsedDur * 10.0) / 10.0);
+                    if (totalBytes > 0L) {
+                        result.put("bitrateBps", Math.round((totalBytes * 8.0) / parsedDur));
+                    }
+                }
+
                 long tinyBytesLimit = sTinyAdMp4MaxBytes;
                 long realBytesLimit = sRealFeatureMp4MinBytes;
-                if (totalBytes >= realBytesLimit) {
+                double tinySecLimit = sTinyAdDurationSec;
+                double realSecLimit = sRealFeatureDurationSec;
+                boolean tinyBannerDim = cMeta.width > 0 && cMeta.height > 0
+                        && Math.max(cMeta.width, cMeta.height) < 280
+                        && (parsedDur <= 0.0 || parsedDur < realSecLimit);
+
+                // Cross-dimensional verdict: exact duration overrides raw size to catch high-bitrate 15s 1080p ads
+                // AND rescue compressed long-duration full movies!
+                if (tinySecLimit > 0.0 && parsedDur > 0.0 && parsedDur < tinySecLimit) {
+                    result.put("probeStatus", "tiny_ad_clip");
+                    result.put("adSuspect", true);
+                } else if (tinyBannerDim) {
+                    result.put("probeStatus", "tiny_ad_clip");
+                    result.put("adSuspect", true);
+                } else if (parsedDur >= realSecLimit) {
+                    result.put("segmentReachable", true);
+                    result.put("probeStatus", "verified_real");
+                } else if (parsedDur > 0.0 && parsedDur < realSecLimit) {
+                    result.put("probeStatus", "short_clip");
+                } else if (totalBytes >= realBytesLimit) {
                     result.put("segmentReachable", true);
                     result.put("probeStatus", "verified_real");
                 } else if (tinyBytesLimit > 0L && totalBytes > 0L && totalBytes < tinyBytesLimit) {
@@ -966,6 +1169,7 @@ public class NativeBrowserPlugin extends Plugin {
                 } else if (totalBytes > 0L && totalBytes < realBytesLimit && totalBytes >= tinyBytesLimit) {
                     result.put("probeStatus", "short_clip");
                 }
+                applyReliabilityScoring(result);
                 return result;
             }
         } catch (Exception ignored) {
@@ -976,7 +1180,408 @@ public class NativeBrowserPlugin extends Plugin {
                 try { conn.disconnect(); } catch (Exception ignored) {}
             }
         }
+        applyReliabilityScoring(result);
         return result;
+    }
+
+    private static final class ContainerMeta {
+        int width = 0;
+        int height = 0;
+        double durationSec = 0.0;
+        boolean validMediaHeader = false;
+        String detectedContainer = "";
+    }
+
+    private static int readBeInt(byte[] b, int off) {
+        return ((b[off] & 0xFF) << 24)
+                | ((b[off + 1] & 0xFF) << 16)
+                | ((b[off + 2] & 0xFF) << 8)
+                | (b[off + 3] & 0xFF);
+    }
+
+    private static long readBeUInt(byte[] b, int off) {
+        return readBeInt(b, off) & 0xFFFFFFFFL;
+    }
+
+    private static long readBeLong(byte[] b, int off) {
+        return ((readBeUInt(b, off) << 32) | readBeUInt(b, off + 4));
+    }
+
+    private static boolean boxTypeEquals(byte[] b, int off, String fourCc) {
+        if (off < 0 || off + 4 > b.length || fourCc.length() != 4) return false;
+        return b[off] == (byte) fourCc.charAt(0)
+                && b[off + 1] == (byte) fourCc.charAt(1)
+                && b[off + 2] == (byte) fourCc.charAt(2)
+                && b[off + 3] == (byte) fourCc.charAt(3);
+    }
+
+    /**
+     * Pure-Java lightweight ISO BMFF (MP4/M4V/MOV/fMP4) container parser.
+     * Extracts exact duration (mvhd) and video resolution (trak->tkhd) from a 64-128KB slice.
+     */
+    private static ContainerMeta parseMp4ContainerMetadata(byte[] data) {
+        ContainerMeta meta = new ContainerMeta();
+        if (data == null || data.length < 12) return meta;
+        int pos = 0;
+        int moovStart = -1;
+        int moovEnd = -1;
+        while (pos + 8 <= data.length) {
+            long size = readBeUInt(data, pos);
+            int headerLen = 8;
+            if (size == 1L) {
+                if (pos + 16 > data.length) break;
+                size = readBeLong(data, pos + 8);
+                headerLen = 16;
+            } else if (size == 0L) {
+                size = data.length - pos;
+            }
+            if (size < headerLen) break;
+            if (boxTypeEquals(data, pos + 4, "ftyp")
+                    || boxTypeEquals(data, pos + 4, "styp")
+                    || boxTypeEquals(data, pos + 4, "moof")
+                    || boxTypeEquals(data, pos + 4, "mdat")
+                    || boxTypeEquals(data, pos + 4, "free")
+                    || boxTypeEquals(data, pos + 4, "wide")) {
+                meta.validMediaHeader = true;
+                meta.detectedContainer = "mp4";
+            }
+            if (boxTypeEquals(data, pos + 4, "moov")) {
+                meta.validMediaHeader = true;
+                meta.detectedContainer = "mp4";
+                moovStart = pos + headerLen;
+                moovEnd = (int) Math.min(data.length, pos + size);
+                break;
+            }
+            if (pos + size > data.length) break;
+            pos += (int) size;
+        }
+        // Tail buffer may start mid-mdat: scan for valid 'moov' atom signature directly
+        if (moovStart < 0) {
+            for (int i = 4; i + 12 <= data.length; i++) {
+                if (boxTypeEquals(data, i, "moov")) {
+                    long candidateSize = readBeUInt(data, i - 4);
+                    if (candidateSize >= 32L && candidateSize <= 64L * 1024L * 1024L) {
+                        meta.validMediaHeader = true;
+                        meta.detectedContainer = "mp4";
+                        moovStart = i + 4;
+                        moovEnd = (int) Math.min(data.length, (i - 4L) + candidateSize);
+                        break;
+                    }
+                }
+            }
+        }
+        if (moovStart >= 0 && moovEnd > moovStart) {
+            parseMp4ContainerChildren(data, moovStart, moovEnd, meta, 0);
+        }
+        return meta;
+    }
+
+    private static void parseMp4ContainerChildren(byte[] data, int start, int end, ContainerMeta meta, int depth) {
+        if (depth > 3) return;
+        int pos = start;
+        while (pos + 8 <= end) {
+            long size = readBeUInt(data, pos);
+            int headerLen = 8;
+            if (size == 1L) {
+                if (pos + 16 > end) break;
+                size = readBeLong(data, pos + 8);
+                headerLen = 16;
+            } else if (size == 0L) {
+                size = end - pos;
+            }
+            if (size < headerLen) break;
+            int childStart = pos + headerLen;
+            int childEnd = (int) Math.min(end, pos + size);
+            if (boxTypeEquals(data, pos + 4, "mvhd") && childStart + 24 <= childEnd) {
+                int version = data[childStart] & 0xFF;
+                if (version == 0 && childStart + 20 <= childEnd) {
+                    long timescale = readBeUInt(data, childStart + 12);
+                    long duration = readBeUInt(data, childStart + 16);
+                    if (timescale > 0L && duration > 0L && duration != 0xFFFFFFFFL) {
+                        double sec = (double) duration / (double) timescale;
+                        if (sec > 0.1 && sec < 86400.0) {
+                            meta.durationSec = sec;
+                        }
+                    }
+                } else if (version == 1 && childStart + 32 <= childEnd) {
+                    long timescale = readBeUInt(data, childStart + 20);
+                    long duration = readBeLong(data, childStart + 24);
+                    if (timescale > 0L && duration > 0L) {
+                        double sec = (double) duration / (double) timescale;
+                        if (sec > 0.1 && sec < 86400.0) {
+                            meta.durationSec = sec;
+                        }
+                    }
+                }
+            } else if (boxTypeEquals(data, pos + 4, "tkhd") && childStart + 84 <= childEnd) {
+                int version = data[childStart] & 0xFF;
+                int whOffset = (version == 1) ? (childStart + 88) : (childStart + 76);
+                if (whOffset + 8 <= childEnd) {
+                    int w = (int) (readBeUInt(data, whOffset) >>> 16);
+                    int h = (int) (readBeUInt(data, whOffset + 4) >>> 16);
+                    if (w >= 64 && w <= 7680 && h >= 64 && h <= 4320) {
+                        if ((long) w * h > (long) meta.width * meta.height) {
+                            meta.width = w;
+                            meta.height = h;
+                        }
+                    }
+                }
+            } else if (boxTypeEquals(data, pos + 4, "trak")) {
+                parseMp4ContainerChildren(data, childStart, childEnd, meta, depth + 1);
+            }
+            if (pos + size > end) break;
+            pos += (int) size;
+        }
+    }
+
+    /**
+     * Lightweight WebM/MKV EBML header scanner (magic 0x1A45DFA3) for duration & resolution.
+     */
+    private static ContainerMeta parseEbmlContainerMetadata(byte[] data) {
+        ContainerMeta meta = new ContainerMeta();
+        if (data == null || data.length < 32) return meta;
+        if ((data[0] & 0xFF) != 0x1A || (data[1] & 0xFF) != 0x45
+                || (data[2] & 0xFF) != 0xDF || (data[3] & 0xFF) != 0xA3) {
+            return meta;
+        }
+        meta.validMediaHeader = true;
+        meta.detectedContainer = "webm";
+        long timecodeScale = 1000000L;
+        double rawDuration = 0.0;
+        int limit = Math.min(data.length, 32768);
+        for (int i = 4; i + 6 < limit; i++) {
+            int b0 = data[i] & 0xFF;
+            int b1 = data[i + 1] & 0xFF;
+            int b2 = data[i + 2] & 0xFF;
+            // TimecodeScale (0x2AD7B1)
+            if (b0 == 0x2A && b1 == 0xD7 && b2 == 0xB1 && i + 4 < limit) {
+                int sz = (data[i + 3] & 0x7F);
+                if (sz >= 1 && sz <= 4 && i + 4 + sz <= limit) {
+                    long v = 0L;
+                    for (int k = 0; k < sz; k++) v = (v << 8) | (data[i + 4 + k] & 0xFF);
+                    if (v >= 1000L && v <= 1000000000L) timecodeScale = v;
+                }
+            }
+            // Duration (0x4489)
+            if (b0 == 0x44 && b1 == 0x89 && i + 3 < limit) {
+                int sz = (data[i + 2] & 0x7F);
+                if (sz == 4 && i + 7 <= limit) {
+                    float f = Float.intBitsToFloat(readBeInt(data, i + 3));
+                    if (!Float.isNaN(f) && !Float.isInfinite(f) && f > 0f) rawDuration = f;
+                } else if (sz == 8 && i + 11 <= limit) {
+                    double d = Double.longBitsToDouble(readBeLong(data, i + 3));
+                    if (!Double.isNaN(d) && !Double.isInfinite(d) && d > 0.0) rawDuration = d;
+                }
+            }
+            // PixelWidth (0xB0) followed closely by PixelHeight (0xBA)
+            if (b0 == 0xB0 && i + 8 < limit) {
+                int wsz = (data[i + 1] & 0x7F);
+                if (wsz >= 1 && wsz <= 2 && i + 2 + wsz + 2 < limit) {
+                    int w = 0;
+                    for (int k = 0; k < wsz; k++) w = (w << 8) | (data[i + 2 + k] & 0xFF);
+                    int next = i + 2 + wsz;
+                    if ((data[next] & 0xFF) == 0xBA) {
+                        int hsz = (data[next + 1] & 0x7F);
+                        if (hsz >= 1 && hsz <= 2 && next + 2 + hsz <= limit) {
+                            int h = 0;
+                            for (int k = 0; k < hsz; k++) h = (h << 8) | (data[next + 2 + k] & 0xFF);
+                            if (w >= 64 && w <= 7680 && h >= 64 && h <= 4320) {
+                                meta.width = w;
+                                meta.height = h;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (rawDuration > 0.0) {
+            double sec = (rawDuration * timecodeScale) / 1_000_000_000.0;
+            if (sec > 0.1 && sec < 86400.0) {
+                meta.durationSec = sec;
+            }
+        }
+        return meta;
+    }
+
+    private static byte[] fetchRangeBytes(
+            String rawUrl,
+            String referer,
+            String origin,
+            String userAgent,
+            String cookie,
+            boolean useProxy,
+            String rangeHeader,
+            int maxBytes
+    ) {
+        HttpURLConnection c = null;
+        InputStream ins = null;
+        try {
+            c = ProxyRouter.openConnection(new URL(rawUrl), useProxy);
+            c.setRequestMethod("GET");
+            c.setInstanceFollowRedirects(true);
+            c.setConnectTimeout(2200);
+            c.setReadTimeout(2600);
+            c.setRequestProperty("Accept", "*/*");
+            c.setRequestProperty("Accept-Encoding", "identity");
+            if (rangeHeader != null && !rangeHeader.isEmpty()) c.setRequestProperty("Range", rangeHeader);
+            if (userAgent != null && !userAgent.isEmpty()) c.setRequestProperty("User-Agent", userAgent);
+            if (referer != null && !referer.isEmpty()) c.setRequestProperty("Referer", referer);
+            if (origin != null && !origin.isEmpty()) c.setRequestProperty("Origin", origin);
+            if (cookie != null && !cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
+            int code = c.getResponseCode();
+            if (code >= 200 && code < 300) {
+                ins = new BufferedInputStream(c.getInputStream());
+                ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(maxBytes, 32768));
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while (total < maxBytes && (n = ins.read(buf, 0, Math.min(buf.length, maxBytes - total))) != -1) {
+                    bos.write(buf, 0, n);
+                    total += n;
+                }
+                return bos.toByteArray();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            try { if (ins != null) ins.close(); } catch (Exception ignored) {}
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static double parseIso8601DurationSec(String iso) {
+        if (iso == null || iso.trim().isEmpty()) return 0.0;
+        java.util.regex.Matcher m = Pattern.compile("PT(?:(\\d+(?:\\.\\d+)?)H)?(?:(\\d+(?:\\.\\d+)?)M)?(?:(\\d+(?:\\.\\d+)?)S)?", Pattern.CASE_INSENSITIVE).matcher(iso.trim());
+        if (!m.find()) return 0.0;
+        double sec = 0.0;
+        try {
+            if (m.group(1) != null) sec += Double.parseDouble(m.group(1)) * 3600.0;
+            if (m.group(2) != null) sec += Double.parseDouble(m.group(2)) * 60.0;
+            if (m.group(3) != null) sec += Double.parseDouble(m.group(3));
+        } catch (Exception ignored) {}
+        return sec;
+    }
+
+    private static String inferResolutionHintFromUrl(String url) {
+        if (url == null || url.isEmpty()) return "";
+        java.util.regex.Matcher m = URL_RES_HINT_PATTERN.matcher(url);
+        if (m.find()) {
+            return m.group(1) + "p";
+        }
+        return "";
+    }
+
+    private static int parseHeightFromLabel(String label) {
+        if (label == null || label.isEmpty()) return 0;
+        String low = label.trim().toLowerCase(Locale.ROOT);
+        if (low.contains("x")) {
+            String[] parts = low.split("x");
+            if (parts.length == 2) {
+                try { return Integer.parseInt(parts[1].replaceAll("[^0-9]", "")); } catch (Exception ignored) {}
+            }
+        }
+        try {
+            int val = Integer.parseInt(low.replaceAll("[^0-9]", ""));
+            if (val >= 144 && val <= 4320) return val;
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    static String formatResolutionTag(JSONObject item) {
+        if (item == null) return "";
+        int h = item.optInt("videoHeight", 0);
+        int w = item.optInt("videoWidth", 0);
+        String raw = item.optString("resolutionLabel", "").trim();
+        int shortSide = (w > 0 && h > 0) ? Math.min(w, h) : h;
+        if (shortSide <= 0 && !raw.isEmpty()) {
+            shortSide = parseHeightFromLabel(raw);
+        }
+        if (shortSide >= 2100) return "4K";
+        if (shortSide >= 1400) return "2K";
+        if (shortSide >= 1000) return "1080p";
+        if (shortSide >= 700) return "720p";
+        if (shortSide >= 520) return "540p";
+        if (shortSide >= 460) return "480p";
+        if (shortSide >= 340) return "360p";
+        if (shortSide >= 200) return shortSide + "p";
+        return raw;
+    }
+
+    /**
+     * Multi-dimensional reliability score (0-100) combining Duration, Resolution, File/Estimated Size,
+     * and Reachability/Container validation so real feature videos cleanly outrank ads and short clips.
+     */
+    private static void applyReliabilityScoring(JSONObject result) {
+        if (result == null) return;
+        try {
+            String ps = result.optString("probeStatus", "unknown");
+            boolean isDead = result.optBoolean("deadStream", false) || "dead_stream".equals(ps);
+            boolean isAd = result.optBoolean("adSuspect", false) || "tiny_ad_clip".equals(ps);
+            double dur = result.optDouble("durationSec", 0.0);
+            long bytes = result.optLong("contentLengthBytes", 0L);
+            int w = result.optInt("videoWidth", 0);
+            int h = result.optInt("videoHeight", 0);
+            if (h <= 0) h = parseHeightFromLabel(result.optString("resolutionLabel", ""));
+            boolean reachable = result.optBoolean("segmentReachable", false);
+            boolean isMaster = result.optBoolean("isMaster", false);
+
+            int dims = 0;
+            if (dur > 0.0) dims++;
+            if (h > 0 || !result.optString("resolutionLabel", "").isEmpty()) dims++;
+            if (bytes > 0L) dims++;
+            if (reachable) dims++;
+            result.put("probeDimensions", dims);
+
+            if (isDead) {
+                result.put("reliabilityScore", 0);
+                return;
+            }
+            if (isAd) {
+                result.put("reliabilityScore", 5);
+                return;
+            }
+
+            int score = 20;
+            // Dimension 1: Duration (up to +40)
+            if (dur >= 1200.0) {
+                score += 40;
+            } else if (dur >= 300.0) {
+                score += 34;
+            } else if (dur >= sRealFeatureDurationSec) {
+                score += 28;
+            } else if (dur > 0.0 && dur < sRealFeatureDurationSec) {
+                score -= 10;
+            }
+            // Dimension 2: File / Estimated Size (up to +20)
+            if (bytes >= 200L * 1024L * 1024L) {
+                score += 20;
+            } else if (bytes >= 60L * 1024L * 1024L) {
+                score += 16;
+            } else if (bytes >= sRealFeatureMp4MinBytes) {
+                score += 12;
+            }
+            // Dimension 3: Resolution (up to +12)
+            int resShort = (w > 0 && h > 0) ? Math.min(w, h) : h;
+            if (resShort >= 1000) {
+                score += 12;
+            } else if (resShort >= 700) {
+                score += 9;
+            } else if (resShort >= 360) {
+                score += 6;
+            } else if (resShort > 0 && resShort < 240) {
+                score -= 15;
+            }
+            // Dimension 4: Reachability & Master Adaptive Manifest (up to +12)
+            if (reachable) score += 10;
+            if (isMaster) score += 4;
+            if ("verified_real".equals(ps) && score < 70) {
+                score = 70;
+            }
+            result.put("reliabilityScore", Math.max(0, Math.min(100, score)));
+        } catch (Exception ignored) {
+        }
     }
 
     private static String readSmallErrorSnippet(HttpURLConnection conn) {
@@ -1007,6 +1612,7 @@ public class NativeBrowserPlugin extends Plugin {
         String text = "";
         boolean segmentOk = false;
         boolean usedNoReferer = false;
+        long contentTotalBytes = 0L;
     }
 
     private static HlsProbeFetch fetchHlsTextOrHead(
@@ -1021,7 +1627,7 @@ public class NativeBrowserPlugin extends Plugin {
         HlsProbeFetch out = new HlsProbeFetch();
         out.finalUrl = rawUrl;
         String[][] headerAttempts = new String[][]{
-                new String[]{referer != null ? referer : "", origin != null ? origin : "", isSegment ? "bytes=0-32767" : "bytes=0-131071"},
+                new String[]{referer != null ? referer : "", origin != null ? origin : "", isSegment ? "bytes=0-32767" : "bytes=0-262143"},
                 new String[]{"", "", isSegment ? "bytes=0-32767" : ""}
         };
         for (int a = 0; a < headerAttempts.length; a++) {
@@ -1050,8 +1656,28 @@ public class NativeBrowserPlugin extends Plugin {
                 out.statusCode = code;
                 if (c.getURL() != null) out.finalUrl = c.getURL().toString();
                 if (code >= 200 && code < 300) {
+                    if (isSegment) {
+                        String cr = c.getHeaderField("Content-Range");
+                        if (cr != null) {
+                            java.util.regex.Matcher cm = CONTENT_RANGE_TOTAL_PATTERN.matcher(cr);
+                            if (cm.find()) {
+                                try { out.contentTotalBytes = Long.parseLong(cm.group(1)); } catch (Exception ignored) {}
+                            }
+                        }
+                        if (out.contentTotalBytes <= 0L) {
+                            String cl = c.getHeaderField("Content-Length");
+                            if (cl != null && !cl.trim().isEmpty()) {
+                                try {
+                                    long parsed = Long.parseLong(cl.trim());
+                                    if (code != HttpURLConnection.HTTP_PARTIAL || parsed > 32768L) {
+                                        out.contentTotalBytes = parsed;
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                        }
+                    }
                     ins = new BufferedInputStream(c.getInputStream());
-                    int maxBytes = isSegment ? 32768 : 131072;
+                    int maxBytes = isSegment ? 32768 : 262144;
                     ByteArrayOutputStream bos = new ByteArrayOutputStream(isSegment ? 8192 : 16384);
                     byte[] buf = new byte[8192];
                     int total = 0;
@@ -1064,7 +1690,8 @@ public class NativeBrowserPlugin extends Plugin {
                     if (isSegment) {
                         if (data.length >= 188) {
                             String head = new String(data, 0, Math.min(data.length, 64), StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
-                            out.segmentOk = !(head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<?xml"));
+                            boolean isHtmlOrXml = head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("<?xml");
+                            out.segmentOk = !isHtmlOrXml;
                         }
                         if (out.segmentOk) {
                             out.usedNoReferer = (a == 1);
@@ -1099,10 +1726,10 @@ public class NativeBrowserPlugin extends Plugin {
         String ps = item.optString("probeStatus", "");
         if ("dead_stream".equals(ps) || "tiny_ad_clip".equals(ps)) return false;
         if ("verified_real".equals(ps)) return true;
-        long bytes = item.optLong("contentLengthBytes", 0L);
-        if (bytes >= sRealFeatureMp4MinBytes) return true;
         double dur = item.optDouble("durationSec", 0.0);
-        return dur >= sRealFeatureDurationSec && item.optBoolean("segmentReachable", false);
+        if (dur >= sRealFeatureDurationSec) return true;
+        long bytes = item.optLong("contentLengthBytes", 0L);
+        return bytes >= sRealFeatureMp4MinBytes && (dur <= 0.0 || dur >= sTinyAdDurationSec);
     }
 
     static boolean isStreamDead(JSONObject item) {
@@ -1431,19 +2058,29 @@ public class NativeBrowserPlugin extends Plugin {
         }
         int tierPenalty;
         if (isStreamVerifiedReal(item) && item.optBoolean("segmentReachable", false)) {
-            tierPenalty = -200;
+            tierPenalty = -300;
         } else if (isStreamVerifiedReal(item)) {
-            tierPenalty = -100;
+            tierPenalty = -180;
         } else if (isStreamAdOrTinyClip(item)) {
             tierPenalty = 1000;
         } else if (isStreamDead(item)) {
             tierPenalty = 500;
         } else if ("short_clip".equals(item.optString("probeStatus", ""))) {
-            tierPenalty = 50;
+            tierPenalty = 60;
         } else {
             tierPenalty = 0;
         }
-        return tierPenalty + base + (isTxt ? 10 : 0);
+        int scoreBonus = 0;
+        if (tierPenalty < 500) {
+            int rel = item.optInt("reliabilityScore", 0);
+            int resH = item.optInt("videoHeight", 0);
+            if (resH <= 0) resH = parseHeightFromLabel(item.optString("resolutionLabel", ""));
+            scoreBonus -= Math.min(80, rel);
+            if (resH >= 1000) scoreBonus -= 16;
+            else if (resH >= 700) scoreBonus -= 10;
+            else if (resH >= 460) scoreBonus -= 4;
+        }
+        return tierPenalty + scoreBonus + base + (isTxt ? 10 : 0);
     }
 
     /**
@@ -3312,17 +3949,27 @@ public class NativeBrowserPlugin extends Plugin {
                                     String resolvedType = meta.optString("resolvedStreamType", "");
                                     if (!resolvedType.isEmpty()) item.put("streamType", resolvedType);
                                     if (meta.has("contentLengthBytes")) item.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
+                                    if (meta.has("isEstimatedSize")) item.put("isEstimatedSize", meta.optBoolean("isEstimatedSize"));
                                     if (meta.has("durationSec")) item.put("durationSec", meta.optDouble("durationSec"));
                                     if (meta.has("segmentReachable")) item.put("segmentReachable", meta.optBoolean("segmentReachable"));
                                     if (meta.has("deadStream")) item.put("deadStream", meta.optBoolean("deadStream"));
                                     if (meta.has("resolutionLabel")) item.put("resolutionLabel", meta.optString("resolutionLabel"));
+                                    if (meta.has("videoWidth")) item.put("videoWidth", meta.optInt("videoWidth"));
+                                    if (meta.has("videoHeight")) item.put("videoHeight", meta.optInt("videoHeight"));
+                                    if (meta.has("bitrateBps")) item.put("bitrateBps", meta.optLong("bitrateBps"));
+                                    if (meta.has("reliabilityScore")) item.put("reliabilityScore", meta.optInt("reliabilityScore"));
+                                    if (meta.has("probeDimensions")) item.put("probeDimensions", meta.optInt("probeDimensions"));
                                     if (meta.has("variantCount")) item.put("variantCount", meta.optInt("variantCount"));
                                     if (meta.has("segmentCount")) item.put("segmentCount", meta.optInt("segmentCount"));
                                     if (meta.has("encrypted")) item.put("encrypted", meta.optBoolean("encrypted"));
                                     if (meta.has("errorHint")) item.put("errorHint", meta.optString("errorHint"));
                                     if (meta.has("probeHttpCode")) item.put("probeHttpCode", meta.optInt("probeHttpCode"));
                                     if (meta.optBoolean("preferNoReferer", false)) item.put("preferNoReferer", true);
-                                    if (meta.optBoolean("adSuspect", false)) item.put("adSuspect", true);
+                                    if (meta.optBoolean("adSuspect", false)) {
+                                        item.put("adSuspect", true);
+                                    } else if ("verified_real".equals(pStatus)) {
+                                        item.remove("adSuspect");
+                                    }
                                 } catch (Exception ignored) {}
                                 long now = System.currentTimeMillis();
                                 boolean isTxt = Pattern.compile("\\.txt(?:[?#]|$)").matcher(sUrl.toLowerCase(Locale.ROOT)).find();
@@ -3331,11 +3978,25 @@ public class NativeBrowserPlugin extends Plugin {
                                     // Verified #EXTM3U (including disguised .txt / /u/ streams) starts settle wait window
                                     if (verifiedRealStreamAt[0] == 0L) verifiedRealStreamAt[0] = now;
                                     long cl = meta.optLong("contentLengthBytes", 0L);
+                                    boolean est = meta.optBoolean("isEstimatedSize", false);
                                     double ds = meta.optDouble("durationSec", 0.0);
-                                    String resL = meta.optString("resolutionLabel", "");
-                                    String info = cl > 0L
-                                            ? (Math.round(cl / (1024f * 1024f)) + "MB")
-                                            : (!resL.isEmpty() ? resL : (ds > 0 ? Math.round(ds) + "s" : "HLS分片已通"));
+                                    String resL = formatResolutionTag(meta);
+                                    StringBuilder infoSb = new StringBuilder();
+                                    if (!resL.isEmpty()) infoSb.append(resL);
+                                    if (ds >= 60.0) {
+                                        if (infoSb.length() > 0) infoSb.append("·");
+                                        int mins = (int) Math.round(ds / 60.0);
+                                        infoSb.append(mins >= 60 ? ((mins / 60) + "时" + (mins % 60) + "分") : (mins + "分"));
+                                    } else if (ds >= 1.0) {
+                                        if (infoSb.length() > 0) infoSb.append("·");
+                                        infoSb.append(Math.round(ds)).append("秒");
+                                    }
+                                    if (cl > 0L) {
+                                        if (infoSb.length() > 0) infoSb.append("·");
+                                        double mb = cl / (1024.0 * 1024.0);
+                                        infoSb.append(est ? "≈" : "").append(mb >= 1024.0 ? String.format(Locale.US, "%.1fGB", mb / 1024.0) : (Math.round(mb) + "MB"));
+                                    }
+                                    String info = infoSb.length() > 0 ? infoSb.toString() : "HLS分片已通";
                                     logs.add("已验证正片流并连通首分片（" + info + "）");
                                     long itemCapturedAt = item.optLong("_capturedAtMs", 0L);
                                     boolean triggeredAfterSavedTap = savedGestureHint != null

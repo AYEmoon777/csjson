@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -35,6 +36,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -58,6 +60,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
 
 /**
@@ -140,6 +144,7 @@ public class InAppBrowserActivity extends Activity {
     private volatile String currentPageUrlCached = "https://example.com";
     private final Map<String, JSONObject> capturedStreams = new LinkedHashMap<>();
     private final java.util.Set<String> filteredAdUrls = java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
+    private final ExecutorService probeExecutor = Executors.newFixedThreadPool(4);
     private long pageStartedAtMs = 0L;
     private long challengeClearedAtMs = 0L;
     private float touchDownX = 0f;
@@ -1957,9 +1962,10 @@ public class InAppBrowserActivity extends Activity {
         final String probeOrigin = origin;
         final String probeUa = isDesktopMode ? DESKTOP_UA : MOBILE_UA;
         final String probeCookie = readCookiesForUrl(url);
-        new Thread(new Runnable() {
+        Runnable probeTask = new Runnable() {
             @Override
             public void run() {
+                if (autoCloseFinished || isFinishing()) return;
                 JSONObject meta = NativeBrowserPlugin.probeStreamMetadata(
                         url,
                         capturedItem.optString("streamType", ""),
@@ -1982,6 +1988,10 @@ public class InAppBrowserActivity extends Activity {
                         }
                         if (meta.has("contentLengthBytes")) {
                             capturedItem.put("contentLengthBytes", meta.optLong("contentLengthBytes"));
+                            capturedItem.put("isEstimatedSize", meta.optBoolean("isEstimatedSize", false));
+                        } else if ("hls".equalsIgnoreCase(resolvedType) || "dash".equalsIgnoreCase(resolvedType)) {
+                            capturedItem.remove("contentLengthBytes");
+                            capturedItem.remove("isEstimatedSize");
                         }
                         if (meta.has("durationSec")) {
                             capturedItem.put("durationSec", meta.optDouble("durationSec"));
@@ -1994,6 +2004,21 @@ public class InAppBrowserActivity extends Activity {
                         }
                         if (meta.has("resolutionLabel")) {
                             capturedItem.put("resolutionLabel", meta.optString("resolutionLabel"));
+                        }
+                        if (meta.has("videoWidth")) {
+                            capturedItem.put("videoWidth", meta.optInt("videoWidth"));
+                        }
+                        if (meta.has("videoHeight")) {
+                            capturedItem.put("videoHeight", meta.optInt("videoHeight"));
+                        }
+                        if (meta.has("bitrateBps")) {
+                            capturedItem.put("bitrateBps", meta.optLong("bitrateBps"));
+                        }
+                        if (meta.has("reliabilityScore")) {
+                            capturedItem.put("reliabilityScore", meta.optInt("reliabilityScore"));
+                        }
+                        if (meta.has("probeDimensions")) {
+                            capturedItem.put("probeDimensions", meta.optInt("probeDimensions"));
                         }
                         if (meta.has("variantCount")) {
                             capturedItem.put("variantCount", meta.optInt("variantCount"));
@@ -2052,7 +2077,13 @@ public class InAppBrowserActivity extends Activity {
                     }
                 });
             }
-        }, "sf-inapp-probe").start();
+        };
+        try {
+            if (!probeExecutor.isShutdown()) {
+                probeExecutor.execute(probeTask);
+            }
+        } catch (Exception ignored) {
+        }
 
         runOnUiThread(new Runnable() {
             @Override
@@ -2070,6 +2101,55 @@ public class InAppBrowserActivity extends Activity {
         });
     }
 
+    private String formatDurationBrief(double sec) {
+        if (sec < 1.0) return "";
+        int totalSec = (int) Math.round(sec);
+        int h = totalSec / 3600;
+        int m = (totalSec % 3600) / 60;
+        int s = totalSec % 60;
+        if (h > 0) {
+            return m > 0 ? (h + "时" + m + "分") : (h + "时");
+        }
+        if (m > 0) {
+            return (m >= 10 || s == 0) ? (m + "分") : (m + "分" + s + "秒");
+        }
+        return s + "秒";
+    }
+
+    private String formatBytesBrief(long bytes, boolean estimated) {
+        if (bytes <= 0L) return "";
+        String prefix = estimated ? "≈" : "";
+        double mb = bytes / (1024.0 * 1024.0);
+        if (mb >= 1024.0) {
+            return prefix + String.format(Locale.US, "%.1fGB", mb / 1024.0);
+        }
+        if (mb >= 10.0) {
+            return prefix + Math.round(mb) + "MB";
+        }
+        if (mb >= 1.0) {
+            return prefix + String.format(Locale.US, "%.1fMB", mb);
+        }
+        return prefix + Math.max(1L, bytes / 1024L) + "KB";
+    }
+
+    private String buildStreamSpecSummary(JSONObject item) {
+        if (item == null) return "";
+        StringBuilder sb = new StringBuilder();
+        String res = NativeBrowserPlugin.formatResolutionTag(item);
+        if (!res.isEmpty()) sb.append(res);
+        String dur = formatDurationBrief(item.optDouble("durationSec", 0.0));
+        if (!dur.isEmpty()) {
+            if (sb.length() > 0) sb.append("·");
+            sb.append(dur);
+        }
+        String sz = formatBytesBrief(item.optLong("contentLengthBytes", 0L), item.optBoolean("isEstimatedSize", false));
+        if (!sz.isEmpty()) {
+            if (sb.length() > 0) sb.append("·");
+            sb.append(sz);
+        }
+        return sb.toString();
+    }
+
     private void refreshStreamStatusUi() {
         int realCount = 0;
         int unknownCount = 0;
@@ -2077,12 +2157,19 @@ public class InAppBrowserActivity extends Activity {
         int deadCount = 0;
         int pendingCount = 0;
         int totalCaptured = 0;
+        JSONObject bestReal = null;
+        int bestRealRank = Integer.MAX_VALUE;
         synchronized (capturedStreams) {
             totalCaptured = capturedStreams.size();
             for (JSONObject item : capturedStreams.values()) {
                 String ps = item.optString("probeStatus", "pending");
                 if (NativeBrowserPlugin.isStreamVerifiedReal(item) && !NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
                     realCount++;
+                    int r = NativeBrowserPlugin.streamCandidateRank(item);
+                    if (bestReal == null || r < bestRealRank) {
+                        bestReal = item;
+                        bestRealRank = r;
+                    }
                 } else if (NativeBrowserPlugin.isStreamAdOrTinyClip(item)) {
                     adCount++;
                 } else if (NativeBrowserPlugin.isStreamDead(item)) {
@@ -2117,10 +2204,11 @@ public class InAppBrowserActivity extends Activity {
         if (streamStatusBarView != null) {
             if (realCount > 0) {
                 streamStatusBarView.setVisibility(View.VISIBLE);
-                String multiTip = selectableCount >= 2 ? "，点击可选择线路播放" : "，点击可查看或立即播放";
-                streamStatusBarView.setText("已捕获正片 " + realCount + " 条"
-                        + (unknownCount > 0 ? " · 待确认 " + unknownCount : "")
-                        + (adCount > 0 ? "（已滤广告 " + adCount + "）" : "") + multiTip);
+                String topSpec = buildStreamSpecSummary(bestReal);
+                String specPart = topSpec.isEmpty() ? "" : ("（" + topSpec + "）");
+                String adPart = adCount > 0 ? (" · 滤广" + adCount) : "";
+                String multiTip = selectableCount >= 2 ? " · 点此选流" : " · 点此查看";
+                streamStatusBarView.setText("已捕获正片 " + realCount + " 条" + specPart + adPart + multiTip);
                 streamStatusBarView.setTextColor(Color.parseColor("#047857"));
                 streamStatusBarView.setBackground(roundedBg(Color.parseColor("#ECFDF5"), Color.parseColor("#6EE7B7"), 7));
             } else if (unknownCount > 0) {
@@ -2131,7 +2219,7 @@ public class InAppBrowserActivity extends Activity {
                 streamStatusBarView.setBackground(roundedBg(Color.parseColor("#F0FDFA"), Color.parseColor("#5EEAD4"), 7));
             } else if (pendingCount > 0) {
                 streamStatusBarView.setVisibility(View.VISIBLE);
-                streamStatusBarView.setText("正在校验分片可达性与时长（待确认 " + pendingCount + " 条）· 点此查看");
+                streamStatusBarView.setText("正在探测分辨率/时长/大小（待确认 " + pendingCount + " 条）· 点此查看");
                 streamStatusBarView.setTextColor(Color.parseColor("#0369A1"));
                 streamStatusBarView.setBackground(roundedBg(Color.parseColor("#E0F2FE"), Color.parseColor("#7DD3FC"), 7));
             } else if (adCount > 0) {
@@ -2939,66 +3027,154 @@ public class InAppBrowserActivity extends Activity {
         final List<JSONObject> candidates = effectiveShowAll ? allCaptured : selectable;
         final int filteredExtras = Math.max(0, allCaptured.size() - selectable.size());
 
-        String[] labels = new String[candidates.size()];
-        for (int i = 0; i < candidates.size(); i++) {
-            JSONObject item = candidates.get(i);
-            String u = item.optString("url", "");
-            String rawType = item.optString("streamType", "unknown").trim();
-            String type = ("unknown".equalsIgnoreCase(rawType) || rawType.isEmpty())
-                    ? "直链"
-                    : rawType.toUpperCase(Locale.ROOT);
-            String errHint = item.optString("errorHint", "").trim();
-            boolean isVerified = NativeBrowserPlugin.isStreamVerifiedReal(item)
-                    && !NativeBrowserPlugin.isStreamAdOrTinyClip(item)
-                    && !NativeBrowserPlugin.isStreamDead(item);
-            boolean isAd = !isVerified && (NativeBrowserPlugin.isStreamAdOrTinyClip(item)
-                    || NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u));
-            boolean isDead = NativeBrowserPlugin.isStreamDead(item);
-            String statusTag;
-            if (isVerified && item.optBoolean("segmentReachable", false)) {
-                statusTag = "✓ 分片已通";
-            } else if (isVerified) {
-                statusTag = "✓ 正片已验";
-            } else if (isDead) {
-                statusTag = errHint.isEmpty() ? "✗ 已失效" : ("✗ " + errHint);
-            } else if (isAd) {
-                statusTag = "⚠ 已滤广告/短片";
-            } else if ("pending".equals(item.optString("probeStatus", ""))) {
-                statusTag = "校验中";
-            } else {
-                statusTag = errHint.isEmpty() ? "? 待确认" : ("? " + errHint);
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return candidates.size();
             }
-            String res = item.optString("resolutionLabel", "");
-            double dur = item.optDouble("durationSec", 0.0);
-            long bytes = item.optLong("contentLengthBytes", 0L);
-            StringBuilder meta = new StringBuilder();
-            meta.append((i == 0 && !isDead && !isAd) ? "★ 推荐 · " : "线路 " + (i + 1) + " · ");
-            meta.append(statusTag).append(" · ").append(type);
-            if (!res.isEmpty()) meta.append(" · ").append(res);
-            if (dur >= 1.0) {
-                int mins = (int) Math.floor(dur / 60.0);
-                int secs = (int) Math.round(dur % 60.0);
-                meta.append(" · ").append(mins > 0 ? (mins + "分" + (secs > 0 ? secs + "秒" : "")) : (secs + "秒"));
-            } else if (bytes > 0L) {
-                double mb = bytes / (1024.0 * 1024.0);
-                if (mb >= 1.0) {
-                    meta.append(" · ").append(String.format(Locale.US, "%.1fMB", mb));
+
+            @Override
+            public Object getItem(int position) {
+                return candidates.get(position);
+            }
+
+            @Override
+            public long getItemId(int position) {
+                return position;
+            }
+
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                JSONObject item = candidates.get(position);
+                String u = item.optString("url", "");
+                String rawType = item.optString("streamType", "unknown").trim();
+                String type = ("unknown".equalsIgnoreCase(rawType) || rawType.isEmpty())
+                        ? "直链"
+                        : rawType.toUpperCase(Locale.ROOT);
+                String errHint = item.optString("errorHint", "").trim();
+                boolean isVerified = NativeBrowserPlugin.isStreamVerifiedReal(item)
+                        && !NativeBrowserPlugin.isStreamAdOrTinyClip(item)
+                        && !NativeBrowserPlugin.isStreamDead(item);
+                boolean isAd = !isVerified && (NativeBrowserPlugin.isStreamAdOrTinyClip(item)
+                        || NativeStore.INSTANCE.isLikelyAdOrPreviewStreamUrl(u));
+                boolean isDead = NativeBrowserPlugin.isStreamDead(item);
+                boolean isPending = "pending".equals(item.optString("probeStatus", ""));
+                int score = item.optInt("reliabilityScore", 0);
+                int dims = item.optInt("probeDimensions", 0);
+                String resTag = NativeBrowserPlugin.formatResolutionTag(item);
+                String durTag = formatDurationBrief(item.optDouble("durationSec", 0.0));
+                String sizeTag = formatBytesBrief(item.optLong("contentLengthBytes", 0L), item.optBoolean("isEstimatedSize", false));
+                long bitrate = item.optLong("bitrateBps", 0L);
+
+                LinearLayout row = new LinearLayout(InAppBrowserActivity.this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(16), dp(11), dp(16), dp(11));
+                row.setBackgroundColor(position == 0 && isVerified ? Color.parseColor("#F0FDF4") : Color.WHITE);
+
+                // Line 1: status badge + resolution + duration + file size + format
+                LinearLayout topRow = new LinearLayout(InAppBrowserActivity.this);
+                topRow.setOrientation(LinearLayout.HORIZONTAL);
+                topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                TextView statusBadge = new TextView(InAppBrowserActivity.this);
+                statusBadge.setTextSize(11.5f);
+                statusBadge.setTypeface(null, Typeface.BOLD);
+                statusBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+                if (isVerified) {
+                    String prefix = (position == 0) ? "★ 优选正片" : "✓ 正片";
+                    statusBadge.setText(score > 0 ? (prefix + " " + score + "%") : prefix);
+                    statusBadge.setTextColor(Color.parseColor("#047857"));
+                    statusBadge.setBackground(roundedBg(Color.parseColor("#D1FAE5"), Color.parseColor("#6EE7B7"), 5));
+                } else if (isDead) {
+                    statusBadge.setText(errHint.isEmpty() ? "✗ 已失效" : ("✗ " + errHint));
+                    statusBadge.setTextColor(Color.parseColor("#B91C1C"));
+                    statusBadge.setBackground(roundedBg(Color.parseColor("#FEE2E2"), Color.parseColor("#FCA5A5"), 5));
+                } else if (isAd) {
+                    statusBadge.setText("⚠ 广告/短片");
+                    statusBadge.setTextColor(Color.parseColor("#B45309"));
+                    statusBadge.setBackground(roundedBg(Color.parseColor("#FEF3C7"), Color.parseColor("#FCD34D"), 5));
+                } else if (isPending) {
+                    statusBadge.setText("探测中");
+                    statusBadge.setTextColor(Color.parseColor("#0369A1"));
+                    statusBadge.setBackground(roundedBg(Color.parseColor("#E0F2FE"), Color.parseColor("#7DD3FC"), 5));
                 } else {
-                    meta.append(" · ").append(Math.max(1L, bytes / 1024L)).append("KB");
+                    statusBadge.setText(errHint.isEmpty() ? "? 待确认" : ("? " + errHint));
+                    statusBadge.setTextColor(Color.parseColor("#475569"));
+                    statusBadge.setBackground(roundedBg(Color.parseColor("#F1F5F9"), Color.parseColor("#CBD5E1"), 5));
                 }
+                topRow.addView(statusBadge);
+
+                StringBuilder metrics = new StringBuilder();
+                if (!resTag.isEmpty()) metrics.append(" ").append(resTag);
+                if (!durTag.isEmpty()) {
+                    if (metrics.length() > 0) metrics.append(" · ");
+                    else metrics.append(" ");
+                    metrics.append(durTag);
+                }
+                if (!sizeTag.isEmpty()) {
+                    if (metrics.length() > 0) metrics.append(" · ");
+                    else metrics.append(" ");
+                    metrics.append(sizeTag);
+                }
+                if (metrics.length() > 0) metrics.append(" · ");
+                else metrics.append(" ");
+                metrics.append(type);
+                if (item.optBoolean("encrypted", false)) metrics.append("·加密");
+
+                TextView metricTv = new TextView(InAppBrowserActivity.this);
+                metricTv.setText(metrics.toString());
+                metricTv.setTextSize(12.5f);
+                metricTv.setTypeface(null, isVerified ? Typeface.BOLD : Typeface.NORMAL);
+                metricTv.setTextColor(isDead || isAd ? Color.parseColor("#64748B") : Color.parseColor("#0F172A"));
+                metricTv.setSingleLine(true);
+                metricTv.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams metricLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                metricLp.leftMargin = dp(6);
+                topRow.addView(metricTv, metricLp);
+                row.addView(topRow);
+
+                // Line 2: probe verification detail + bitrate + shortened URL
+                StringBuilder sub = new StringBuilder();
+                if (isVerified && item.optBoolean("segmentReachable", false)) {
+                    sub.append("分片已通");
+                } else if (dims >= 2 && isVerified) {
+                    sub.append(dims).append("维已验");
+                } else {
+                    sub.append("线路").append(position + 1);
+                }
+                int vw = item.optInt("videoWidth", 0);
+                int vh = item.optInt("videoHeight", 0);
+                if (vw > 0 && vh > 0) {
+                    sub.append(" · ").append(vw).append("×").append(vh);
+                }
+                if (bitrate >= 100000L) {
+                    sub.append(" · ").append(String.format(Locale.US, "%.1fMbps", bitrate / 1_000_000.0));
+                }
+                String hostPath = u;
+                try {
+                    Uri uri = Uri.parse(u);
+                    String h = uri.getHost() != null ? uri.getHost() : "";
+                    String p = uri.getPath() != null ? uri.getPath() : "";
+                    if (p.length() > 34) p = "…" + p.substring(p.length() - 32);
+                    hostPath = h + p;
+                } catch (Exception ignored) {
+                }
+                sub.append(" · ").append(hostPath);
+
+                TextView subTv = new TextView(InAppBrowserActivity.this);
+                subTv.setText(sub.toString());
+                subTv.setTextSize(11f);
+                subTv.setTextColor(Color.parseColor("#64748B"));
+                subTv.setSingleLine(true);
+                subTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                subLp.topMargin = dp(4);
+                row.addView(subTv, subLp);
+
+                return row;
             }
-            if (item.optBoolean("encrypted", false)) meta.append(" · 加密");
-            String hostPath = u;
-            try {
-                Uri uri = Uri.parse(u);
-                String h = uri.getHost() != null ? uri.getHost() : "";
-                String p = uri.getPath() != null ? uri.getPath() : "";
-                if (p.length() > 38) p = "…" + p.substring(p.length() - 36);
-                hostPath = h + p;
-            } catch (Exception ignored) {
-            }
-            labels[i] = meta.toString() + "\n" + hostPath;
-        }
+        };
 
         String title;
         if (effectiveShowAll && selectable.isEmpty()) {
@@ -3011,7 +3187,7 @@ public class InAppBrowserActivity extends Activity {
 
         AlertDialog.Builder builder = new AlertDialog.Builder(InAppBrowserActivity.this)
                 .setTitle(title)
-                .setItems(labels, new DialogInterface.OnClickListener() {
+                .setAdapter(adapter, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         if (which >= 0 && which < candidates.size()) {
@@ -3189,6 +3365,10 @@ public class InAppBrowserActivity extends Activity {
         persistCurrentHostCookiesAndUa();
         autoCloseFinished = true;
         cancelAllPendingRunnables();
+        try {
+            probeExecutor.shutdownNow();
+        } catch (Exception ignored) {
+        }
         if (webView != null) {
             ViewGroup parent = (ViewGroup) webView.getParent();
             if (parent != null) {

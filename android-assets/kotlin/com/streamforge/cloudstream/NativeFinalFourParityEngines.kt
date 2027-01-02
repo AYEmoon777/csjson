@@ -44,15 +44,22 @@ data class NativeCapturedStream(
     val probeHttpCode: Int = 0,
     val adSuspect: Boolean = false,
     val preferNoReferer: Boolean = false,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val bitrateBps: Long = 0L,
+    val isEstimatedSize: Boolean = false,
+    val reliabilityScore: Int = 0,
+    val probeDimensions: Int = 0,
 )
 
-private fun isVerifiedRealCapturedStream(s: NativeCapturedStream, realBytes: Long, realDur: Double): Boolean {
+private fun isVerifiedRealCapturedStream(s: NativeCapturedStream, realBytes: Long, realDur: Double, tinyDur: Double): Boolean {
     if (s.url.isBlank() || s.adSuspect || s.deadStream) return false
     if (s.probeStatus == "dead_stream" || s.probeStatus == "tiny_ad_clip") return false
     if (NativeStore.isCustomBlockedAdHost(s.url)) return false
+    if (tinyDur > 0.0 && s.durationSec > 0.0 && s.durationSec < tinyDur) return false
     return s.probeStatus == "verified_real" ||
-        (s.segmentReachable && s.durationSec >= realDur) ||
-        s.contentLengthBytes >= realBytes
+        s.durationSec >= realDur ||
+        (s.contentLengthBytes >= realBytes && (s.durationSec <= 0.0 || s.durationSec >= tinyDur))
 }
 
 fun isNonFeatureCapturedStream(s: NativeCapturedStream, hasVerifiedReal: Boolean): Boolean {
@@ -63,10 +70,14 @@ fun isNonFeatureCapturedStream(s: NativeCapturedStream, hasVerifiedReal: Boolean
     val realBytes = NativeBrowserPlugin.getRealFeatureMp4MinBytes()
     val tinyDur = NativeBrowserPlugin.getTinyAdDurationSec()
     val realDur = NativeBrowserPlugin.getRealFeatureDurationSec()
-    if (isVerifiedRealCapturedStream(s, realBytes, realDur)) return false
+    if (isVerifiedRealCapturedStream(s, realBytes, realDur, tinyDur)) return false
     if (NativeStore.isLikelyAdOrPreviewStreamUrl(s.url)) return true
-    if (tinyBytes > 0L && s.contentLengthBytes in 1L until tinyBytes) return true
     if (tinyDur > 0.0 && s.durationSec > 0.0 && s.durationSec < tinyDur) return true
+    val isTinyBannerDim = s.videoWidth > 0 && s.videoHeight > 0 &&
+        maxOf(s.videoWidth, s.videoHeight) < 280 &&
+        (s.durationSec <= 0.0 || s.durationSec < realDur)
+    if (isTinyBannerDim) return true
+    if (tinyBytes > 0L && s.contentLengthBytes in 1L until tinyBytes) return true
     if (hasVerifiedReal) {
         if (s.probeStatus == "short_clip") return true
         val isHlsOrDash = s.streamType.equals("hls", true) ||
@@ -86,12 +97,12 @@ fun filterFeatureCapturedStreams(streams: List<NativeCapturedStream>): List<Nati
     val realBytes = NativeBrowserPlugin.getRealFeatureMp4MinBytes()
     val tinyDur = NativeBrowserPlugin.getTinyAdDurationSec()
     val realDur = NativeBrowserPlugin.getRealFeatureDurationSec()
-    val hasVerifiedReal = nonEmpty.any { isVerifiedRealCapturedStream(it, realBytes, realDur) }
+    val hasVerifiedReal = nonEmpty.any { isVerifiedRealCapturedStream(it, realBytes, realDur, tinyDur) }
     val strict = nonEmpty.filterNot { isNonFeatureCapturedStream(it, hasVerifiedReal) }
     if (strict.isNotEmpty()) return strict
     // Fallback only to non-ad, non-dead streams; never emit confirmed ads/tiny clips
     return nonEmpty.filterNot {
-        if (isVerifiedRealCapturedStream(it, realBytes, realDur)) {
+        if (isVerifiedRealCapturedStream(it, realBytes, realDur, tinyDur)) {
             false
         } else {
             it.adSuspect || it.deadStream ||
@@ -190,6 +201,12 @@ object NativeBrowserCaptureParser {
                             probeHttpCode = obj.optInt("probeHttpCode", 0),
                             adSuspect = obj.optBoolean("adSuspect", false),
                             preferNoReferer = obj.optBoolean("preferNoReferer", false),
+                            videoWidth = obj.optInt("videoWidth", 0).coerceAtLeast(0),
+                            videoHeight = obj.optInt("videoHeight", 0).coerceAtLeast(0),
+                            bitrateBps = obj.optLong("bitrateBps", 0L).coerceAtLeast(0L),
+                            isEstimatedSize = obj.optBoolean("isEstimatedSize", false),
+                            reliabilityScore = obj.optInt("reliabilityScore", 0).coerceIn(0, 100),
+                            probeDimensions = obj.optInt("probeDimensions", 0).coerceAtLeast(0),
                         )
                     )
                 }
